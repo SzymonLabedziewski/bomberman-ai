@@ -1,0 +1,38 @@
+{
+  "config": {
+    "name": "E5",
+    "title": "Skuteczność ucieczki w 500 losowych sytuacjach zagrożenia",
+    "kind": "escape",
+    "scenarios": 500,
+    "seed": 50000,
+    "variants": [
+      {
+        "variant": "bez fizyki",
+        "physics": false
+      },
+      {
+        "variant": "z fizyką",
+        "physics": true
+      }
+    ],
+    "bots": [
+      "random",
+      "randomsafe",
+      "planner",
+      "planner_static",
+      "planner_nophysics",
+      {
+        "name": "montecarlo",
+        "params": {
+          "rollouts": 30,
+          "depth": 8
+        }
+      }
+    ]
+  },
+  "scale": 1.0,
+  "tasks": 1000,
+  "workers": 4,
+  "seconds": 37.9,
+  "python": "3.12.3"
+}

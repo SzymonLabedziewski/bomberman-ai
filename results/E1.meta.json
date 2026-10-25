@@ -1,0 +1,31 @@
+{
+  "config": {
+    "name": "E1",
+    "title": "Turniej każdy z każdym, fizyka wyłączona",
+    "kind": "matches",
+    "games": 200,
+    "games_for": {
+      "Planner vs MonteCarlo": 100
+    },
+    "seed": 10000,
+    "physics": false,
+    "variant": "bez fizyki",
+    "round_robin": [
+      "random",
+      "randomsafe",
+      "planner",
+      {
+        "name": "montecarlo",
+        "params": {
+          "rollouts": 30,
+          "depth": 8
+        }
+      }
+    ]
+  },
+  "scale": 1.0,
+  "tasks": 1100,
+  "workers": 4,
+  "seconds": 261.3,
+  "python": "3.12.3"
+}

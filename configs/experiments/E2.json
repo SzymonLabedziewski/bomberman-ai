@@ -1,0 +1,16 @@
+{
+  "name": "E2",
+  "title": "Turniej każdy z każdym, fizyka włączona (kopanie, odrzut, ruchome przeszkody)",
+  "kind": "matches",
+  "games": 200,
+  "games_for": {"Planner vs MonteCarlo": 100},
+  "seed": 10000,
+  "physics": true,
+  "variant": "z fizyką",
+  "round_robin": [
+    "random",
+    "randomsafe",
+    "planner",
+    {"name": "montecarlo", "params": {"rollouts": 30, "depth": 8}}
+  ]
+}
