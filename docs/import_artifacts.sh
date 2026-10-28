@@ -23,7 +23,7 @@
 #   --workers N          procesy treningu (domyślnie: nproc)
 # ==============================================================================
 
-set -euo pipefail
+set -euo
 cd "$(dirname "$0")/.."
 
 DO_SETUP=0
