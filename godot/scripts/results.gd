@@ -2,7 +2,7 @@ extends Control
 ## Ekran wyników: wykresy z results/summary.json (z serwera albo z pliku) i turniej na żywo.
 
 const ChartView := preload("res://scripts/chart_view.gd")
-const BOTS := ["random", "randomsafe", "planner", "planner_static", "planner_nophysics", "montecarlo"]
+const BOTS := ["random", "randomsafe", "planner", "montecarlo", "qlearner"]
 
 var summary: Dictionary = {}
 var source_label: Label

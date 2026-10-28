@@ -35,11 +35,6 @@ MOVES = (Action.UP, Action.DOWN, Action.LEFT, Action.RIGHT)
 DIR4 = ((0, -1), (0, 1), (-1, 0), (1, 0))
 
 
-def cell_of(v: float) -> int:
-    """Pole, nad którym leży środek ciała. Pozycje są zawsze nieujemne."""
-    return int(v + 0.5)
-
-
 @dataclass(slots=True)
 class Player:
     id: int

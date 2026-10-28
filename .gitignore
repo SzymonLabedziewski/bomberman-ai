@@ -13,6 +13,7 @@ godot/export/
 results/tmp/
 results/quick/
 results/replays/live_*
+results/benchmark_*.log
 
 # Pliki pomocnicze LaTeX/pandoc
 report/*.aux

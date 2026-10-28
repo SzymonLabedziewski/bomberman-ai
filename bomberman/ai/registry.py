@@ -7,16 +7,25 @@ from typing import Any
 from bomberman.ai.base import Bot
 from bomberman.config import GameConfig
 
-BOT_NAMES = ["random", "randomsafe", "planner", "planner_static", "planner_nophysics", "montecarlo"]
+BOT_NAMES = [
+    "random", "randomsafe", "planner", "montecarlo", "qlearner",
+]
 
 LABELS = {
     "random": "Random",
     "randomsafe": "RandomSafe",
     "planner": "Planner",
-    "planner_static": "Planner (bez czasu)",
-    "planner_nophysics": "Planner (bez fizyki)",
     "montecarlo": "MonteCarlo",
+    "qlearner": "Q-Learning (AI)",
     "human": "Człowiek",
+}
+
+FAMILIES = {
+    "random": "random",
+    "randomsafe": "random",
+    "planner": "search",
+    "montecarlo": "search",
+    "qlearner": "rl",
 }
 
 
@@ -30,11 +39,17 @@ def make_bot(name: str, cfg: GameConfig, seed: int = 0, **params: Any) -> Bot:
         return RandomSafeBot(cfg, seed)
     if name == "planner":
         return PlannerBot(cfg, seed, **params)
-    if name == "planner_static":
-        return PlannerBot(cfg, seed, prediction="static", **params)
-    if name == "planner_nophysics":
-        return PlannerBot(cfg, seed, prediction="nophysics", **params)
     if name == "montecarlo":
         from bomberman.ai.montecarlo_bot import MonteCarloBot
         return MonteCarloBot(cfg, seed, **params)
+    if name == "qlearner":
+        from bomberman.ai.q_table import DEFAULT_PHYSICS_TABLE_PATH, DEFAULT_TABLE_PATH, QTable
+        from bomberman.ai.qlearner_bot import QLearnerBot
+        if "table" not in params and "table_path" not in params:
+            use_phys_table = cfg.physics.kick or cfg.physics.knockback
+            path = DEFAULT_PHYSICS_TABLE_PATH if use_phys_table else DEFAULT_TABLE_PATH
+            if path.exists():
+                return QLearnerBot(cfg, seed, table_path=path, **params)
+            return QLearnerBot(cfg, seed, table=QTable(), **params)
+        return QLearnerBot(cfg, seed, **params)
     raise ValueError(f"Nieznany bot {name!r}. Dostępne: {', '.join(BOT_NAMES)}")

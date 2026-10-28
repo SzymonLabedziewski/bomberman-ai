@@ -23,14 +23,16 @@ from bomberman.ai.danger import (
     default_horizon,
     escape_path,
     in_danger,
+    opponent_reach,
     predict,
     with_kick_threats,
 )
+from bomberman.ai.features import attack_cells, box_neighbours
+from bomberman.ai.telemetry import set_debug
 from bomberman.config import GameConfig
 from bomberman.engine.rules import bomb_at, legal_actions, obstacle_at, step
 from bomberman.engine.state import BOX, DIRECTIONS, EMPTY, MOVES, WALL, Action, Cell, GameState
 
-PREDICTIONS = ("full", "static", "nophysics")
 TRAP_SCORE = 100.0
 THREAT_SCORE = 10.0
 AREA_SCORE = 20.0
@@ -41,26 +43,22 @@ MIN_ATTACK_SCORE = 1.0
 class PlannerBot(BaseBot):
     name = "planner"
 
-    def __init__(self, cfg: GameConfig, seed: int = 0, prediction: str = "full",
-                 horizon: int | None = None) -> None:
+    def __init__(self, cfg: GameConfig, seed: int = 0, horizon: int | None = None) -> None:
         super().__init__(cfg, seed)
-        if prediction not in PREDICTIONS:
-            raise ValueError(f"prediction musi być jednym z {PREDICTIONS}")
-        self.prediction = prediction
-        self.static = prediction == "static"
-        self.pred_cfg = cfg.without_physics() if prediction == "nophysics" else cfg
         self.horizon = horizon or default_horizon(cfg)
 
     def act(self, state: GameState, me: int) -> Action:
+        self._ops = 0
         p = state.players[me]
         if not p.alive or p.stunned:
-            self.debug = {"mode": "stunned"}
+            set_debug(self, family="search", ops=0, detail="stunned", mode="stunned",
+                      rationale="ogłuszony / martwy")
             return Action.STAY
         legal = legal_actions(state, me, self.cfg)
-        timeline = predict(state, self.horizon, self.pred_cfg, absent=me)
+        timeline = predict(state, self.horizon, self.cfg, absent=me)
         here = state.player_cell(me)
         reach = self._opponent_reach(state, me)
-        cautious = with_kick_threats(state, me, timeline, self.pred_cfg, reach)
+        cautious = with_kick_threats(state, me, timeline, self.cfg, reach)
 
         if in_danger(timeline, here):
             attempts = [(cautious, reach), (cautious, None)] if cautious is not timeline else []
@@ -69,7 +67,7 @@ class PlannerBot(BaseBot):
                 path = self._escape(state, me, tl, contested=contested)
                 if path is not None:
                     return self._follow(state, path, "escape", legal)
-            path = escape_path(state, me, timeline, self.pred_cfg, static=self.static, best_effort=True)
+            path = self._escape(state, me, timeline, best_effort=True)
             return self._follow(state, path or [here], "survive", legal)
 
         attack = self._best_attack(state, me, legal)
@@ -84,42 +82,23 @@ class PlannerBot(BaseBot):
     # --- predykcja i ucieczka ---
 
     def _escape(self, state: GameState, me: int, timeline: list[TickInfo], start: Cell | None = None,
-                start_t: int = 0, contested: dict[Cell, int] | None = None) -> list[Cell] | None:
-        return escape_path(state, me, timeline, self.pred_cfg, start=start, start_t=start_t,
-                           static=self.static, contested=contested)
+                start_t: int = 0, contested: dict[Cell, int] | None = None,
+                best_effort: bool = False) -> list[Cell] | None:
+        bfs_stats: dict = {}
+        path = escape_path(state, me, timeline, self.cfg, start=start, start_t=start_t,
+                           contested=contested, best_effort=best_effort, stats=bfs_stats)
+        self._ops += int(bfs_stats.get("nodes", 0))
+        return path
 
     def _opponent_reach(self, state: GameState, me: int, start: Cell | None = None) -> dict[Cell, int]:
-        """Najwcześniejszy tick, w którym przeciwnik może stanąć na danym polu.
-
-        `start` pozwala liczyć zasięg na planszy hipotetycznej od pola, na którym przeciwnik stoi
-        naprawdę (w stanie hipotetycznym mógł już zginąć, bo zakładamy, że stoi w miejscu).
-        """
-        opp = state.players[1 - me]
-        if start is None:
-            if not opp.alive:
-                return {}
-            start = state.player_cell(opp.id)
-        w = state.width
-        mine = state.player_cell(me)
-        dist = {start: 0}
-        queue = deque([start])
-        while queue:
-            c = queue.popleft()
-            d = dist[c] + 1
-            if d > self.horizon:
-                continue
-            for n in (c - w, c + w, c - 1, c + 1):
-                if n in dist or n == mine or state.grid[n] != EMPTY or bomb_at(state, n) is not None:
-                    continue
-                if state.obstacles and obstacle_at(state, n):
-                    continue
-                dist[n] = d
-                queue.append(n)
-        return dist
+        """Najwcześniejszy tick, w którym przeciwnik może stanąć na danym polu."""
+        return opponent_reach(state, me, self.horizon, start=start)
 
     def _follow(self, state: GameState, path: list[Cell], mode: str, legal: list[Action]) -> Action:
         w = state.width
-        self.debug = {"mode": mode, "plan": [[c % w, c // w] for c in path]}
+        plan = [[c % w, c // w] for c in path]
+        set_debug(self, family="search", ops=self._ops, detail=f"bfs_nodes={self._ops}",
+                  mode=mode, plan=plan, rationale=f"Planner: {mode}, ścieżka {len(path)} pól")
         if len(path) < 2 or path[1] == path[0]:
             return Action.STAY
         action = _direction(path[0], path[1], w)
@@ -159,14 +138,14 @@ class PlannerBot(BaseBot):
             sim = self._hypothetical(state, me, a, Action.STAY)
             if not sim.players[me].alive:
                 continue
-            timeline = predict(sim, self.horizon, self.pred_cfg, absent=me)
+            timeline = predict(sim, self.horizon, self.cfg, absent=me)
             contested = None
             cautious = timeline
             if opp_alive:
                 # Stan hipotetyczny jest o tick dalej, a przeciwnik wcale nie musi stać w miejscu.
                 reach = self._opponent_reach(sim, me, start=opp_cell)
                 contested = {c: max(0, t - 1) for c, t in reach.items()}
-                cautious = with_kick_threats(sim, me, timeline, self.pred_cfg, contested)
+                cautious = with_kick_threats(sim, me, timeline, self.cfg, contested)
             mine = self._escape(sim, me, cautious, contested=contested)
             if mine is None:
                 continue
@@ -177,7 +156,7 @@ class PlannerBot(BaseBot):
                 score = TRAP_SCORE * 2
             elif in_danger(timeline, sim.player_cell(opp)):
                 area: set[Cell] = set()
-                escape_path(sim, opp, timeline, self.pred_cfg, collect=area)
+                escape_path(sim, opp, timeline, self.cfg, collect=area)
                 if not area:
                     score = TRAP_SCORE
                 else:
@@ -189,8 +168,11 @@ class PlannerBot(BaseBot):
                 best_score, best_action, best_path = score, a, mine
         if best_action is None or best_score < MIN_ATTACK_SCORE:
             return None
-        self.debug = {"mode": "attack", "score": round(best_score, 1),
-                      "plan": [[c % w, c // w] for c in best_path]}
+        plan = [[c % w, c // w] for c in best_path]
+        set_debug(self, family="search", ops=self._ops, detail=f"bfs_nodes={self._ops}",
+                  mode="attack", plan=plan,
+                  rationale=f"atak score={best_score:.1f}")
+        self.debug["score"] = round(best_score, 1)
         return best_action
 
     def _survives_counter_bomb(self, state: GameState, me: int, mine: Action) -> bool:
@@ -198,7 +180,7 @@ class PlannerBot(BaseBot):
         sim = self._hypothetical(state, me, mine, Action.BOMB)
         if not sim.players[me].alive:
             return False
-        timeline = predict(sim, self.horizon, self.pred_cfg, absent=me)
+        timeline = predict(sim, self.horizon, self.cfg, absent=me)
         return self._escape(sim, me, timeline) is not None
 
     # --- podchodzenie ---
@@ -209,12 +191,13 @@ class PlannerBot(BaseBot):
         here = state.player_cell(me)
         opp = 1 - me
         opp_alive = state.players[opp].alive
+        opp_reach = self._opponent_reach(state, me)
         targets: set[Cell] = set()
         if opp_alive:
-            targets = _attack_cells(state, state.player_cell(opp), cfg.bomb_radius)
+            targets = attack_cells(state, state.player_cell(opp), cfg.bomb_radius)
         dist = self._distances_to(state, me, targets) if targets else {}
         if here not in dist:
-            dist = self._distances_to(state, me, _box_neighbours(state))
+            dist = self._distances_to(state, me, box_neighbours(state))
         if here not in dist and opp_alive:
             ox, oy = state.xy(state.player_cell(opp))
             reach = self._distances_to(state, me, {here})
@@ -238,20 +221,55 @@ class PlannerBot(BaseBot):
             options.append((dist.get(n, inf), self.rng.random(), a, n))
         options.sort()
         fire_next = timeline[1].flames if len(timeline) > 1 else set()
+        free_moves: list[tuple[float, Action, Cell, list[Cell]]] = []
+        free_stay: list[tuple[float, Action, Cell, list[Cell]]] = []
+        contested: list[tuple[float, Action, Cell, list[Cell]]] = []
         for d, _, a, n in options:
             if a != Action.STAY and d >= here_dist and d != inf:
                 continue
             if n in fire_next:
                 continue
-            path = self._escape(state, me, timeline, start=n, start_t=1)
+            path = self._escape(state, me, timeline, start=n, start_t=1, contested=opp_reach)
             if path is None:
                 continue
             near = abs(n % w - ox) + abs(n // w - oy) <= cfg.bomb_radius + 2
             if opp_can_bomb and near and not self._survives_counter_bomb(state, me, a):
                 continue
-            self.debug = {"mode": "approach", "plan": [[c % w, c // w] for c in [here] + path]}
+            entry = (d, a, n, path)
+            # pole, na które przeciwnik wejdzie w tym samym ticku → ryzyko anulowania ruchu
+            if a != Action.STAY and opp_reach.get(n, inf) <= 1:
+                contested.append(entry)
+            elif a == Action.STAY:
+                free_stay.append(entry)
+            else:
+                free_moves.append(entry)
+
+        # STAY nie może wygrywać z contested — inaczej obaj stoją w martwym punkcie.
+        chosen: tuple[float, Action, Cell, list[Cell]] | None = None
+        mode = "approach"
+        rationale = "podejście z bezpieczną ucieczką"
+        if free_moves:
+            chosen = free_moves[0]
+        elif contested:
+            if (state.tick + me) % 2 == 0:
+                set_debug(self, family="search", ops=self._ops, detail=f"bfs_nodes={self._ops}",
+                          mode="yield", rationale="ustępuję spornego pola (tick parzysty/nieparzysty)")
+                return Action.STAY
+            chosen = contested[0]
+            rationale = "podejście na sporne pole"
+        elif free_stay:
+            chosen = free_stay[0]
+            mode = "wait"
+            rationale = "brak lepszego ruchu — czekam"
+
+        if chosen is not None:
+            _, a, n, path = chosen
+            plan = [[c % w, c // w] for c in [here] + path]
+            set_debug(self, family="search", ops=self._ops, detail=f"bfs_nodes={self._ops}",
+                      mode=mode, plan=plan, rationale=rationale)
             return a
-        self.debug = {"mode": "wait"}
+        set_debug(self, family="search", ops=self._ops, detail=f"bfs_nodes={self._ops}",
+                  mode="wait", rationale="brak bezpiecznego ruchu — czekam")
         return Action.STAY
 
     def _walkable(self, state: GameState, cell: Cell, me: int) -> bool:
@@ -297,31 +315,6 @@ def _direction(a: Cell, b: Cell, w: int) -> Action:
     if d == 1:
         return Action.RIGHT
     return Action.STAY
-
-
-def _attack_cells(state: GameState, target: Cell, radius: int) -> set[Cell]:
-    """Pola, z których bomba dosięgnie celu (ta sama linia, zasięg, brak przeszkód po drodze)."""
-    w = state.width
-    cells = set()
-    for delta in (-w, w, -1, 1):
-        c = target
-        for _ in range(radius):
-            c += delta
-            if state.grid[c] != EMPTY:
-                break
-            cells.add(c)
-    return cells
-
-
-def _box_neighbours(state: GameState) -> set[Cell]:
-    w = state.width
-    result = set()
-    for c, v in enumerate(state.grid):
-        if v == BOX:
-            for n in (c - w, c + w, c - 1, c + 1):
-                if state.grid[n] == EMPTY:
-                    result.add(n)
-    return result
 
 
 def _boxes_in_blast(state: GameState, center: Cell, radius: int) -> int:

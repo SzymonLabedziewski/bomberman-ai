@@ -1,1 +1,1 @@
-"""Boty: predykcja zagrożeń, Planner (Bot A), Monte Carlo (Bot B) i boty bazowe."""
+"""Boty: predykcja zagrożeń, Planner, Monte Carlo, Q-learning (AI) i boty bazowe."""

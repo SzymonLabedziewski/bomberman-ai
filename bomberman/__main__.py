@@ -1,4 +1,4 @@
-"""Wiersz poleceń: python -m bomberman {play,serve,experiment,analyze,reproduce}."""
+"""Wiersz poleceń: python -m bomberman {play,serve,train,experiment,analyze,reproduce}."""
 
 from __future__ import annotations
 
@@ -16,24 +16,45 @@ DEMO_REPLAYS = [
     ("montecarlo", "randomsafe", 8, True),
     ("planner", "randomsafe", 14, True),
     ("planner", "randomsafe", 25, False),
+    ("qlearner", "randomsafe", 11, False),
 ]
 
 
 def _physics_flags(args: argparse.Namespace) -> dict[str, bool]:
-    return {"kick": args.physics or args.kick, "knockback": args.physics or args.knockback,
-            "moving_obstacles": args.physics or args.obstacles}
+    no_obs = getattr(args, "no_obstacles", False)
+    return {
+        "kick": bool(args.physics or getattr(args, "kick", False)),
+        "knockback": bool(args.physics or getattr(args, "knockback", False)),
+        "moving_obstacles": bool((args.physics or getattr(args, "obstacles", False)) and not no_obs),
+    }
 
 
 def cmd_play(args: argparse.Namespace) -> None:
+    from bomberman.ai.telemetry import enrich_wall_ms
     from bomberman.engine.ascii_view import render
     from bomberman.engine.board import new_game
     from bomberman.engine.rules import step
     from bomberman.engine.serialize import save_replay, state_to_dict
+    from bomberman.experiments.metrics import play_measured
     from bomberman.match import debug_payload, labels_for, make_bots
 
     cfg = load_config(args.config).with_physics(_physics_flags(args))
     names = [args.p1, args.p2]
     labels = labels_for(names)
+
+    if args.stats:
+        bots = make_bots(names, cfg, args.seed)
+        state, stats = play_measured(cfg, bots, args.seed)
+        winner = "remis" if state.winner == -1 else f"wygrywa {'AB'[state.winner]} ({labels[state.winner]})"
+        print(f"Koniec po {state.tick} tickach: {winner}")
+        for pid, st in enumerate(stats):
+            tot = st.totals()
+            print(f"  {labels[pid]} [{st.family or '?'}]: "
+                  f"decyzja śr. {tot['wall_ms_mean']:.3f} ms, "
+                  f"ops śr. {tot['ops_mean']:.1f} (suma {tot['ops_sum']}), "
+                  f"RSS śr. {tot['rss_kb_mean']:.0f} KiB")
+        return
+
     bots = make_bots(names, cfg, args.seed)
     state = new_game(cfg, args.seed)
     frames, events = [], []
@@ -44,7 +65,11 @@ def cmd_play(args: argparse.Namespace) -> None:
             print()
         if state.done:
             break
-        actions = [bots[0].act(state, 0), bots[1].act(state, 1)]
+        actions = []
+        for pid, bot in enumerate(bots):
+            t0 = time.perf_counter()
+            actions.append(bot.act(state, pid))
+            enrich_wall_ms(bot, (time.perf_counter() - t0) * 1000)
         if args.save_replay is not None:
             frames.append(state_to_dict(state, events, debug_payload(state, cfg, bots, actions), labels))
         events = step(state, actions, cfg)
@@ -55,11 +80,54 @@ def cmd_play(args: argparse.Namespace) -> None:
     if args.save_replay is not None:
         frames.append(state_to_dict(state, events, debug_payload(state, cfg, []), labels))
         path = Path(args.save_replay) if args.save_replay else (
-            Path("results/replays") / f"{args.p1}_vs_{args.p2}_seed{args.seed}{'_fizyka' if cfg.physics.enabled else ''}.json")
+            Path("results/replays") / f"{args.p1}_vs_{args.p2}_seed{args.seed}"
+            f"{'_fizyka' if cfg.physics.enabled else ''}.json")
         meta = {"p1": labels[0], "p2": labels[1], "bots": names, "seed": args.seed, "winner": state.winner,
                 "ticks": state.tick, "config": cfg.to_dict()}
         save_replay(path, frames, meta)
         print(f"Powtórka zapisana: {path}")
+
+
+def cmd_train(args: argparse.Namespace) -> None:
+    from bomberman.ai.q_table import DEFAULT_PHYSICS_TABLE_PATH, DEFAULT_TABLE_PATH
+    from bomberman.ai.train import train_q
+
+    phys_flags = _physics_flags(args)
+    phys_enabled = any(phys_flags.values())
+    default_out = DEFAULT_PHYSICS_TABLE_PATH if phys_enabled else DEFAULT_TABLE_PATH
+    out = Path(args.out) if args.out else default_out
+    print(f"Trening Q-learning: {args.episodes} epizodów, workers={args.workers}, "
+          f"opponent={args.opponent}, physics={phys_flags if phys_enabled else False}, out={out}")
+    meta = train_q(
+        episodes=args.episodes, seed=args.seed,
+        physics=phys_flags if phys_enabled else False,
+        out_path=out, eval_games=args.eval_games, workers=args.workers,
+        opponent=args.opponent, resume=args.resume,
+        max_ticks=args.max_ticks,
+    )
+    ev = meta.get("final_eval") or {}
+    print(f"Gotowe: stany={meta['n_states']}, czas={meta['wall_seconds']} s, "
+          f"peak RSS={meta['peak_rss_mb']} MB, bomby={meta.get('train_bombs', '?')}, "
+          f"kopnięcia={meta.get('train_kicks', 0)}")
+    print(f"  koszt: cpu≈{meta.get('cpu_seconds_est')} s-rdzeni, "
+          f"energia≈{meta.get('energy_wh_est')} Wh (P={meta.get('assumed_cpu_watts')} W), "
+          f"pure_policy={meta.get('pure_policy')}")
+    rs = ev.get("vs_randomsafe", {})
+    pl = ev.get("vs_planner", {})
+    mc = ev.get("vs_montecarlo", {})
+    if rs:
+        print(f"  eval vs RandomSafe: WR={rs.get('win_rate')} draw={rs.get('draw_rate')} "
+              f"bomb_rate={rs.get('bomb_rate')} kicks/g={rs.get('kicks_per_game', 0)} self-kill={rs.get('self_kill_rate')}")
+    if pl:
+        print(f"  eval vs Planner:    WR={pl.get('win_rate')} draw={pl.get('draw_rate')} "
+              f"loss={pl.get('loss_rate')} bomb_rate={pl.get('bomb_rate')} kicks/g={pl.get('kicks_per_game', 0)} self-kill={pl.get('self_kill_rate')}")
+    if mc:
+        print(f"  eval vs MonteCarlo: WR={mc.get('win_rate')} draw={mc.get('draw_rate')} "
+              f"loss={mc.get('loss_rate')} bomb_rate={mc.get('bomb_rate')} kicks/g={mc.get('kicks_per_game', 0)} self-kill={mc.get('self_kill_rate')}")
+    print("  (eval = czysta Q, bez BFS; WR vs RandomSafe myli przy bomb_rate≈0 — docs/qlearning.md)")
+    print(f"Tablica: {meta['table_path']}")
+    print(f"Meta treningu: {meta['meta_path']}")
+    print("Ledger kosztów: results/ai_cost_ledger.json")
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
@@ -121,10 +189,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--obstacles", action="store_true", help="ruchome przeszkody")
     p.add_argument("--delay", type=float, default=0.15, help="sekundy między tickami (0 = bez animacji)")
     p.add_argument("--quiet", action="store_true", help="pokazuje tylko wynik")
+    p.add_argument("--stats", action="store_true",
+                   help="gra bez animacji i wypisuje koszty decyzji (ms, ops, RSS)")
     p.add_argument("--save-replay", nargs="?", const="", default=None, metavar="PLIK",
                    help="zapisuje powtórkę dla Godota (domyślnie results/replays/...)")
     p.add_argument("--config", default=None, help="plik konfiguracji gry (domyślnie configs/default.json)")
     p.set_defaults(func=cmd_play)
+
+    p = sub.add_parser("train", help="trening bota Q-learning (zapis tablicy + kosztów)")
+    p.add_argument("--episodes", type=int, default=3000)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--physics", action="store_true", help="włącza fizykę (domyślnie wszystko lub z --no-obstacles)")
+    p.add_argument("--kick", action="store_true", help="włącza kopanie bomb")
+    p.add_argument("--knockback", action="store_true", help="włącza odrzut po wybuchu")
+    p.add_argument("--obstacles", action="store_true", help="włącza ruchome przeszkody")
+    p.add_argument("--no-obstacles", action="store_true", help="wyłącza ruchome przeszkody przy --physics")
+    p.add_argument("--max-ticks", type=int, default=None, help="limit ticków w epizodzie treningowym")
+    p.add_argument("--eval-games", type=int, default=80)
+    p.add_argument("--workers", type=int, default=1,
+                   help="liczba procesów treningu (scalanie tablic Q)")
+    p.add_argument("--opponent", default="montecarlo",
+                   choices=["montecarlo", "aggressive", "curriculum", "randomsafe", "random", "planner", "self"],
+                   help="montecarlo = trening vs MonteCarlo + self-play (bez random/planner; domyślne)")
+    p.add_argument("--resume", default=None,
+                   help="kontynuuj od istniejącej tablicy JSON")
+    p.add_argument("--out", default=None, help="ścieżka tablicy JSON (domyślnie ai/models/q_pure*.json)")
+    p.set_defaults(func=cmd_train)
 
     p = sub.add_parser("serve", help="serwer WebSocket dla Godota")
     p.add_argument("--host", default="127.0.0.1")
@@ -142,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None)
     p.set_defaults(func=cmd_analyze)
 
-    p = sub.add_parser("reproduce", help="wszystkie eksperymenty E1-E5 i analiza jednym poleceniem")
+    p = sub.add_parser("reproduce", help="wszystkie eksperymenty (E1, E2, E4-E6) i analiza jednym poleceniem")
     p.add_argument("--quick", action="store_true", help="10%% gier, wyniki w results/quick/")
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--out", default=None)

@@ -17,7 +17,8 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from bomberman import __version__
-from bomberman.ai.registry import BOT_NAMES, LABELS
+from bomberman.ai.registry import BOT_NAMES, FAMILIES, LABELS
+from bomberman.ai.telemetry import compute_totals, enrich_wall_ms
 from bomberman.config import PROJECT_ROOT, load_config
 from bomberman.engine.board import new_game
 from bomberman.engine.rules import step
@@ -75,8 +76,11 @@ class Session:
         await self.ws.send(json.dumps(msg, ensure_ascii=False, separators=(",", ":")))
 
     async def run(self) -> None:
-        await self.send({"type": "hello", "version": __version__, "bots": BOT_NAMES,
-                         "labels": {n: LABELS[n] for n in BOT_NAMES + ["human"]}})
+        await self.send({
+            "type": "hello", "version": __version__, "bots": BOT_NAMES,
+            "labels": {n: LABELS[n] for n in BOT_NAMES + ["human"]},
+            "families": {n: FAMILIES[n] for n in BOT_NAMES},
+        })
         try:
             async for raw in self.ws:
                 try:
@@ -170,9 +174,22 @@ class Session:
         state = new_game(cfg, seed)
         frames: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
+        compute_traces: list[list[dict[str, Any]]] = [[], []]
+        families = [FAMILIES.get(n, "") if n != "human" else "human" for n in names]
 
         def decide() -> tuple[list[Action | None], dict[str, Any]]:
-            actions = [b.act(state, pid) if b is not None else None for pid, b in enumerate(bots)]
+            actions: list[Action | None] = []
+            for pid, b in enumerate(bots):
+                if b is None:
+                    actions.append(None)
+                    continue
+                t_act = time.perf_counter()
+                actions.append(b.act(state, pid))
+                enrich_wall_ms(b, (time.perf_counter() - t_act) * 1000)
+                info = b.debug or {}
+                compute = dict(info.get("compute") or {})
+                if state.players[pid].alive:
+                    compute_traces[pid].append(compute)
             known = [a if a is not None else Action.STAY for a in actions]
             debug = debug_payload(state, cfg, bots, known)
             for pid in self.humans:
@@ -192,10 +209,16 @@ class Session:
             frame = state_to_dict(state, events, debug_payload(state, cfg, []), labels)
             frames.append(frame)
             await self.send(frame)
+            totals = []
+            for pid in (0, 1):
+                tot = compute_totals(compute_traces[pid])
+                tot["name"] = labels[pid]
+                tot["family"] = families[pid]
+                totals.append(tot)
             await self.send({"type": "game_over", "winner": state.winner, "ticks": state.tick,
-                             "stats": {"names": labels, "seed": seed}})
+                             "stats": {"names": labels, "seed": seed, "compute_totals": totals}})
             meta = {"p1": labels[0], "p2": labels[1], "bots": names, "seed": seed, "winner": state.winner,
-                    "ticks": state.tick, "config": cfg.to_dict(), "live": True}
+                    "ticks": state.tick, "config": cfg.to_dict(), "live": True, "compute_totals": totals}
             stamp = time.strftime("%Y%m%d_%H%M%S")
             save_replay(self.results_dir / "replays" / f"live_{stamp}_{names[0]}_vs_{names[1]}.json", frames, meta)
         except (asyncio.CancelledError, ConnectionClosed):

@@ -16,6 +16,7 @@ from __future__ import annotations
 import random
 
 from bomberman.ai.base import BaseBot
+from bomberman.ai.telemetry import set_debug
 from bomberman.config import GameConfig
 from bomberman.engine.rules import bomb_at, legal_actions, step
 from bomberman.engine.state import BOX, DIRECTIONS, EMPTY, WALL, Action, Cell, GameState
@@ -41,7 +42,8 @@ class MonteCarloBot(BaseBot):
     def act(self, state: GameState, me: int) -> Action:
         p = state.players[me]
         if not p.alive or p.stunned:
-            self.debug = {"mode": "stunned"}
+            set_debug(self, family="search", ops=0, detail="stunned", mode="stunned",
+                      rationale="ogłuszony / martwy")
             return Action.STAY
         legal = legal_actions(state, me, self.cfg)
         seeds = [self.rng.getrandbits(32) for _ in range(self.rollouts)]
@@ -54,7 +56,12 @@ class MonteCarloBot(BaseBot):
         best = max(values.values())
         choices = [a for a in legal if values[a] >= best - 1e-9]
         action = choices[0] if len(choices) == 1 else self.rng.choice(choices)
-        self.debug = {"mode": "montecarlo", "values": {a.name: round(v, 3) for a, v in values.items()}}
+        ops = len(legal) * self.rollouts * self.depth
+        set_debug(self, family="search", ops=ops,
+                  detail=f"rollouts={self.rollouts} depth={self.depth} legal={len(legal)}",
+                  mode="montecarlo",
+                  values={a.name: round(v, 3) for a, v in values.items()},
+                  rationale=f"MC best={action.name} ({best:+.3f})")
         return action
 
     def _rollout(self, state: GameState, me: int, first: Action, rng: random.Random) -> float:

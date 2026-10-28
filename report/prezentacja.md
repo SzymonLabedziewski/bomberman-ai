@@ -1,7 +1,7 @@
 ---
 title: "Bomberman AI"
-subtitle: "Przewidywanie zagrożeń, planowanie ścieżek i Monte Carlo; fizyka i Godot 4"
-author: "[imię i nazwisko 1], [imię i nazwisko 2], [imię i nazwisko 3]"
+subtitle: "Przewidywanie zagrożeń, planowanie ścieżek, Monte Carlo i Q-Learning; fizyka i Godot 4"
+author: "Bartosz Amalio, Szymon Łabędziewski, Maria Zima"
 date: "Październik 2026"
 lang: pl
 theme: Madrid
@@ -18,7 +18,8 @@ fontsize: 10pt
 - Kluczowy problem: **które pola i kiedy staną się niebezpieczne**.
 - **Planner** (Bot A): bezpieczne ścieżki z uwzględnieniem czasu wybuchów.
 - **MonteCarlo** (Bot B): akcja wybierana na podstawie krótkich symulacji dalszej gry.
-- Metryki: zwycięstwa, ruchy samobójcze, skuteczność ucieczki; boty bazowe Random i RandomSafe.
+- **Q-Learning (AI)** (Bot C): czysta polityka tablicowa uczona ze wzmocnieniem (RL).
+- Metryki: zwycięstwa, ruchy samobójcze, skuteczność ucieczki, koszty decyzji; boty bazowe Random i RandomSafe.
 - Rozszerzenia: **fizyka** (kopanie, ślizg z tarciem, zderzenia, odrzut, ruchome przeszkody) i **silnik Godot 4**.
 
 ::: notes
@@ -44,7 +45,7 @@ Osoba 3. Dlaczego nie fizyka Godota: AI musi tanio skopiować świat i przewiną
   $v_1' = \frac{m_1 v_1 + m_2 v_2 - m_2 e (v_1 - v_2)}{m_1 + m_2}$ (pęd zachowany, przy $e = 1$ także energia).
 - Odrzut: $J = J_0 (1 - d/(R_k + 1))$, $\Delta v = J/m$; ogłuszony gracz może wpaść w ogień.
 - Ruchome przeszkody blokują ruch i ogień, popychają bomby: $v' = (1+e)u - e v$.
-- 91 testów `pytest`: wzory, pęd i energia, kołyska Newtona, odbicia, determinizm, niezmienniki w losowych grach.
+- 111 testów `pytest`: wzory, pęd i energia, kołyska Newtona, odbicia, determinizm, niezmienniki w losowych grach.
 
 ::: notes
 Osoba 1. Około 1,5 minuty.
@@ -95,20 +96,12 @@ Zapas, gdy serwer nie działa: powtórki i ekran wyników działają bez serwera
 - Z fizyką przewaga Monte Carlo: 41% wygranych z Plannerem (9% porażek); kopie 10× częściej.
 - 55–73% śmierci z fizyką ma związek z fizyką: rozszerzenie realnie zmienia grę.
 
-# Wyniki: predykcja i ucieczka (E3, E5)
+# Wyniki: skuteczność ucieczki (E5)
 
-::: columns
-:::: column
-![](../results/plots/E3_variants.png){width=100%}
+![](../results/plots/E5_escapable.png){width=75%}
 
-Porażki Plannera z MC: pełna predykcja 40%, bez czasu 67,5%, bez fizyki 82,5%.
-::::
-:::: column
-![](../results/plots/E5_escapable.png){width=100%}
-
-Bez fizyki Planner ucieka ze 100% sytuacji możliwych do ucieczki; z fizyką MC 86%, Planner 76%.
-::::
-:::
+- Bez fizyki Planner ucieka ze 100% sytuacji możliwych do ucieczki (najszybciej spośród botów).
+- Z fizyką Monte Carlo 86%, Planner 76% — symulacje lepiej radzą sobie ze ślizgiem bomb.
 
 # Wyniki: kompromis jakość / czas Monte Carlo (E4)
 
@@ -122,7 +115,7 @@ Bez fizyki Planner ucieka ze 100% sytuacji możliwych do ucieczki; z fizyką MC 
 - Bez fizyki BFS w czasie i przestrzeni jest praktycznie optymalny i 75× tańszy od Monte Carlo.
 - Z fizyką wygrywa Monte Carlo: symulacje obejmują złożoną dynamikę automatycznie,
   a ręczne poprawki predykcji Plannera są tylko przybliżeniami.
-- Uwzględnienie czasu i fizyki w predykcji jest kluczowe (E3, E5).
-- Ograniczenia: pasywna przyszłość, losowa polityka symulacji, małe próby w E3 i E4, wiele remisów.
-- Dalej: MCTS/UCT, hybryda Planner + Monte Carlo, uczenie ze wzmocnieniem, power-upy.
+- Włączenie / wyłączenie fizyki wystarczy, by porównać te same algorytmy w dwóch reżimach (E1/E2, E5).
+- Ograniczenia: pasywna przyszłość, losowa polityka symulacji, małe próby w E4, wiele remisów.
+- Dalej: MCTS/UCT, hybryda Planner + Monte Carlo, głębokie RL (DQN / PPO), power-upy.
 - Odtworzenie: `python -m bomberman reproduce` (25 min), instrukcja w README.

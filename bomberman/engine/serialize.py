@@ -73,8 +73,3 @@ def save_replay(path: str | Path, frames: list[dict[str, Any]], meta: dict[str, 
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"type": "replay", "meta": meta, "frames": frames}, f, ensure_ascii=False,
                   separators=(",", ":"))
-
-
-def load_replay(path: str | Path) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)

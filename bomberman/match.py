@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Sequence
 
 from bomberman.ai.base import Bot
 from bomberman.ai.danger import danger_ticks, default_horizon, predict
 from bomberman.ai.registry import LABELS, make_bot
+from bomberman.ai.telemetry import enrich_wall_ms
 from bomberman.config import GameConfig
 from bomberman.engine.board import new_game
 from bomberman.engine.rules import step
@@ -31,14 +33,17 @@ def debug_payload(state: GameState, cfg: GameConfig, bots: Sequence[Bot | None],
     payload: dict[str, Any] = {
         "danger": {f"{c % w},{c // w}": t for c, t in sorted(danger_ticks(timeline).items())},
         "plans": {}, "values": {}, "modes": {},
+        "families": {}, "compute": {}, "rationales": {},
     }
     for pid, bot in enumerate(bots):
         info = bot.debug if bot is not None else None
         if not info:
             continue
-        for key, target in (("plan", "plans"), ("values", "values"), ("mode", "modes")):
-            if key in info:
-                payload[target][str(pid)] = info[key]
+        key = str(pid)
+        for src, target in (("plan", "plans"), ("values", "values"), ("mode", "modes"),
+                            ("family", "families"), ("compute", "compute"), ("rationale", "rationales")):
+            if src in info:
+                payload[target][key] = info[src]
     if actions is not None:
         payload["actions"] = {str(pid): Action(a).name for pid, a in enumerate(actions)}
     return payload
@@ -58,7 +63,11 @@ def record_game(cfg: GameConfig, names: Sequence[str], seed: int) -> dict[str, A
     frames = []
     events: list[dict[str, Any]] = []
     while not state.done:
-        actions = [bots[0].act(state, 0), bots[1].act(state, 1)]
+        actions = []
+        for pid, bot in enumerate(bots):
+            t0 = time.perf_counter()
+            actions.append(bot.act(state, pid))
+            enrich_wall_ms(bot, (time.perf_counter() - t0) * 1000)
         frames.append(state_to_dict(state, events, debug_payload(state, cfg, bots, actions), labels))
         events = step(state, actions, cfg)
     frames.append(state_to_dict(state, events, debug_payload(state, cfg, []), labels))

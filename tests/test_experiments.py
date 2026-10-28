@@ -44,6 +44,24 @@ def test_tasks_share_seeds_and_swap_sides():
     assert first[0]["seats"][0]["name"] == "random" and first[1]["seats"][0]["name"] == "randomsafe"
 
 
+def test_random_seeds_and_max_ticks_in_tasks():
+    config = {
+        "name": "E1", "games": 6, "max_ticks": 1000, "random_seeds": True, "seed": 10000,
+        "physics": {"kick": True, "knockback": True, "moving_obstacles": False},
+        "round_robin": ["random", "randomsafe", "planner"],
+    }
+    tasks = build_tasks(config)
+    by_pair = {}
+    for t in tasks:
+        by_pair.setdefault(t["matchup"], []).append(t)
+    seeds_a = [t["seed"] for t in by_pair["Random vs RandomSafe"]]
+    seeds_b = [t["seed"] for t in by_pair["Random vs Planner"]]
+    assert len(set(seeds_a)) == 6
+    assert seeds_a == seeds_b, "każda para w turnieju musi rozgrywać te same wylosowane ziarna map"
+    assert all(t["max_ticks"] == 1000 for t in tasks)
+    assert all(t["physics"] == {"kick": True, "knockback": True, "moving_obstacles": False} for t in tasks)
+
+
 def test_suicide_and_self_kill_are_counted(cfg):
     s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7), **{"+": [(2, 1), (1, 2)]}))
     state, stats = play_measured(cfg, [ScriptBot(cfg, [Action.BOMB]), ScriptBot(cfg, [])], 0, state=s)
@@ -81,7 +99,11 @@ def test_match_task_rows(cfg):
     assert len(rows) == 2 and set(rows[0]) == set(MATCH_COLUMNS)
     assert {rows[0]["result"], rows[1]["result"]} in ({"win", "loss"}, {"draw"})
     def without_time(rs):
-        return [{k: v for k, v in r.items() if not k.startswith("decision_ms")} for r in rs]
+        return [
+            {k: v for k, v in r.items()
+             if not k.startswith("decision_ms") and not k.startswith("cpu_ms") and not k.startswith("rss_kb")}
+            for r in rs
+        ]
 
     assert without_time(rows) == without_time(_match_task(task)), "gra musi być powtarzalna dla tego samego ziarna"
 

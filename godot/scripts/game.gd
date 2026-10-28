@@ -9,8 +9,10 @@ const SPEEDS := [1.0, 2.0, 4.0, 6.0, 10.0, 20.0]
 const PLAYER_HEX := ["4ea8ff", "ff5d73"]
 const MODE_NAMES := {
 	"escape": "ucieczka", "survive": "ratunek (brak ucieczki)", "attack": "atak", "approach": "podchodzenie",
-	"wait": "czekanie", "stunned": "ogłuszony", "montecarlo": "symulacje",
+	"yield": "ustępowanie pola", "wait": "czekanie", "stunned": "ogłuszony", "montecarlo": "symulacje",
+	"exploit": "Q exploit", "explore": "Q explore", "random": "losowy", "randomsafe": "losowy bezpieczny",
 }
+const FAMILY_NAMES := {"random": "losowy", "search": "algorytm", "rl": "AI (RL)", "human": "człowiek"}
 const KEYS_WSAD := {KEY_W: "UP", KEY_S: "DOWN", KEY_A: "LEFT", KEY_D: "RIGHT"}
 const KEYS_ARROWS := {KEY_UP: "UP", KEY_DOWN: "DOWN", KEY_LEFT: "LEFT", KEY_RIGHT: "RIGHT"}
 
@@ -33,6 +35,7 @@ var _held := ["", ""]
 var _accum := 0.0
 var _slider_lock := false
 var _live_over := false
+var _last_compute_totals: Array = []
 
 
 func _ready() -> void:
@@ -108,6 +111,10 @@ func _on_net_message(msg: Dictionary) -> void:
 		"game_over":
 			_live_over = true
 			playing = false
+			var stats: Dictionary = msg.get("stats", {})
+			_last_compute_totals = stats.get("compute_totals", [])
+			if board.state:
+				_update_info(board.state)
 			_update_controls()
 			if AppState.autoquit:
 				print("Gra na żywo zakończona po %d tickach, wynik: %s" % [int(msg["ticks"]), _result_text(msg["winner"])])
@@ -296,6 +303,9 @@ func _update_info(s: Dictionary) -> void:
 	var modes: Dictionary = debug.get("modes", {})
 	var actions: Dictionary = debug.get("actions", {})
 	var values: Dictionary = debug.get("values", {})
+	var families: Dictionary = debug.get("families", {})
+	var compute: Dictionary = debug.get("compute", {})
+	var rationales: Dictionary = debug.get("rationales", {})
 	var lines := PackedStringArray()
 	if live:
 		lines.append("[b]Tick %d[/b]" % int(s["tick"]))
@@ -308,7 +318,11 @@ func _update_info(s: Dictionary) -> void:
 		var status := "żyje" if p["alive"] else "[color=#999999]nie żyje[/color]"
 		if p.get("stunned", false):
 			status += ", ogłuszony"
-		lines.append("[color=#%s][b]%s[/b][/color] %s: %s" % [PLAYER_HEX[pid], "AB"[pid], p.get("name", ""), status])
+		var family := ""
+		if families.has(key):
+			family = " [%s]" % FAMILY_NAMES.get(str(families[key]), str(families[key]))
+		lines.append("[color=#%s][b]%s[/b][/color] %s%s: %s" % [
+			PLAYER_HEX[pid], "AB"[pid], p.get("name", ""), family, status])
 		var details := PackedStringArray()
 		if actions.has(key):
 			details.append("akcja %s" % actions[key])
@@ -317,7 +331,12 @@ func _update_info(s: Dictionary) -> void:
 		if not details.is_empty():
 			lines.append("    " + ", ".join(details))
 		if values.has(key):
-			lines.append("    oceny MC: " + _format_values(values[key]))
+			var label := "oceny Q" if str(families.get(key, "")) == "rl" else "oceny"
+			lines.append("    %s: %s" % [label, _format_values(values[key])])
+		if compute.has(key):
+			lines.append("    zasoby: " + _format_compute(compute[key]))
+		if rationales.has(key):
+			lines.append("    → %s" % str(rationales[key]))
 	var bombs: Array = s["bombs"]
 	if not bombs.is_empty():
 		lines.append("")
@@ -334,7 +353,29 @@ func _update_info(s: Dictionary) -> void:
 			lines.append("[b]Wygrywa %s (%s)[/b]" % ["AB"[winner], winner_name])
 		else:
 			lines.append("[b]Remis[/b]")
+		if _last_compute_totals.size() > 0:
+			lines.append("")
+			lines.append("[b]Koszty decyzji (mecz):[/b]")
+			for tot in _last_compute_totals:
+				lines.append("  %s [%s]: śr. %.2f ms, ops śr. %.1f, RSS śr. %.0f KiB" % [
+					str(tot.get("name", "?")),
+					FAMILY_NAMES.get(str(tot.get("family", "")), str(tot.get("family", "?"))),
+					float(tot.get("wall_ms_mean", 0.0)),
+					float(tot.get("ops_mean", 0.0)),
+					float(tot.get("rss_kb_mean", 0.0)),
+				])
 	info_label.text = "\n".join(lines)
+
+
+func _format_compute(c: Dictionary) -> String:
+	var ms := float(c.get("wall_ms", 0.0))
+	var ops := int(c.get("ops", 0))
+	var rss := float(c.get("rss_kb", 0.0))
+	var detail := str(c.get("detail", ""))
+	var text := "%.2f ms · %d ops · RSS %.0f KiB" % [ms, ops, rss]
+	if detail != "":
+		text += " (%s)" % detail
+	return text
 
 
 static func _result_text(winner: Variant) -> String:

@@ -10,10 +10,12 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import replace
 import itertools
 import json
 import multiprocessing
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -30,7 +32,10 @@ EXPERIMENTS_DIR = PROJECT_ROOT / "configs" / "experiments"
 MATCH_COLUMNS = [
     "experiment", "variant", "matchup", "game_id", "seed", "seat", "bot", "opponent", "result", "ticks",
     "suicides", "self_kill", "died", "death_physics", "escape_episodes", "escape_success",
-    "escapable_episodes", "escapable_success", "escape_ticks_sum", "decision_ms_mean", "decision_ms_max",
+    "escapable_episodes", "escapable_success", "escape_ticks_sum",
+    "decision_ms_mean", "decision_ms_max", "decision_ms_sum",
+    "cpu_ms_mean", "cpu_ms_sum",
+    "ops_mean", "ops_sum", "rss_kb_mean", "rss_kb_max", "family",
     "kicks", "bombs_placed",
 ]
 ESCAPE_COLUMNS = ["experiment", "variant", "scenario", "seed", "bot", "escapable", "success", "ticks"]
@@ -43,8 +48,11 @@ def _spec(bot: str | dict[str, Any]) -> dict[str, Any]:
     return spec
 
 
-def _game_config(physics: bool | dict[str, bool]) -> GameConfig:
-    return load_config().with_physics(physics)
+def _game_config(physics: bool | dict[str, bool], max_ticks: int | None = None) -> GameConfig:
+    cfg = load_config().with_physics(physics)
+    if max_ticks is not None:
+        cfg = replace(cfg, max_ticks=int(max_ticks))
+    return cfg
 
 
 def _bot(spec: dict[str, Any], cfg: GameConfig, seed: int):
@@ -54,7 +62,7 @@ def _bot(spec: dict[str, Any], cfg: GameConfig, seed: int):
 # --- zadania dla procesów ---
 
 def _match_task(task: dict[str, Any]) -> list[dict[str, Any]]:
-    cfg = _game_config(task["physics"])
+    cfg = _game_config(task["physics"], task.get("max_ticks"))
     seed = task["seed"]
     specs = task["seats"]
     bots = [_bot(s, cfg, seed * 2 + seat + 1) for seat, s in enumerate(specs)]
@@ -117,17 +125,41 @@ def build_tasks(config: dict[str, Any], scale: float = 1.0) -> list[dict[str, An
             matchups.append({"variant": config.get("variant", ""), "p1": a, "p2": b})
     for m in config.get("matchups", []):
         matchups.append({"variant": m.get("variant", ""), "p1": _spec(m["p1"]), "p2": _spec(m["p2"]),
-                         "physics": m.get("physics")})
+                         "physics": m.get("physics"), "max_ticks": m.get("max_ticks")})
+
+    use_random_seeds = bool(config.get("random_seeds", False))
+    max_n = max((n_games(f"{m['p1']['label']} vs {m['p2']['label']}") for m in matchups), default=0)
+    if use_random_seeds:
+        rng = random.Random(base_seed)
+        seed_pool: list[int] = []
+        seen: set[int] = set()
+        while len(seed_pool) < max_n:
+            s = rng.randint(1, 10_000_000)
+            if s not in seen:
+                seen.add(s)
+                seed_pool.append(s)
+    else:
+        seed_pool = [base_seed + i for i in range(max_n)]
+
+    default_max_ticks = config.get("max_ticks")
     tasks = []
     for m in matchups:
         physics = m.get("physics")
         if physics is None:
             physics = config.get("physics", False)
+        max_ticks = m.get("max_ticks")
+        if max_ticks is None:
+            max_ticks = default_max_ticks
         label = f"{m['p1']['label']} vs {m['p2']['label']}"
         for i in range(n_games(label)):
             seats = [m["p1"], m["p2"]] if i % 2 == 0 else [m["p2"], m["p1"]]
-            tasks.append({"kind": "match", "experiment": name, "variant": m["variant"], "matchup": label,
-                          "game_id": i, "seed": base_seed + i, "seats": seats, "physics": physics})
+            task_dict: dict[str, Any] = {
+                "kind": "match", "experiment": name, "variant": m["variant"], "matchup": label,
+                "game_id": i, "seed": seed_pool[i], "seats": seats, "physics": physics,
+            }
+            if max_ticks is not None:
+                task_dict["max_ticks"] = int(max_ticks)
+            tasks.append(task_dict)
     return tasks
 
 
@@ -182,6 +214,10 @@ def _cost(task: dict[str, Any]) -> float:
         if s["name"] == "montecarlo":
             p = s["params"]
             cost += p.get("rollouts", 30) * p.get("depth", 8)
+        elif s["name"] in ("planner", "qlearner"):
+            cost += 15.0
+    if task.get("physics"):
+        cost *= 1.8
     return cost
 
 

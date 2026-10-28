@@ -77,3 +77,59 @@ def test_montecarlo_is_deterministic_for_seed(cfg):
         x, y = a.act(s, 0), b.act(s, 0)
         assert x == y and a.debug == b.debug
         step(s, [x, Action.STAY], cfg)
+
+
+def test_randomsafe_refuses_corner_bomb_without_escape(cfg):
+    """BOMB w narożniku bez drogi ucieczki nie przechodzi filtra (1-tick mylił)."""
+    from bomberman.ai.baselines import RandomSafeBot
+
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7), **{"+": [(2, 1), (1, 2)]}))
+    bot = RandomSafeBot(cfg, seed=0)
+    for seed in range(40):
+        bot.rng.seed(seed)
+        assert bot.act(s, 0) != Action.BOMB
+
+
+def test_randomsafe_does_not_walk_back_into_own_bomb(cfg):
+    """RandomSafe po wyjściu poza promień bomby nie wraca w jej krzyż rażenia i nie ginie od własnej bomby."""
+    from bomberman.ai.baselines import RandomSafeBot
+
+    # Bomba gracza A leży na (1,1) z timer=4; A jest już na bezpiecznym (1,4) lub ucieka z (1,1).
+    for seed in range(25):
+        s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+        s.bombs.append(Bomb(0, 0, 1.0, 1.0, 5, 2))
+        s.players[0].bombs_used = 1
+        bot = RandomSafeBot(cfg, seed=seed)
+        for _ in range(7):
+            a = bot.act(s, 0)
+            step(s, [a, Action.STAY], cfg)
+        assert s.players[0].alive, f"RandomSafe zabił się od własnej bomby (seed={seed})"
+
+
+
+def test_planners_do_not_deadlock_on_same_tile(cfg):
+    """Seat yield: przy jednym polu spotkania nie anulują sobie ruchu w nieskończoność."""
+    from bomberman.ai.planner_bot import PlannerBot
+
+    # A i B na tej samej wolnej linii, jedno pole między nimi — obaj chcieliby wejść na (4,3).
+    s = from_layout(put(OPEN_9, A=(3, 3), B=(5, 3)))
+    a = PlannerBot(cfg, seed=1)
+    b = PlannerBot(cfg, seed=2)
+    start = (s.player_cell(0), s.player_cell(1))
+    w = s.width
+    delta = {Action.UP: -w, Action.DOWN: w, Action.LEFT: -1, Action.RIGHT: 1}
+    progressed = False
+    for _ in range(12):
+        acts = [a.act(s, 0), b.act(s, 1)]
+        if acts[0] in delta and acts[1] in delta:
+            t0 = s.player_cell(0) + delta[acts[0]]
+            t1 = s.player_cell(1) + delta[acts[1]]
+            assert t0 != t1, f"oba Plannery celują w {t0}"
+        before_bombs = len(s.bombs)
+        step(s, acts, cfg)
+        if (s.player_cell(0), s.player_cell(1)) != start or len(s.bombs) != before_bombs:
+            progressed = True
+            break
+        if s.done:
+            break
+    assert progressed, "Planner↔Planner zablokowani (brak postępu przez 12 ticków)"

@@ -1,7 +1,7 @@
 {
   "config": {
     "name": "E5",
-    "title": "Skuteczność ucieczki w 500 losowych sytuacjach zagrożenia",
+    "title": "Skuteczność ucieczki w 500 losowych sytuacjach zagrożenia (4 warianty środowiska, 5 botów)",
     "kind": "escape",
     "scenarios": 500,
     "seed": 50000,
@@ -11,28 +11,47 @@
         "physics": false
       },
       {
+        "variant": "bez fizyki + przeszkody",
+        "physics": {
+          "kick": false,
+          "knockback": false,
+          "moving_obstacles": true
+        }
+      },
+      {
         "variant": "z fizyką",
-        "physics": true
+        "physics": {
+          "kick": true,
+          "knockback": true,
+          "moving_obstacles": false
+        }
+      },
+      {
+        "variant": "z fizyką + przeszkody",
+        "physics": {
+          "kick": true,
+          "knockback": true,
+          "moving_obstacles": true
+        }
       }
     ],
     "bots": [
       "random",
       "randomsafe",
       "planner",
-      "planner_static",
-      "planner_nophysics",
       {
         "name": "montecarlo",
         "params": {
           "rollouts": 30,
           "depth": 8
         }
-      }
+      },
+      "qlearner"
     ]
   },
   "scale": 1.0,
-  "tasks": 1000,
+  "tasks": 2000,
   "workers": 4,
-  "seconds": 37.9,
+  "seconds": 98.0,
   "python": "3.12.3"
 }

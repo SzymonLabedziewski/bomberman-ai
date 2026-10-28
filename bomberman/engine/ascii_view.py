@@ -5,8 +5,6 @@ from __future__ import annotations
 from bomberman.engine import physics
 from bomberman.engine.state import BOX, WALL, GameState
 
-LEGEND = "A/B gracze (a/b na bombie, x martwy), 1-9 bomba z zapalnikiem, * ogień, + skrzynia, # ściana, O przeszkoda"
-
 
 def render(state: GameState, names: list[str] | None = None) -> str:
     w, h = state.width, state.height

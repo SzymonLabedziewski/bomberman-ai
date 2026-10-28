@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 
 from bomberman.config import GameConfig
 from bomberman.engine import physics
-from bomberman.engine.rules import step
+from bomberman.engine.rules import bomb_at, obstacle_at, step
 from bomberman.engine.state import BOX, DIR4, EMPTY, WALL, Action, Cell, GameState
 
 _STAY2 = (Action.STAY, Action.STAY)
@@ -145,6 +145,37 @@ def with_kick_threats(state: GameState, me: int, timeline: list[TickInfo], cfg: 
             if fire[t] or taken[t] else info for t, info in enumerate(timeline)]
 
 
+def opponent_reach(state: GameState, me: int, horizon: int,
+                   start: Cell | None = None) -> dict[Cell, int]:
+    """Najwcześniejszy tick, w którym przeciwnik może stanąć na danym polu.
+
+    `start` pozwala liczyć zasięg na planszy hipotetycznej od pola, na którym przeciwnik
+    stoi naprawdę (w stanie hipotetycznym mógł już zginąć, bo zakładamy, że stoi w miejscu).
+    """
+    opp = state.players[1 - me]
+    if start is None:
+        if not opp.alive:
+            return {}
+        start = state.player_cell(opp.id)
+    w = state.width
+    mine = state.player_cell(me)
+    dist = {start: 0}
+    queue = deque([start])
+    while queue:
+        c = queue.popleft()
+        d = dist[c] + 1
+        if d > horizon:
+            continue
+        for n in (c - w, c + w, c - 1, c + 1):
+            if n in dist or n == mine or state.grid[n] != EMPTY or bomb_at(state, n) is not None:
+                continue
+            if state.obstacles and obstacle_at(state, n):
+                continue
+            dist[n] = d
+            queue.append(n)
+    return dist
+
+
 def danger_ticks(timeline: list[TickInfo]) -> dict[Cell, int]:
     """Pole -> pierwszy tick (od teraz), w którym pojawi się w nim ogień."""
     first: dict[Cell, int] = {}
@@ -160,15 +191,14 @@ def in_danger(timeline: list[TickInfo], cell: Cell) -> bool:
 
 
 def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameConfig | None = None,
-                start: Cell | None = None, start_t: int = 0, static: bool = False,
+                start: Cell | None = None, start_t: int = 0,
                 best_effort: bool = False, contested: dict[Cell, int] | None = None,
-                collect: set[Cell] | None = None) -> list[Cell] | None:
+                collect: set[Cell] | None = None,
+                stats: dict | None = None) -> list[Cell] | None:
     """Najkrótsza (w tickach) droga do pola, w którym nie grozi już ogień ani odrzut.
 
     Zwraca listę pól, po jednym na tick (pierwsze to pole startowe), albo None, gdy ucieczki nie ma.
     - `start`, `start_t`: szukanie od innego pola/ticku (np. "czy po tym ruchu da się uciec?").
-    - `static`: wariant bez czasu do eksperymentów; każde pole, które kiedykolwiek będzie w ogniu,
-      jest traktowane jako groźne przez cały czas.
     - `best_effort`: gdy ucieczki nie ma, zwraca drogę, na której gracz przeżyje najdłużej.
     - `contested`: pole -> najwcześniejszy tick, w którym może tam stanąć przeciwnik. Takich pól
       ścieżka unika, bo jednoczesne wejście na to samo pole zatrzymuje obu graczy.
@@ -176,6 +206,8 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
       ("bezpieczny obszar"); przeszukiwanie nie kończy się wtedy na pierwszym z nich.
     """
     if not state.players[me].alive:
+        if stats is not None:
+            stats["nodes"] = 0
         return None
     w = state.width
     last = len(timeline) - 1
@@ -183,9 +215,6 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
     other = 1 - me
 
     flames_at = [info.flames for info in timeline]
-    if static and last > 0:
-        union: set[Cell] = set().union(*flames_at[1:])
-        flames_at = [flames_at[0]] + [union] * last
 
     last_danger: dict[Cell, int] = {}
     for t in range(1, last + 1):
@@ -200,6 +229,8 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
         if collect is None or start_t >= last:
             if collect is not None:
                 collect.add(src)
+            if stats is not None:
+                stats["nodes"] = 1
             return [src]
         collect.add(src)
         first_goal = (src, start_t)
@@ -208,6 +239,12 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
     parent: dict[tuple[Cell, int], tuple[tuple[Cell, int], list[Cell]] | None] = {(src, start_t): None}
     queue = deque([(src, start_t)])
     deepest = (src, start_t)
+
+    def _finish(path: list[Cell] | None) -> list[Cell] | None:
+        if stats is not None:
+            stats["nodes"] = len(parent)
+        return path
+
     while queue:
         c, t = queue.popleft()
         if t >= last:
@@ -245,7 +282,7 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
             parent[node] = ((c, t), segment)
             if node[1] >= last or node[1] >= last_danger.get(node[0], 0):
                 if collect is None:
-                    return _reconstruct(parent, node, src)
+                    return _finish(_reconstruct(parent, node, src))
                 collect.add(node[0])
                 if first_goal is None:
                     first_goal = node
@@ -253,10 +290,10 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
                 deepest = node
             queue.append(node)
     if first_goal is not None:
-        return _reconstruct(parent, first_goal, src)
+        return _finish(_reconstruct(parent, first_goal, src))
     if best_effort:
-        return _reconstruct(parent, deepest, src)
-    return None
+        return _finish(_reconstruct(parent, deepest, src))
+    return _finish(None)
 
 
 def _reconstruct(parent: dict, node: tuple[Cell, int], src: Cell) -> list[Cell]:

@@ -53,14 +53,6 @@ def test_no_escape_when_trapped(cfg):
     assert survive is not None and survive[0] == s.player_cell(0)
 
 
-def test_static_variant_cannot_cross_blast_zone(cfg):
-    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
-    step(s, [Action.BOMB, Action.STAY], cfg)
-    timeline = predict(s, 10, cfg)
-    assert escape_path(s, 0, timeline, cfg) is not None
-    assert escape_path(s, 0, timeline, cfg, static=True) is None
-
-
 def test_safe_cell_needs_no_escape(cfg):
     s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
     s.bombs.append(Bomb(0, 1, 7.0, 5.0, 3, 2))

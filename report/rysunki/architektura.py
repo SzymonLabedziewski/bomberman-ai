@@ -11,7 +11,7 @@ from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 # klucz: (x, y, szerokość, wysokość, podpis)
 BOXES = {
     "engine": (0.6, 3.2, 2.2, 1.0, "engine\nzasady + fizyka, step()"),
-    "ai": (0.6, 1.2, 2.2, 1.0, "ai\npredict, escape_path,\nPlanner, MonteCarlo"),
+    "ai": (0.6, 1.2, 2.2, 1.0, "ai\npredict, escape_path,\nPlanner, MC, QLearner"),
     "exp": (3.4, 1.2, 2.2, 1.0, "experiments\nrunner, metryki, analiza"),
     "server": (3.4, 3.2, 2.2, 1.0, "server.py\nWebSocket,\nsummary.json"),
     "results": (3.4, -0.6, 2.2, 0.9, "results/\nCSV, wykresy, summary.json"),

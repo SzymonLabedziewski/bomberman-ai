@@ -2,11 +2,10 @@ extends Control
 ## Menu główne. Interfejs jest budowany w kodzie, dzięki czemu pliki .tscn są minimalne
 ## i nie powodują konfliktów przy scalaniu.
 
-const FALLBACK_BOTS := ["random", "randomsafe", "planner", "planner_static", "planner_nophysics", "montecarlo"]
+const FALLBACK_BOTS := ["random", "randomsafe", "planner", "montecarlo", "qlearner"]
 const FALLBACK_LABELS := {
 	"human": "Człowiek", "random": "Random", "randomsafe": "RandomSafe", "planner": "Planner",
-	"planner_static": "Planner (bez czasu)", "planner_nophysics": "Planner (bez fizyki)",
-	"montecarlo": "MonteCarlo",
+	"montecarlo": "MonteCarlo", "qlearner": "Q-Learning (AI)",
 }
 
 var status_label: Label
@@ -158,7 +157,7 @@ func _build_ui() -> void:
 	title.add_theme_font_size_override("font_size", 52)
 	outer.add_child(title)
 	var subtitle := Label.new()
-	subtitle.text = "Planner (BFS w czasie) i Monte Carlo na siatce z fizyką"
+	subtitle.text = "Planner (BFS w czasie), Monte Carlo i Q-Learning (AI) na siatce z fizyką"
 	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	subtitle.add_theme_color_override("font_color", Color(0.75, 0.75, 0.8))
 	outer.add_child(subtitle)

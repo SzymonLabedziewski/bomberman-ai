@@ -1,19 +1,22 @@
 # Bomberman AI
 
-Dwa boty grają w Bombermana na małej siatce i przewidują, które pola i kiedy staną się niebezpieczne.
+Boty grają w Bombermana na małej siatce. Są trzy rodziny decydentów:
 
-- **Planner** (Bot A) planuje bezpieczne ścieżki przeszukiwaniem wszerz po stanach (pole, tick).
-- **MonteCarlo** (Bot B) wybiera akcję na podstawie krótkich losowych symulacji dalszej gry.
-- **Random** i **RandomSafe** to boty bazowe do porównań.
+- **Losowe** — `random`, `randomsafe` (baseline).
+- **Algorytmiczne** — `planner` (BFS po stanach pole×tick), `montecarlo` (krótkie symulacje).
+- **AI (RL)** — `qlearner` (tabular Q-learning: trening offline, w meczu odczyt `Q(s,a)`).
+
+Każda decyzja zapisuje telemetrię (czas, ops, RSS) — widać koszt „gotowego” searchu vs koszt nauczonego AI.
 
 Rozszerzenia:
 
 - **fizyka**: kopanie i ślizg bomb z tarciem, zderzenia z restytucją i zachowaniem pędu, odrzut po wybuchu, ruchome przeszkody;
-- **silnik gry Godot 4**: gra na żywo (także człowiek kontra bot), nakładki pokazujące przewidywania AI, powtórki, ekran wyników i turniej na żywo.
+- **silnik gry Godot 4**: gra na żywo (także człowiek kontra bot), nakładki, koszty decyzji, powtórki, ekran wyników i turniej na żywo.
 
 Cała logika gry, fizyka, boty i eksperymenty są w Pythonie. Godot tylko rysuje stan i wysyła wejście gracza przez WebSocket.
 
-Dokumenty: [zasady gry i fizyki](docs/zasady.md), [protokół Python ↔ Godot](docs/protokol.md), [sprawozdanie](report/sprawozdanie.md), [prezentacja](report/prezentacja.md).
+Dokumenty: [zasady gry i fizyki](docs/zasady.md), [protokół Python ↔ Godot](docs/protokol.md),
+[Q-learning — wnioski i metryki](docs/qlearning.md), [sprawozdanie](report/sprawozdanie.md), [prezentacja](report/prezentacja.md).
 
 ## Wymagania
 
@@ -23,8 +26,8 @@ Dokumenty: [zasady gry i fizyki](docs/zasady.md), [protokół Python ↔ Godot](
 | Godot | 4.7.2 Standard (nie .NET) | wizualizacja i gra na żywo (opcjonalnie) |
 | pandoc + xelatex | dowolna aktualna | tylko do zbudowania PDF ze sprawozdania |
 
-Biblioteki Pythona (`requirements.txt`, wersje przypięte): `websockets`, `pandas`, `matplotlib`, `pytest`.
-Rdzeń gry i boty korzystają tylko z biblioteki standardowej.
+Biblioteki Pythona (`requirements.txt`, wersje przypięte): `websockets`, `pandas`, `matplotlib`, `pytest`, `psutil`.
+Rdzeń gry i boty (poza pomiarem RSS) korzystają z biblioteki standardowej.
 Nie trzeba pobierać żadnych danych: wszystkie gry i sytuacje testowe generuje symulator z seedów zapisanych w `configs/experiments/`.
 
 ## Instalacja od zera
@@ -58,19 +61,31 @@ pip install -r requirements.txt
 python -m pytest
 ```
 
-Testy (ponad 90) trwają kilka sekund. Sprawdzają zasady gry, fizykę (wzory na drogę hamowania, zachowanie pędu
-i energii, odbicia, odrzut), przewidywanie zagrożeń, boty, metryki i serwer.
+Testy (111) trwają kilka sekund. Sprawdzają zasady gry, fizykę (wzory na drogę hamowania, zachowanie pędu
+i energii, odbicia, odrzut), przewidywanie zagrożeń, boty, Q-learning, metryki i serwer.
 
 ## Uruchomienie
+
+### Trening Q-learning (AI)
+
+```powershell
+python -m bomberman train --episodes 15000 --opponent montecarlo --out bomberman/ai/models/q_pure.json
+python -m bomberman train --episodes 20000 --opponent montecarlo --physics --out bomberman/ai/models/q_pure_physics.json
+```
+
+Zapisuje tablicę Q oraz `*.train.meta.json` (czas treningu, peak RSS, winrate ewaluacji) — koszt **utworzenia** AI.
+Preferowane tablice w grze: `bomberman/ai/models/q_pure.json` (bez fizyki) oraz `bomberman/ai/models/q_pure_physics.json` (z fizyką).
 
 ### Gra w terminalu (bez Godota)
 
 ```powershell
 python -m bomberman play --p1 planner --p2 montecarlo --delay 0.2
+python -m bomberman play --p1 qlearner --p2 randomsafe --stats
 python -m bomberman play --p1 planner --p2 montecarlo --physics --seed 3 --save-replay
 ```
 
-- Boty: `random`, `randomsafe`, `planner`, `planner_static` (bez uwzględniania czasu), `planner_nophysics` (predykcja bez fizyki), `montecarlo`.
+- Boty: `random`, `randomsafe`, `planner`, `montecarlo`, `qlearner` (fizykę włącza `--physics`).
+- `--stats` wypisuje średni czas decyzji, ops i RSS (bez animacji).
 - Fizyka: `--physics` włącza wszystko, a `--kick`, `--knockback` i `--obstacles` pojedyncze elementy.
 - `--save-replay [PLIK]` zapisuje powtórkę do odtworzenia w Godocie (domyślnie w `results/replays/`).
 
@@ -115,9 +130,28 @@ godot --path godot -- --results --chart=E1_E2_winrate
 godot --headless --path godot -- --live=planner,montecarlo --tps=30 --autoquit
 ```
 
+## Import artefaktów (modele, wyniki, wykresy)
+
+Po sklonowaniu albo po ściągnięciu PR sprawdź, czy są wszystkie wygenerowane rzeczy
+(modele Q, CSV, `tables.md`, PNG, `summary.json`):
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File docs\import_artifacts.ps1 -Setup -Analyze -Test
+```
+
+```bash
+# Linux / WSL
+bash docs/import_artifacts.sh --setup --analyze --test
+```
+
+Skrypt wypisuje inwentarz i oznaczy `[BRAK]`, jeśli czegoś nie ma. Brakujące modele:
+`bash docs/train_pure_q.sh`. Pełny benchmark: `bash docs/run_full_benchmark.sh`
+(oraz `docs/run_obstacles_experiments.sh` dla wariantów z przeszkodami).
+
 ## Odtworzenie wyników
 
-Jedno polecenie uruchamia wszystkie eksperymenty E1–E5, liczy statystyki, rysuje wykresy i zapisuje powtórki demonstracyjne:
+Jedno polecenie uruchamia wszystkie eksperymenty (E1, E2, E4–E6), liczy statystyki, rysuje wykresy i zapisuje powtórki demonstracyjne:
 
 ```powershell
 python -m bomberman reproduce
@@ -126,7 +160,7 @@ python -m bomberman reproduce
 - Czas: około 25 minut na 4 wątkach (laptop z Intel Core i7-6600U). Liczbę procesów zmienia `--workers N`.
 - `python -m bomberman reproduce --quick` robi to samo na 10% gier (około 2,5 minuty) i zapisuje wyniki w `results/quick/`.
 - Wyniki trafiają do `results/`:
-  - `E1.csv` … `E5.csv` (jeden wiersz na gracza w grze albo na sytuację testową) i `E*.meta.json` (konfiguracja i czas);
+  - `E1.csv` … `E6.csv` (jeden wiersz na gracza w grze albo na sytuację testową), `E*.meta.json` oraz `ai_cost_ledger.json`;
   - `plots/*.png` (wykresy do sprawozdania);
   - `tables.md` (tabele do sprawozdania);
   - `summary.json` (dane dla ekranu wyników w Godocie);
@@ -134,7 +168,7 @@ python -m bomberman reproduce
 - Pojedynczy eksperyment i sama analiza:
 
   ```powershell
-  python -m bomberman experiment configs/experiments/E3.json --workers 4 --scale 0.5 --out results/tmp
+  python -m bomberman experiment configs/experiments/E4.json --workers 4 --scale 0.5 --out results/tmp
   python -m bomberman analyze --out results/tmp
   ```
 
@@ -143,11 +177,13 @@ powtarzalne co do gry. Czas decyzji zależy od komputera i od liczby równolegle
 
 | Eksperyment | Co sprawdza |
 |---|---|
-| E1 | turniej każdy z każdym bez fizyki (200 gier na parę, 100 dla Planner vs MonteCarlo) |
-| E2 | ten sam turniej z pełną fizyką |
-| E3 | wersje predykcji Plannera (pełna, bez czasu, bez fizyki) przeciw Monte Carlo, z fizyką |
-| E4 | Monte Carlo z K ∈ {10, 30, 100} symulacjami i głębokością D ∈ {4, 8, 12} przeciw Plannerowi |
-| E5 | ucieczka z 500 losowych sytuacji zagrożenia, bez fizyki i z fizyką |
+| E1 | turniej 5 botów (w tym Q-Learning) bez fizyki, ~200 gier/parę, limit 200 ticków |
+| E1_obs | jak E1, ale z ruchomymi przeszkodami (bez kopania/odrzutu) |
+| E2 | ten sam turniej z fizyką (kopanie + odrzut, **bez** przeszkód) |
+| E2_obs | jak E2 + ruchome przeszkody |
+| E4 | Monte Carlo z K ∈ {10, 30, 100} i D ∈ {4, 8, 12} przeciw Plannerowi |
+| E5 | ucieczka z 500 sytuacji × 4 warianty środowiska (macierz fizyka × przeszkody) |
+| E6 | Q-Learning vs RandomSafe / Planner / MonteCarlo (wyodrębnione z turniejów) + koszty |
 
 ## Konfiguracja
 
@@ -160,17 +196,17 @@ powtarzalne co do gry. Czas decyzji zależy od komputera i od liczby równolegle
 
 ```text
 bomberman/
-  __main__.py      CLI: play | serve | experiment | analyze | reproduce
+  __main__.py      CLI: play | serve | train | experiment | analyze | reproduce
   engine/          stan gry, plansza z seeda, zasady (step), fizyka, zapis do JSON, podgląd ASCII
-  ai/              predykcja zagrożeń i BFS ucieczki (danger.py), Planner, Monte Carlo, boty bazowe
+  ai/              predykcja, Planner, Monte Carlo, Q-learning (`qlearner`), telemetria, models/
   experiments/     zadania i równoległe uruchamianie, metryki, scenariusze ucieczki, analiza
   server.py        serwer WebSocket dla Godota
   match.py         wspólne nagrywanie gier i dane dla nakładek
-configs/           default.json i konfiguracje eksperymentów
+configs/           default.json i konfiguracje eksperymentów (E1, E2, E4–E6)
 tests/             testy pytest
 godot/             projekt Godota: scenes/ (Menu, Game, Results), scripts/, mock/replay.json
-results/           wyniki eksperymentów, wykresy, summary.json, powtórki
-docs/              zasady gry i fizyki, protokół
+results/           wyniki eksperymentów, wykresy, summary.json, ai_cost_ledger.json, powtórki
+docs/              zasady gry i fizyki, protokół, Q-learning i ewolucja AI
 report/            sprawozdanie i prezentacja
 ```
 
