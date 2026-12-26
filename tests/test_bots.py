@@ -3,6 +3,7 @@ import pytest
 from bomberman.ai.base import BaseBot
 from bomberman.ai.montecarlo_bot import MonteCarloBot
 from bomberman.ai.registry import BOT_NAMES, make_bot
+from bomberman.realtime.ai_driver import DEFAULT_WEIGHTS_PATH
 from bomberman.engine import Action, Bomb, from_layout, legal_actions, new_game, step
 from tests.conftest import OPEN_9, put
 
@@ -31,6 +32,8 @@ def play(cfg, bot0, bot1, seed, max_ticks=200):
 
 @pytest.mark.parametrize("name", BOT_NAMES)
 def test_bots_return_legal_actions(cfg, name):
+    if name == "pure_ai" and not DEFAULT_WEIGHTS_PATH.exists():
+        pytest.skip("brak wag Pure AI (katalog models/ nie jest w repozytorium)")
     for seed in range(3):
         bot = make_bot(name, cfg, seed, **FAST_PARAMS.get(name, {}))
         play(cfg, bot, make_bot("randomsafe", cfg, seed + 100), seed, max_ticks=60)

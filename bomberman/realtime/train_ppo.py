@@ -1,7 +1,8 @@
 """Trening Pure AI V2: Recurrent Maskable PPO (ResNet-lite + GRU) z warm-startem Behavior Cloning.
 
 Przebieg:
-1. BC: Planner i MonteCarlo grają, sieć (razem z GRU i krytykiem) uczy się na ich epizodach.
+1. BC: Planner i MonteCarlo grają, sieć (razem z GRU i krytykiem) uczy się na ich epizodach. Potem DAgger: gra sieć,
+   a Planner podpowiada, co zrobić w stanach, do których sama doprowadziła.
 2. PPO: self-play, liga PFSP i boty; kara KL do modelu BC wygasa, więc bot nie traci umiejętności na starcie,
    a potem może przerosnąć nauczycieli.
 3. Co `eval_every_steps` walidacja na osobnych ziarnach i bramka promocji do wag produkcyjnych.
@@ -34,7 +35,7 @@ from torch.distributions import Categorical
 from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
 from bomberman.realtime.obs_rt import CANONICAL_H, CANONICAL_W, NUM_ACTIONS, OBS_SCALAR_DIM, OBS_SPATIAL_CH
 from bomberman.realtime.rewards_rt import RewardConfig
-from bomberman.realtime.vec_env_rt import EnvContext, VecRealtimeEnv, collect_demo_game
+from bomberman.realtime.vec_env_rt import EnvContext, VecRealtimeEnv, collect_dagger_game, collect_demo_game
 from bomberman.realtime.weights_gate import check_and_promote, run_heldout_eval
 
 RUNS_DIR = Path("models/rt_pure_ai/runs")
@@ -73,11 +74,14 @@ class PPOConfig:
     eval_screen_games: int = 20
     eval_confirm_games: int = 50
     rollback_margin: float = 0.15    # tyle poniżej rekordu przez 3 walidacje z rzędu = cofnięcie wag
-    bc_steps: int = 500_000
+    bc_steps: int = 400_000
     bc_epochs: int = 8
     bc_lr: float = 5e-4
+    dagger_rounds: int = 4
+    dagger_steps: int = 100_000      # nowe kroki na rundę
+    dagger_epochs: int = 3
     kickstart_coef: float = 0.30     # waga KL(BC || polityka) na starcie PPO
-    kickstart_steps: int = 3_000_000
+    kickstart_steps: int = 1_000_000
     seed: int = 42
     device: str = "auto"
     run_id: str = ""
@@ -131,74 +135,72 @@ def aux_loss_fn(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 # --- Behavior Cloning ---
 
 
-def collect_demos(cfg: PPOConfig, reward_cfg: RewardConfig) -> list[dict[str, np.ndarray]]:
-    episodes: list[dict[str, np.ndarray]] = []
-    n = 0
-    t0 = time.perf_counter()
-    rng = random.Random(cfg.seed + 777)
-    ctx = mp.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=cfg.num_workers, mp_context=ctx) as pool:
-        while n < cfg.bc_steps:
-            jobs = [(rng.randint(1, 900_000_000), cfg.frame_skip, reward_cfg) for _ in range(cfg.num_workers * 4)]
-            for eps in pool.map(collect_demo_game, jobs):
-                episodes.extend(eps)
-                n += sum(len(e["act"]) for e in eps)
-            print(f"[BC] demonstracje: {n}/{cfg.bc_steps} kroków, {len(episodes)} epizodów, "
-                  f"{time.perf_counter() - t0:.0f} s", flush=True)
-    return episodes
+class DemoBuffer:
+    """Demonstracje w ciągłych tablicach. `np.empty` rezerwuje RAM dopiero przy zapisie stron."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.size = 0
+        self.arrays: dict[str, np.ndarray] = {}
+        self.offsets: list[int] = []
+        self.lengths: list[int] = []
+
+    def append(self, ep: dict[str, np.ndarray]) -> None:
+        n = len(ep["act"])
+        if n == 0 or self.size + n > self.capacity:
+            return
+        for k, v in ep.items():
+            if k not in self.arrays:
+                self.arrays[k] = np.empty((self.capacity, *v.shape[1:]), dtype=v.dtype)
+            self.arrays[k][self.size : self.size + n] = v
+        self.offsets.append(self.size)
+        self.lengths.append(n)
+        self.size += n
 
 
-def pack_streams(lengths: list[int], n_streams: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    """Układa epizody w `n_streams` równoległych strumieni. Zwraca indeksy klatek [L, B] i flagi startu epizodu."""
-    offsets = np.concatenate([[0], np.cumsum(lengths)])
+def pack_streams(episodes: list[tuple[int, int]], n_streams: int,
+                 rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Układa epizody (offset, długość) w równoległe strumienie: indeksy klatek [L, B] i flagi startu epizodu."""
     streams: list[list[np.ndarray]] = [[] for _ in range(n_streams)]
+    starts: list[list[np.ndarray]] = [[] for _ in range(n_streams)]
     fill = np.zeros(n_streams, dtype=np.int64)
-    for ep in rng.permutation(len(lengths)):
+    for i in rng.permutation(len(episodes)):
+        off, n = episodes[i]
         s = int(np.argmin(fill))
-        streams[s].append(np.arange(offsets[ep], offsets[ep + 1]))
-        fill[s] += lengths[ep]
+        streams[s].append(np.arange(off, off + n))
+        starts[s].append(np.arange(n) == 0)
+        fill[s] += n
     length = int(fill.min())
-    idx = np.stack([np.concatenate(s)[:length] for s in streams], axis=1)
-    is_start = np.zeros(int(offsets[-1]), dtype=np.bool_)
-    is_start[offsets[:-1]] = True
-    return idx, is_start[idx]
+    return (np.stack([np.concatenate(s)[:length] for s in streams], axis=1),
+            np.stack([np.concatenate(s)[:length] for s in starts], axis=1))
 
 
-def merge_episodes(eps: list[dict[str, np.ndarray]]) -> tuple[dict[str, torch.Tensor], list[int]]:
-    """Skleja epizody w tablice, zwalniając je po drodze (inaczej szczyt RAM byłby dwa razy większy)."""
-    lengths = [len(e["act"]) for e in eps]
-    out = {}
-    for k in list(eps[0]):
-        arr = np.empty((sum(lengths), *eps[0][k].shape[1:]), dtype=eps[0][k].dtype)
-        pos = 0
-        for e, n in zip(eps, lengths):
-            arr[pos : pos + n] = e.pop(k)
-            pos += n
-        out[k] = torch.from_numpy(arr)
-    return out, lengths
+def imitation_warmstart(model: ActorCriticResNetGRU, cfg: PPOConfig, reward_cfg: RewardConfig, device: torch.device,
+                        run_dir: Path) -> None:
+    """Klonowanie nauczycieli, a potem rundy DAgger: uczeń gra, nauczyciel podpisuje stany, uczeń się douczy.
 
-
-def bc_warmstart(model: ActorCriticResNetGRU, cfg: PPOConfig, reward_cfg: RewardConfig, device: torch.device) -> None:
-    """Klonowanie nauczycieli z ciągłym stanem GRU (truncated BPTT) i jednoczesnym uczeniem krytyka."""
-    episodes = [e for e in collect_demos(cfg, reward_cfg) if len(e["act"]) > 0]
-    n_val = max(1, len(episodes) // 20)
-    splits = {"val": episodes[:n_val], "train": episodes[n_val:]}
-    del episodes
-    data = {name: merge_episodes(eps) for name, eps in splits.items()}
-    del splits
+    Stan GRU płynie przez całe epizody (truncated BPTT), a krytyk uczy się zwrotów z tych samych gier.
+    """
+    longest = 2_000   # najdłuższy epizod: 120 s * 15 decyzji/s, z zapasem
+    batch = cfg.num_workers * 4
+    buf = DemoBuffer(cfg.bc_steps + cfg.dagger_rounds * cfg.dagger_steps + 2 * batch * longest)
     rng = np.random.default_rng(cfg.seed)
+    seeds = random.Random(cfg.seed + 777)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.bc_lr, eps=1e-5, weight_decay=1e-4)
 
-    def run_epoch(name: str, train: bool) -> dict[str, float]:
-        tensors, lengths = data[name]
-        n_streams = min(64, len(lengths))
-        idx, starts = pack_streams(lengths, n_streams, rng)
+    def run_epoch(train: bool) -> dict[str, float]:
+        # Co dwudziesty epizod służy wyłącznie do walidacji
+        eps = [(o, n) for i, (o, n) in enumerate(zip(buf.offsets, buf.lengths)) if (i % 20 == 19) != train]
+        n_streams = min(64, len(eps))
+        if n_streams == 0:
+            return {}
+        idx, starts = pack_streams(eps, n_streams, rng)
         h = model.initial_state(n_streams, device=device)
         sums = {"ce": 0.0, "acc": 0.0, "vf": 0.0, "aux": 0.0}
         n_batches = 0
         for t0 in range(0, idx.shape[0] - cfg.seq_len + 1, cfg.seq_len):
-            sel = torch.from_numpy(idx[t0 : t0 + cfg.seq_len])
-            b = {k: v[sel].to(device) for k, v in tensors.items()}
+            sel = idx[t0 : t0 + cfg.seq_len]
+            b = {k: torch.from_numpy(v[sel]).to(device) for k, v in buf.arrays.items()}
             st = torch.from_numpy(starts[t0 : t0 + cfg.seq_len]).to(device)
             with torch.set_grad_enabled(train):
                 logits, vals, h, aux = model.forward_sequence(b["sp"].float(), b["sc"], st, h, return_aux=True)
@@ -220,15 +222,51 @@ def bc_warmstart(model: ActorCriticResNetGRU, cfg: PPOConfig, reward_cfg: Reward
             n_batches += 1
         return {k: v / max(1, n_batches) for k, v in sums.items()}
 
-    for ep in range(cfg.bc_epochs):
-        for g in opt.param_groups:
-            g["lr"] = cfg.bc_lr * 0.5 * (1.0 + math.cos(math.pi * ep / max(1, cfg.bc_epochs)))
-        model.train()
-        tr = run_epoch("train", True)
-        model.eval()
-        va = run_epoch("val", False)
-        print(f"[BC] epoka {ep + 1}/{cfg.bc_epochs} | trening ce={tr['ce']:.3f} acc={tr['acc']:.3f} | "
-              f"walidacja ce={va['ce']:.3f} acc={va['acc']:.3f} vf={va['vf']:.3f} aux={va['aux']:.3f}", flush=True)
+    def fit(name: str, epochs: int, lr: float) -> None:
+        for ep in range(epochs):
+            for g in opt.param_groups:
+                g["lr"] = lr * 0.5 * (1.0 + math.cos(math.pi * ep / max(1, epochs)))
+            model.train()
+            tr = run_epoch(True)
+            model.eval()
+            va = run_epoch(False)
+            print(f"[{name}] epoka {ep + 1}/{epochs} | trening ce={tr.get('ce', 0):.3f} acc={tr.get('acc', 0):.3f} | "
+                  f"walidacja ce={va.get('ce', 0):.3f} acc={va.get('acc', 0):.3f} vf={va.get('vf', 0):.3f} "
+                  f"aux={va.get('aux', 0):.3f}", flush=True)
+
+    ctx = mp.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=cfg.num_workers, mp_context=ctx) as pool:
+        t0 = time.perf_counter()
+        while buf.size < cfg.bc_steps:
+            jobs = [(seeds.randint(1, 900_000_000), cfg.frame_skip, reward_cfg) for _ in range(batch)]
+            for eps in pool.map(collect_demo_game, jobs):
+                for ep in eps:
+                    buf.append(ep)
+        print(f"[BC] {buf.size} kroków, {len(buf.lengths)} epizodów, {time.perf_counter() - t0:.0f} s", flush=True)
+        fit("BC", cfg.bc_epochs, cfg.bc_lr)
+
+        for rnd in range(1, cfg.dagger_rounds + 1):
+            student = run_dir / f"dagger_{rnd}.npz"
+            model.export_numpy_weights(student)
+            goal = min(buf.size + cfg.dagger_steps, buf.capacity - longest)   # bez miejsca nie ma na co czekać
+            infos: list[dict[str, Any]] = []
+            t0 = time.perf_counter()
+            while buf.size < goal:
+                # Połowa gier bez pomocy nauczyciela: mierzy ucznia i pokazuje skutki jego własnych błędów
+                jobs2 = [(seeds.randint(1, 900_000_000), cfg.frame_skip, reward_cfg, str(student), 0.5 * (i % 2))
+                         for i in range(batch)]
+                for ep, info in pool.map(collect_dagger_game, jobs2):
+                    buf.append(ep)
+                    infos.append(info)
+            solo = [i for i in infos if i["beta"] == 0.0]
+            bombs = sum(i["bombs"] for i in solo)
+            sk = sum(i["self_kill"] for i in solo)
+            print(f"[DAgger {rnd}/{cfg.dagger_rounds}] uczeń przed rundą ({len(solo)} gier): "
+                  f"samobójstwa={sk / len(solo):.2f} na bombę={sk / max(1, bombs):.3f} bomby={bombs / len(solo):.1f} "
+                  f"czas={sum(i['seconds'] for i in solo) / len(solo):.0f}s | bufor {buf.size} | "
+                  f"{time.perf_counter() - t0:.0f} s", flush=True)
+            fit(f"DAgger {rnd}", cfg.dagger_epochs, cfg.bc_lr * 0.6)
+            student.unlink(missing_ok=True)
 
 
 # --- pętla główna ---
@@ -316,7 +354,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     else:
         model = ActorCriticResNetGRU(n_blocks=cfg.n_blocks, gru_dim=cfg.gru_dim).to(device)
         if cfg.bc_steps > 0:
-            bc_warmstart(model, cfg, reward_cfg, device)
+            imitation_warmstart(model, cfg, reward_cfg, device, run_dir)
             model.save_checkpoint(bc_path, meta={"bc_steps": cfg.bc_steps})
             model.export_numpy_weights(run_dir / "bc.npz")
         model.export_numpy_weights(league_dir / f"ckpt_{0:010d}.npz")

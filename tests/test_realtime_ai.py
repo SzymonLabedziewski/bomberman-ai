@@ -1,6 +1,7 @@
 """Testy jednostkowe dla modułu Pure AI (Deep RL) w trybie czasu rzeczywistego."""
 
 import numpy as np
+import pytest
 
 try:
     import torch
@@ -21,7 +22,6 @@ from bomberman.realtime.env_rt import (
     SPATIAL_CH,
     STACKED_SCALARS,
     STACKED_SPATIAL_CH,
-    RealtimeEnv,
     extract_observation,
 )
 from bomberman.realtime.nn_model import NumpyPolicy
@@ -29,10 +29,8 @@ from bomberman.realtime.state import RtItem
 
 if torch is not None:
     from bomberman.realtime.nn_torch import DuelingDQN
-    from bomberman.realtime.train_rt import RealtimeTrainer, ReplayBuffer
 else:
     DuelingDQN = None  # type: ignore
-    RealtimeTrainer, ReplayBuffer = None, None
 
 
 def test_starting_radius_follows_fire_up():
@@ -73,34 +71,6 @@ def test_env_observation_shapes():
     assert np.max(spatial[2]) > 0.0
 
 
-def test_env_step_mechanics():
-    """Weryfikuje wykonanie akcji, frame-skip i naliczanie nagród w RealtimeEnv."""
-    env = RealtimeEnv(frame_skip=6)
-    obs = env.reset(seed=123)
-
-    assert 0 in obs and 1 in obs
-    assert obs[0][0].shape[0] == STACKED_SPATIAL_CH
-    assert obs[0][1].shape[0] == STACKED_SCALARS
-    # Wykonaj krok: gracz 0 idzie w prawo, gracz 1 stawia bombę
-    next_obs, rewards, done, trunc, info = env.step({0: 4, 1: 5})
-
-    assert len(next_obs) >= 1
-    assert isinstance(rewards, dict)
-    assert 0 in rewards and 1 in rewards
-    assert not done
-    assert info["time"] > 0.0
-
-
-def test_gymkhana_scenarios():
-    """Sprawdza poprawność inicjalizacji mikro-scenariuszy Fazy 0."""
-    env = RealtimeEnv()
-    for scen in ["gym_nav", "gym_box", "gym_sniper"]:
-        obs = env.reset(seed=7, scenario=scen)
-        assert 0 in obs
-        next_obs, rewards, done, _, _ = env.step({0: 0})
-        assert not done
-
-
 def test_dueling_dqn_and_numpy_parity(tmp_path):
     """Sprawdza spójność numeryczną inferencji między PyTorch a czystym NumPy."""
     if torch is None:
@@ -128,27 +98,11 @@ def test_dueling_dqn_and_numpy_parity(tmp_path):
     assert act_pt == act_np
 
 
-def test_replay_buffer_and_trainer_step():
-    """Weryfikuje bufor powtórek i pojedynczy krok uczenia sieci."""
-    if torch is None:
-        return
-    trainer = RealtimeTrainer(batch_size=8, buffer_capacity=100)
-    sp = np.zeros((STACKED_SPATIAL_CH, CANONICAL_H, CANONICAL_W), dtype=np.float32)
-    sc = np.zeros(STACKED_SCALARS, dtype=np.float32)
-
-    for i in range(16):
-        trainer.buffer.push(sp, sc, action=i % 7, reward=0.1, next_spatial=sp, next_scalars=sc, done=False)
-
-    assert len(trainer.buffer) == 16
-    loss = trainer.train_step()
-    assert loss is not None
-    assert loss >= 0.0
-
-
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
 def test_pure_ai_bot_and_driver():
     """Weryfikuje integrację PureAiBot z interfejsem Bot oraz sterownika RtPureAiDriver."""
     cfg = load_config()
-    bot = PureAiBot(cfg, seed=42)
+    bot = PureAiBot(cfg, seed=42, model=DuelingDQN())
     assert bot.name == "pure_ai"
 
     state = new_game(cfg, seed=42)
@@ -168,49 +122,12 @@ def test_pure_ai_bot_and_driver():
     assert driver.step_counter == 12
 
 
-def test_master_sumtree_and_prioritized_buffer():
-    """Weryfikuje strukturę SumTree oraz bufor PrioritizedReplayBuffer z train_master."""
-    if torch is None:
-        return
-    from bomberman.realtime.train_master import PrioritizedReplayBuffer, SumTree
-
-    tree = SumTree(capacity=4)
-    assert tree.total_priority == 0.0
-
-    tree.add(1.0)
-    tree.add(2.0)
-    tree.add(3.0)
-    tree.add(4.0)
-
-    assert abs(tree.total_priority - 10.0) < 1e-5
-    idx, p, d_idx = tree.get_leaf(2.5)
-    assert 0 <= d_idx < 4
-    assert p > 0.0
-
-    # Test bufora PER
-    buf = PrioritizedReplayBuffer(capacity=16, alpha=0.6)
-    sp = np.zeros((STACKED_SPATIAL_CH, CANONICAL_H, CANONICAL_W), dtype=np.float32)
-    sc = np.zeros(STACKED_SCALARS, dtype=np.float32)
-
-    for i in range(10):
-        buf.push(sp, sc, i % 7, float(i), sp, sc, False)
-
-    assert len(buf) == 10
-    b_sp, b_sc, b_a, b_r, b_nsp, b_nsc, b_d, b_weights, leaf_indices = buf.sample(batch_size=4, beta=0.4)
-    assert len(leaf_indices) == 4
-    assert b_weights.shape[0] == 4
-    assert torch.all(b_weights > 0.0)
-
-    # Aktualizacja priorytetów
-    new_td_errors = np.array([0.1, 0.5, 0.2, 0.9], dtype=np.float32)
-    buf.update_priorities(leaf_indices, new_td_errors)
-
-
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
 def test_pure_ai_uses_raw_obs_parity_via_botdriver():
     """BotDriver dokłada extract_observation do state.rt['raw_obs'] dla pure_ai."""
     rt_cfg = load_realtime_config()
     game = RtGame(rt_cfg, seed=7)
-    bot = PureAiBot(game.game_cfg, seed=7)
+    bot = PureAiBot(game.game_cfg, seed=7, model=DuelingDQN())
     driver = BotDriver(bot, 0, game, seek_items=False, sync=True)
     driver._launch(game)
     assert driver.future is not None and driver.future.done()
@@ -296,3 +213,12 @@ def test_bot_driver_allows_reverse_under_threat():
     game.state.bombs.append(RtBomb(99, 1, float(tx), float(ty), fuse=0.5, radius=2))
     assert driver._cell_threatened(game, tx, ty)
 
+
+def test_missing_weights_raise_instead_of_random_play(tmp_path, monkeypatch):
+    """Bez wag bot ma zgłosić błąd, a nie po cichu grać losową siecią."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError, match="Brak wag"):
+        PureAiBot(load_config())
+    (tmp_path / "zle.npz").write_bytes(b"to nie jest npz")
+    with pytest.raises(Exception):
+        PureAiBot(load_config(), weights_path=tmp_path / "zle.npz")

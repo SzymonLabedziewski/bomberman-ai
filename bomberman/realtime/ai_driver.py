@@ -20,7 +20,6 @@ from bomberman.config import GameConfig
 from bomberman.engine.state import Action, GameState
 from bomberman.realtime.engine import RtGame
 from bomberman.realtime.env_rt import (
-    ACTION_STAY,
     CANONICAL_H,
     CANONICAL_W,
     FRAME_STACK,
@@ -90,15 +89,10 @@ def load_pure_ai_policy(weights_path: str | Path | None = None) -> Any:
             raise FileNotFoundError(p)
 
     if DEFAULT_WEIGHTS_PATH.exists():
-        try:
-            return _load_numpy_policy(DEFAULT_WEIGHTS_PATH)
-        except Exception:
-            pass
+        return _load_numpy_policy(DEFAULT_WEIGHTS_PATH)
     if DEFAULT_CHECKPOINT_PATH.exists():
         return _load_checkpoint_as_policy(DEFAULT_CHECKPOINT_PATH)
-
-    from bomberman.realtime.nn_torch import DuelingDQN
-    return DuelingDQN()
+    raise FileNotFoundError(f"Brak wag Pure AI ({DEFAULT_WEIGHTS_PATH}). Wytrenuj model: docs/pure_ai_training.md")
 
 
 class PureAiBot(BaseBot):
@@ -117,11 +111,7 @@ class PureAiBot(BaseBot):
         if model is not None:
             self.policy = model
         else:
-            try:
-                self.policy = load_pure_ai_policy(weights_path)
-            except Exception:
-                from bomberman.realtime.nn_torch import DuelingDQN
-                self.policy = DuelingDQN()
+            self.policy = load_pure_ai_policy(weights_path)
         self._is_recurrent = bool(getattr(self.policy, "is_recurrent", False))
         self._hidden: dict[int, np.ndarray] = {}
         self._last_tick: dict[int, int] = {}
@@ -345,10 +335,7 @@ class RtPureAiDriver:
             else:
                 raw_sp, raw_sc = extract_observation(game, self.pid)
                 spatial, scalars = self.stack.push(self.pid, raw_sp, raw_sc)
-                try:
-                    act_idx = int(self.policy.act(spatial, scalars, epsilon=0.0))
-                except Exception:
-                    act_idx = ACTION_STAY
+                act_idx = int(self.policy.act(spatial, scalars, epsilon=0.0))
                 vals = {}
             wall_ms = (time.perf_counter() - t0) * 1000.0
 

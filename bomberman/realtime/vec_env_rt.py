@@ -386,6 +386,94 @@ def _window_label(dir_votes: dict[int, int], bomb: bool, throw: bool) -> int:
     return max(dir_votes, key=lambda k: dir_votes[k]) if dir_votes else 0
 
 
+def _pack_episode(r: dict[str, list], gamma: float) -> dict[str, np.ndarray]:
+    ret = np.zeros(len(r["act"]), dtype=np.float32)
+    acc = 0.0
+    for t in range(len(ret) - 1, -1, -1):
+        acc = float(r["rew"][t]) + gamma * acc
+        ret[t] = acc
+    # Akcję spoza maski zastępuje STAY; jej waga wynosi 0, więc nie wpływa na politykę
+    act = np.asarray([a if m[a] else 0 for a, m in zip(r["act"], r["mask"])], dtype=np.int64)
+    return {"sp": np.stack(r["sp"]), "sc": np.stack(r["sc"]), "mask": np.stack(r["mask"]), "aux": np.stack(r["aux"]),
+            "act": act, "w": np.asarray(r["w"], dtype=np.float32), "ret": ret}
+
+
+def _append_row(r: dict[str, list], obs: tuple[np.ndarray, np.ndarray, np.ndarray], threat: np.ndarray, label: int,
+                reward: float) -> None:
+    sp, sc, mask = obs
+    r["sp"].append(sp.astype(np.float16))
+    r["sc"].append(sc)
+    r["mask"].append(mask)
+    r["aux"].append(threat.astype(np.float16))
+    r["act"].append(label)
+    r["w"].append(1.0 if mask[label] else 0.0)
+    r["rew"].append(reward)
+
+
+def teacher_label(drv: BotDriver, game: RtGame, pid: int) -> int:
+    """Co zrobiłby nauczyciel w tym stanie. Sterowanie gracza zostaje nietknięte (steruje nim ktoś inny).
+
+    Ten sam sterownik jest pytany przez całą grę: zachowany plan daje etykiety równie bezpieczne jak decyzje
+    od zera, a zawraca trzy razy rzadziej (pomiar na 240 grach).
+    """
+    ctl = game.controls[pid]
+    saved = (list(ctl.dirs), list(ctl.bombs), list(ctl.throws), ctl.stop_at)
+    ctl.bombs, ctl.throws = [], []
+    drv.update(game)
+    label = _window_label({(DIR4.index(ctl.dirs[-1]) + 1 if ctl.dirs else 0): 1}, bool(ctl.bombs), bool(ctl.throws))
+    ctl.dirs, ctl.bombs, ctl.throws, ctl.stop_at = saved
+    return label
+
+
+def collect_dagger_game(payload: tuple[int, int, RewardConfig, str, float]) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """DAgger: gra uczeń, a nauczyciel podpisuje odwiedzone stany (także te po błędach ucznia).
+
+    `beta` to udział sekundowych odcinków, w których steruje nauczyciel; beta=0 mierzy samego ucznia.
+    """
+    seed, frame_skip, reward_cfg, student_path, beta = payload
+    rng = random.Random(seed)
+    np_rng = np.random.default_rng(seed)
+    cfg = sample_match_config(rng, rng.choice((0.0, 0.3, 0.8)))
+    game = RtGame(cfg, seed=TRAIN_SEED_MIN + seed, n_players=2)
+    if cfg.powerups and rng.random() < 0.35:
+        random_loadout(rng, game)
+    me = rng.randrange(2)
+    kind = "planner" if rng.random() < 0.6 else "montecarlo"
+    rival = BotDriver(make_sparring_bot(kind, cfg, seed), 1 - me, game, seek_items=cfg.powerups, sync=True)
+    teacher = BotDriver(make_sparring_bot("planner", cfg, seed + 1), me, game, seek_items=cfg.powerups, sync=True)
+    student = NumpyRecurrentPolicy.load(student_path)
+    hidden = student.zero_hidden()
+    shaper = RewardShaper(reward_cfg)
+    shaper.reset(game, progress=0.0)
+    threat = compute_aux_threat_targets(game)
+    row: dict[str, list] = {k: [] for k in ("sp", "sc", "mask", "aux", "act", "w", "rew")}
+    segment = max(1, round(cfg.hz / frame_skip))
+    step = 0
+    teacher_drives = False
+    while not game.done:
+        if step % segment == 0:
+            teacher_drives = rng.random() < beta
+        obs = extract_observation_v2(game, me)
+        act, hidden, _ = student.act(*obs[:2], hidden, obs[2], deterministic=False, rng=np_rng)
+        label = teacher_label(teacher, game, me)
+        if teacher_drives:
+            act = label
+        apply_action(game, me, act)
+        events: list[dict[str, Any]] = []
+        for _ in range(frame_skip):
+            if game.done:
+                break
+            rival.update(game)
+            events.extend(game.step())
+        rewards, diag = shaper.compute(game, {me: act}, events, progress=0.0)
+        _append_row(row, obs, threat, label, rewards[me])
+        threat = diag["threat_map"]
+        step += 1
+    tr = shaper.trackers[me]
+    info = {"beta": beta, "self_kill": int(tr.self_killed), "bombs": tr.real_bombs, "seconds": game.state.time}
+    return _pack_episode(row, reward_cfg.gamma), info
+
+
 def collect_demo_game(payload: tuple[int, int, RewardConfig]) -> list[dict[str, np.ndarray]]:
     """Jedna gra botów. Zwraca epizod dla każdego miejsca: obserwacje, akcje, zwroty i wagi naśladowania.
 
@@ -431,30 +519,14 @@ def collect_demo_game(payload: tuple[int, int, RewardConfig]) -> list[dict[str, 
         labels = {pid: _window_label(votes[pid], bombs[pid], throws[pid]) for pid in alive}
         rewards, diag = shaper.compute(game, labels, events, progress=0.0)
         for pid in alive:
-            sp, sc, mask = obs[pid]
-            r = rows[pid]
-            r["sp"].append(sp.astype(np.float16))
-            r["sc"].append(sc)
-            r["mask"].append(mask)
-            r["aux"].append(threat.astype(np.float16))
-            r["act"].append(labels[pid])
-            r["w"].append(1.0 if mask[labels[pid]] else 0.0)
-            r["rew"].append(rewards[pid])
+            _append_row(rows[pid], obs[pid], threat, labels[pid], rewards[pid])
         threat = diag["threat_map"]
 
     cut = int(round(SELF_KILL_CUT_S * cfg.hz / frame_skip))
     episodes = []
     for pid, r in enumerate(rows):
-        w = np.asarray(r["w"], dtype=np.float32)
+        ep = _pack_episode(r, reward_cfg.gamma)
         if shaper.trackers[pid].self_killed:
-            w[-cut:] = 0.0
-        ret = np.zeros(len(w), dtype=np.float32)
-        acc = 0.0
-        for t in range(len(w) - 1, -1, -1):
-            acc = float(r["rew"][t]) + reward_cfg.gamma * acc
-            ret[t] = acc
-        # Akcję spoza maski zastępuje STAY; jej waga wynosi 0, więc nie wpływa na politykę
-        act = np.asarray([a if m[a] else 0 for a, m in zip(r["act"], r["mask"])], dtype=np.int64)
-        episodes.append({"sp": np.stack(r["sp"]), "sc": np.stack(r["sc"]), "mask": np.stack(r["mask"]),
-                         "aux": np.stack(r["aux"]), "act": act, "w": w, "ret": ret})
+            ep["w"][-cut:] = 0.0
+        episodes.append(ep)
     return episodes

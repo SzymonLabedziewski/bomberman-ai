@@ -16,7 +16,7 @@ Rozszerzenia:
 Cała logika gry, fizyka, boty i eksperymenty są w Pythonie. Godot tylko rysuje stan i wysyła wejście gracza przez WebSocket.
 
 Dokumenty: [zasady gry i fizyki](docs/zasady.md), [protokół Python ↔ Godot](docs/protokol.md),
-[Q-learning — wnioski i metryki](docs/qlearning.md), [sprawozdanie](report/sprawozdanie.md), [prezentacja](report/prezentacja.md).
+[Q-learning — wnioski i metryki](docs/qlearning.md).
 
 ## Wymagania
 
@@ -24,7 +24,6 @@ Dokumenty: [zasady gry i fizyki](docs/zasady.md), [protokół Python ↔ Godot](
 |---|---|---|
 | Python | 3.12 | silnik, boty, eksperymenty, serwer |
 | Godot | 4.7.2 Standard (nie .NET) | wizualizacja i gra na żywo (opcjonalnie) |
-| pandoc + xelatex | dowolna aktualna | tylko do zbudowania PDF ze sprawozdania |
 
 Biblioteki Pythona (`requirements.txt`): `websockets`, `pandas`, `matplotlib`, `pytest`, `psutil`, **`numpy`** (realtime / Pure AI).
 Tryb turowy (klasyczny silnik + Planner/MC/QLearner) opiera się głównie na bibliotece standardowej (+ `psutil` do RSS).
@@ -89,7 +88,7 @@ Trening PPO zapisuje się w `models/rt_pure_ai/runs/<run_id>/` i podmienia ten p
 python -m bomberman.experiments.benchmark_pure_ai
 
 # trening PPO — uruchamiaj w osobnym terminalu
-python -u -m bomberman train --realtime --ppo --run-id v2 --workers 12
+python -u -m bomberman train --realtime --run-id v2 --workers 12
 ```
 
 W Godocie wybierz bota **pure_ai**. Obserwacja w meczu = ta sama funkcja `extract_observation_v2` co w treningu.
@@ -191,8 +190,8 @@ python -m bomberman reproduce
 - `python -m bomberman reproduce --quick` robi to samo na 10% gier (około 2,5 minuty) i zapisuje wyniki w `results/quick/`.
 - Wyniki trafiają do `results/`:
   - `E1.csv` … `E6.csv` (jeden wiersz na gracza w grze albo na sytuację testową), `E*.meta.json` oraz `ai_cost_ledger.json`;
-  - `plots/*.png` (wykresy do sprawozdania);
-  - `tables.md` (tabele do sprawozdania);
+  - `plots/*.png` (wykresy);
+  - `tables.md` (tabele);
   - `summary.json` (dane dla ekranu wyników w Godocie);
   - `replays/` (powtórki demonstracyjne).
 - Pojedynczy eksperyment i sama analiza:
@@ -237,19 +236,6 @@ tests/             testy pytest
 godot/             projekt Godota: scenes/ (Menu, Game, Results), scripts/, mock/replay.json
 results/           wyniki eksperymentów, wykresy, summary.json, ai_cost_ledger.json, powtórki
 docs/              zasady gry i fizyki, protokół, Q-learning i ewolucja AI
-report/            sprawozdanie i prezentacja
-```
-
-## Sprawozdanie i prezentacja w PDF
-
-Gotowe pliki to `report/sprawozdanie.pdf` i `report/prezentacja.pdf`. Po zmianie tekstu albo wyników
-(wymaga pandoc, xelatex i fontów DejaVu; na Windows najprościej w WSL):
-
-```bash
-cd report
-pandoc sprawozdanie.md -o sprawozdanie.pdf --pdf-engine=xelatex --resource-path=.:..
-pandoc prezentacja.md -t beamer -o prezentacja.pdf --pdf-engine=xelatex --resource-path=.:..
-python rysunki/architektura.py   # tylko po zmianie rysunku architektury
 ```
 
 ## Praca zespołowa

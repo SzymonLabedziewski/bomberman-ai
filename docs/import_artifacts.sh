@@ -190,7 +190,6 @@ Wyniki benchmarku (docs/run_full_benchmark.sh + run_obstacles_experiments.sh):
 Dokumentacja:
   docs/qlearning.md, docs/ai_evolution.md — metryki i historia faz AI
   docs/run_full_benchmark.sh, docs/run_obstacles_experiments.sh, docs/train_pure_q.sh
-  report/sprawozdanie.md, report/prezentacja.md
 
 Pełne odtworzenie od zera (długo):
   bash docs/run_full_benchmark.sh

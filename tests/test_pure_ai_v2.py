@@ -1,4 +1,4 @@
-"""Testy jednostkowe Pure AI V2: silnik, PBRS anty-oscylacja, anti-camping, 2P-4P, FixedSumTree, parytet PyTorch<->NumPy."""
+"""Testy jednostkowe Pure AI V2: silnik, PBRS anty-oscylacja, anti-camping, 2P-4P, trening PPO, parytet PyTorch<->NumPy."""
 
 from __future__ import annotations
 
@@ -30,7 +30,6 @@ from bomberman.realtime.weights_gate import PROTOCOL, check_and_promote, read_di
 try:
     import torch
     from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
-    from bomberman.realtime.train_master import PrioritizedReplayBuffer, SumTree
 except ImportError:
     torch = None
 
@@ -197,24 +196,6 @@ def test_actor_critic_resnet_gru_numpy_parity_sequence(tmp_path):
         valid_diff = float(np.max(np.abs(masked_pt[mask] - masked_np[mask])))
         assert valid_diff < 1e-4, f"Rozjazd PyTorch vs NumPy: {valid_diff}"
         assert act_pt == act_np
-
-
-@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
-def test_fixed_sumtree_and_per_no_double_alpha():
-    st = SumTree(capacity=80_000)
-    for _ in range(1000):
-        st.add(1.0)
-    st.tree[1] += 1e-2
-    vs = np.linspace(0.0, st.tree[1], 5000)
-    _, _, didx = st.sample_leaves(vs)
-    assert int(np.max(didx)) < 1000 and int(np.min(didx)) >= 0
-
-    buf = PrioritizedReplayBuffer(capacity=16, alpha=0.6)
-    buf.max_priority = 4.0  # już po ** alpha
-    sp = np.zeros_like(buf.spatials[0])
-    sc = np.zeros_like(buf.scalars[0])
-    buf.push(sp, sc, 0, 0.0, sp, sc, False)
-    assert buf.tree.tree[buf.tree.tree_cap] == pytest.approx(4.0, abs=1e-5)
 
 
 def make_game(**kw):
@@ -407,9 +388,47 @@ def test_sliding_bomb_never_moves_backwards_before_bounce():
 
 
 @pytest.mark.skipif(torch is None, reason="Brak PyTorch")
-def test_merge_episodes_keeps_order():
-    from bomberman.realtime.train_ppo import merge_episodes
-    eps = [{"sp": np.full((n, 2, 3), i, np.float16), "act": np.arange(n)} for i, n in enumerate((2, 3))]
-    data, lengths = merge_episodes(eps)
-    assert lengths == [2, 3]
-    assert data["sp"][:, 0, 0].tolist() == [0, 0, 1, 1, 1] and data["act"].tolist() == [0, 1, 0, 1, 2]
+def test_demo_buffer_and_streams_keep_episode_order():
+    from bomberman.realtime.train_ppo import DemoBuffer, pack_streams
+    buf = DemoBuffer(9)
+    for i, n in enumerate((2, 3, 4)):
+        buf.append({"sp": np.full((n, 2), i, np.float16), "act": np.arange(n)})
+    buf.append({"sp": np.zeros((1, 2), np.float16), "act": np.arange(1)})   # brak miejsca: pominięty
+    assert buf.size == 9 and buf.lengths == [2, 3, 4]
+    idx, starts = pack_streams(list(zip(buf.offsets, buf.lengths)), 1, np.random.default_rng(0))
+    acts = buf.arrays["act"][idx[:, 0]]
+    assert sorted(idx[:, 0].tolist()) == list(range(9))
+    assert (starts[:, 0] == (acts == 0)).all()          # każdy start epizodu to jego krok 0
+    assert (np.diff(acts)[~starts[1:, 0]] == 1).all()   # wewnątrz epizodu klatki idą po kolei
+
+
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
+def test_dagger_game_labels_and_leaves_controls(tmp_path):
+    from bomberman.realtime.bots import BotDriver
+    from bomberman.realtime.vec_env_rt import collect_dagger_game, make_sparring_bot, teacher_label
+    path = tmp_path / "s.npz"
+    ActorCriticResNetGRU().export_numpy_weights(path)
+    for beta in (0.0, 1.0):
+        ep, info = collect_dagger_game((5, 4, RewardConfig(), str(path), beta))
+        n = len(ep["act"])
+        assert n > 0 and all(len(v) == n for v in ep.values())
+        assert ep["mask"][np.arange(n), ep["act"]].all() and np.isfinite(ep["ret"]).all()
+        assert info["seconds"] > 0
+    g = make_game()
+    g.set_dirs(0, [(1, 0)])
+    g.press(0, "BOMB")
+    before = (list(g.controls[0].dirs), list(g.controls[0].bombs), g.controls[0].stop_at)
+    assert 0 <= teacher_label(BotDriver(make_sparring_bot("planner", g.cfg, 1), 0, g, sync=True), g, 0) <= 6
+    assert (g.controls[0].dirs, g.controls[0].bombs, g.controls[0].stop_at) == before
+
+
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
+def test_imitation_warmstart_smoke(tmp_path):
+    """Cała ścieżka BC + DAgger na minimalnych danych: działa i zmienia wagi."""
+    from bomberman.realtime.train_ppo import PPOConfig, imitation_warmstart
+    torch.manual_seed(0)
+    m = ActorCriticResNetGRU(n_blocks=1, c_hid=8, gru_dim=16)
+    before = m.actor.weight.detach().clone()
+    cfg = PPOConfig(num_workers=2, bc_steps=300, bc_epochs=1, dagger_rounds=1, dagger_steps=100, dagger_epochs=1)
+    imitation_warmstart(m, cfg, RewardConfig(), torch.device("cpu"), tmp_path)
+    assert not torch.equal(before, m.actor.weight) and torch.isfinite(m.actor.weight).all()

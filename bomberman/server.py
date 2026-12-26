@@ -367,7 +367,10 @@ def _warmup_sync() -> None:
         cfg = load_config()
         cfg_phys = cfg.with_physics({"kick": True, "knockback": True, "moving_obstacles": False})
         st = new_game(cfg, 1)
-        for name in ("planner", "randomsafe", "montecarlo", "qlearner", "pure_ai"):
+        from pathlib import Path
+        npz = Path("models/rt_pure_ai/pure_ai_rt.npz")
+        names = ["planner", "randomsafe", "montecarlo", "qlearner"] + (["pure_ai"] if npz.exists() else [])
+        for name in names:
             b = make_bots(["human", name], cfg, 1)[1]
             if b is not None:
                 b.act(st, 1)
@@ -377,14 +380,8 @@ def _warmup_sync() -> None:
         from bomberman.realtime.bots import discrete_state
         from bomberman.realtime.config import load_realtime_config
         from bomberman.realtime.engine import RtGame
-        from bomberman.realtime.nn_model import load_any_numpy_policy
         rt_game = RtGame(load_realtime_config(), 1)
         discrete_state(rt_game, me=0)
-        # Cold-start Pure AI (.npz) — bez importu torch
-        from pathlib import Path
-        npz = Path("models/rt_pure_ai/pure_ai_rt.npz")
-        if npz.exists():
-            load_any_numpy_policy(npz)
         rt_game.step()
     except Exception:
         pass
