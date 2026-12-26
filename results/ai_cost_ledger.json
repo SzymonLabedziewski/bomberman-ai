@@ -965,6 +965,19 @@
       "best_val_score": -0.0567,
       "wall_seconds": 102.2,
       "framework": "torch_recurrent_ppo"
+    },
+    {
+      "timestamp": "2026-12-26T15:16:12",
+      "model": "rt_pure_ai_ppo_v2",
+      "run_dir": "/home/szymon/Dokumenty/03_Studia_AGH/IS/Przedmioty/Sem08_AI_w_Grach/Bomberman_AI/models/rt_pure_ai/runs/v3",
+      "status": "interrupted",
+      "steps": 5068800,
+      "steps_this_run": 5045760,
+      "workers": 12,
+      "device": "cuda",
+      "best_val_score": -0.1277,
+      "wall_seconds": 1461.8,
+      "framework": "torch_recurrent_ppo"
     }
   ],
   "total_episodes": 778300,

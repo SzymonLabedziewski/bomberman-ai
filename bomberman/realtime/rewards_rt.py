@@ -40,9 +40,9 @@ class RewardConfig:
     w_enemy: float = 0.15
     w_box: float = 0.08
 
-    box_reward: float = 0.05
+    box_reward: float = 0.08
     box_cap: int = 12
-    pickup_reward: float = 0.10
+    pickup_reward: float = 0.15
     pickup_cap: int = 8
     bomb_threat_reward: float = 0.06
     bomb_threat_cap: int = 4

@@ -3,8 +3,8 @@
 Przebieg:
 1. BC: Planner i MonteCarlo grają, sieć (razem z GRU i krytykiem) uczy się na ich epizodach. Potem DAgger: gra sieć,
    a Planner podpowiada, co zrobić w stanach, do których sama doprowadziła.
-2. PPO: self-play, liga PFSP i boty; kara KL do modelu BC wygasa, więc bot nie traci umiejętności na starcie,
-   a potem może przerosnąć nauczycieli.
+2. PPO: self-play, liga PFSP i boty. Planner w każdym kroku podpowiada, co zrobiłby w stanie bota (tylko trening).
+   Pierwsze `imitation_only_steps` to sama nauka z podpowiedzi i krytyk; potem dochodzi nagroda, a waga podpowiedzi maleje.
 3. Co `eval_every_steps` walidacja na osobnych ziarnach i bramka promocji do wag produkcyjnych.
 
 Wszystko trafia do `models/rt_pure_ai/runs/<run_id>/`. Ctrl+C zapisuje `latest.pt`, z którego można wznowić.
@@ -80,8 +80,10 @@ class PPOConfig:
     dagger_rounds: int = 4
     dagger_steps: int = 100_000      # nowe kroki na rundę
     dagger_epochs: int = 3
-    kickstart_coef: float = 0.30     # waga KL(BC || polityka) na starcie PPO
-    kickstart_steps: int = 1_000_000
+    imitation_only_steps: int = 2_000_000    # sama nauka z podpowiedzi Plannera (bez gradientu nagrody)
+    imitation_coef: float = 0.50             # waga podpowiedzi zaraz po tej fazie (w jej trakcie 1.0)
+    imitation_coef_end: float = 0.05
+    imitation_decay_steps: int = 10_000_000  # do tego kroku waga maleje liniowo
     seed: int = 42
     device: str = "auto"
     run_id: str = ""
@@ -123,6 +125,25 @@ def to_chunks(x: torch.Tensor, seq_len: int) -> torch.Tensor:
     k = t_len // seq_len
     rest = x.shape[2:]
     return x.reshape(k, seq_len, n, *rest).transpose(0, 1).reshape(seq_len, k * n, *rest)
+
+
+def imitation_weight(cfg: PPOConfig, step: int) -> tuple[float, bool]:
+    """(waga podpowiedzi nauczyciela, czy uczymy się też z nagrody)."""
+    if step < cfg.imitation_only_steps:
+        return 1.0, False
+    span = max(1, cfg.imitation_decay_steps - cfg.imitation_only_steps)
+    p = min(1.0, (step - cfg.imitation_only_steps) / span)
+    return cfg.imitation_coef + (cfg.imitation_coef_end - cfg.imitation_coef) * p, True
+
+
+def imitation_loss(masked_logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Entropia krzyżowa do podpowiedzi i trafność; etykiety -1 są pomijane."""
+    ok = labels >= 0
+    n = ok.sum().clamp_min(1)
+    logp = F.log_softmax(masked_logits, dim=-1)
+    ce = -(logp.gather(-1, labels.clamp_min(0).unsqueeze(-1)).squeeze(-1) * ok).sum() / n
+    acc = ((masked_logits.argmax(-1) == labels) & ok).sum() / n
+    return ce, acc
 
 
 def aux_loss_fn(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -365,8 +386,9 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         # Bez tego wznowienie z większym --total-steps cofnęłoby curriculum i włączyło wygaszony shaping
         schedule_steps = cfg.schedule_steps or int(meta.get("schedule_steps", schedule_steps))
         if run_dir.resolve() != Path(cfg.resume).resolve().parent:
-            # Nowy bieg z cudzych wag: własny rekord i własna liga, zaczynająca się od tych wag
-            best_score, lr_scale, pfsp = -1.0, 1.0, {}
+            # Nowy bieg z cudzych wag: liczniki, harmonogramy, optymalizator, rekord i liga od zera
+            global_steps, best_score, lr_scale, pfsp, opt_state = 0, -1.0, 1.0, {}, None
+            schedule_steps = cfg.schedule_steps or cfg.total_steps
             model.export_numpy_weights(league_dir / f"ckpt_{global_steps:010d}.npz")
         print(f"[RESUME] {cfg.resume}: krok {global_steps}, rekord {best_score:.4f}", flush=True)
     else:
@@ -382,9 +404,6 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr_start, eps=1e-5, weight_decay=1e-4)
     if opt_state is not None:
         optimizer.load_state_dict(opt_state)
-    teacher: ActorCriticResNetGRU | None = None
-    if cfg.kickstart_coef > 0 and global_steps < cfg.kickstart_steps and bc_path.exists():
-        teacher = ActorCriticResNetGRU.load_checkpoint(bc_path, map_location=str(device))[0].to(device).eval()
 
     def save(path: Path, **extra: Any) -> None:
         model.save_checkpoint(path, optimizer=optimizer, meta={
@@ -409,12 +428,11 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         "val": torch.zeros((t_len, n), device=device),
         "rew": torch.zeros((t_len, n), device=device),
         "start": torch.zeros((t_len, n), dtype=torch.bool, device=device),
-        "t_logp": torch.zeros((t_len, n, NUM_ACTIONS), device=device),
+        "lab": torch.zeros((t_len, n), dtype=torch.long, device=device),
     }
     buf_h = torch.zeros((n_chunks, n, cfg.gru_dim), device=device)
     recent: deque[dict[str, Any]] = deque(maxlen=400)
     h = model.initial_state(n, device=device)
-    teacher_h = h.clone()
     done = torch.zeros(n, dtype=torch.bool, device=device)
     next_ckpt = global_steps + cfg.ckpt_every_steps
     next_eval = global_steps + cfg.eval_every_steps
@@ -428,7 +446,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
     def obs_to_device() -> tuple[torch.Tensor, ...]:
         # .clone() przy CPU: bufor współdzielony zostanie nadpisany w następnym kroku
-        out = (torch.from_numpy(env.views[k]) for k in ("sp", "sc", "mask", "aux"))
+        out = (torch.from_numpy(env.views[k]) for k in ("sp", "sc", "mask", "aux", "lab"))
         return tuple(x.to(device) if device.type != "cpu" else x.clone() for x in out)
 
     def evaluate() -> None:
@@ -464,19 +482,18 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         eval_seconds += time.perf_counter() - t0
 
     try:
-        env.set_context(EnvContext(min(1.0, global_steps / schedule_steps), pfsp))
+        imi_coef, use_reward = imitation_weight(cfg, global_steps)
+        env.set_context(EnvContext(min(1.0, global_steps / schedule_steps), dict(pfsp), imi_coef > 0))
         env.reset()
-        sp, sc, mask, aux = obs_to_device()
+        sp, sc, mask, aux, lab = obs_to_device()
         while global_steps < cfg.total_steps:
             progress = min(1.0, global_steps / schedule_steps)
             lr = (cfg.lr_start + (cfg.lr_end - cfg.lr_start) * progress) * lr_scale
             ent_coef = cfg.ent_coef_start + (cfg.ent_coef_end - cfg.ent_coef_start) * progress
-            kick = cfg.kickstart_coef * max(0.0, 1.0 - global_steps / max(1, cfg.kickstart_steps))
-            if kick <= 0.0:
-                teacher = None
+            imi_coef, use_reward = imitation_weight(cfg, global_steps)
             for g in optimizer.param_groups:
                 g["lr"] = lr
-            env.set_context(EnvContext(progress, dict(pfsp)))
+            env.set_context(EnvContext(progress, dict(pfsp), imi_coef > 0))
 
             # --- rollout ---
             model.eval()
@@ -484,13 +501,10 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 if t % cfg.seq_len == 0:
                     buf_h[t // cfg.seq_len] = h
                 keep = (~done).float().unsqueeze(-1)
-                buf["sp"][t], buf["sc"][t], buf["mask"][t], buf["aux"][t], buf["start"][t] = sp, sc, mask, aux, done
+                buf["sp"][t], buf["sc"][t], buf["mask"][t], buf["aux"][t] = sp, sc, mask, aux
+                buf["start"][t], buf["lab"][t] = done, lab
                 act, logp, val, h = model.act_batch(sp, sc, mask, h * keep)
                 buf["act"][t], buf["logp"][t], buf["val"][t] = act, logp, val
-                if teacher is not None:
-                    with torch.no_grad():
-                        t_logits, _, teacher_h, _ = teacher.forward_step(sp, sc, teacher_h * keep)
-                        buf["t_logp"][t] = F.log_softmax(model.mask_logits(t_logits, mask), dim=-1)
                 for info in env.step(act.cpu().numpy()):
                     recent.append(info)
                     if info["ckpt"]:
@@ -500,7 +514,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                         pfsp[info["ckpt"]] = (games + 1, losses + 1 - info["won"])
                 buf["rew"][t] = torch.from_numpy(env.views["rew"]).to(device)
                 done = torch.from_numpy(env.views["done"].copy()).to(device)
-                sp, sc, mask, aux = obs_to_device()
+                sp, sc, mask, aux, lab = obs_to_device()
             global_steps += t_len * n
             update += 1
 
@@ -514,7 +528,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
             # --- aktualizacja ---
             model.train()
-            logs: dict[str, list[float]] = {k: [] for k in ("pg", "vf", "aux", "ent", "kl", "clip", "kick")}
+            logs: dict[str, list[float]] = {k: [] for k in ("pg", "vf", "aux", "ent", "kl", "clip", "imi", "imi_acc")}
             for _ in range(cfg.ppo_epochs):
                 perm = torch.randperm(n_chunks * n, device=device)
                 epoch_kl: list[float] = []
@@ -531,13 +545,10 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     vf = F.smooth_l1_loss(vals, b["ret"])
                     ent = dist.entropy().mean()
                     aux_l = aux_loss_fn(aux_pred, b["aux"])
-                    loss = pg + cfg.vf_coef * vf - ent_coef * ent + cfg.aux_coef * aux_l
-                    kick_kl = torch.zeros((), device=device)
-                    if teacher is not None:
-                        t_logp = b["t_logp"]
-                        diff = (t_logp - F.log_softmax(masked, dim=-1)).masked_fill(~b["mask"], 0.0)
-                        kick_kl = (t_logp.exp() * diff).sum(-1).mean()
-                        loss = loss + kick * kick_kl
+                    imi, imi_acc = imitation_loss(masked, b["lab"])
+                    loss = cfg.vf_coef * vf + cfg.aux_coef * aux_l + imi_coef * imi
+                    if use_reward:
+                        loss = loss + pg - ent_coef * ent
                     if not torch.isfinite(loss):
                         raise FloatingPointError(f"NaN/Inf w funkcji straty (krok {global_steps})")
                     optimizer.zero_grad()
@@ -549,12 +560,13 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                         clip = float(((ratio - 1.0).abs() > cfg.clip_eps).float().mean())
                     epoch_kl.append(kl)
                     for k, v in (("pg", pg), ("vf", vf), ("aux", aux_l), ("ent", ent), ("kl", kl), ("clip", clip),
-                                 ("kick", kick_kl)):
+                                 ("imi", imi), ("imi_acc", imi_acc)):
                         logs[k].append(float(v.detach()) if torch.is_tensor(v) else v)
-                if float(np.mean(epoch_kl)) > cfg.target_kl:
+                # W fazie samych podpowiedzi duża zmiana polityki jest celem, nie błędem
+                if use_reward and float(np.mean(epoch_kl)) > cfg.target_kl:
                     break
             mean_kl = float(np.mean(logs["kl"]))
-            high_kl = high_kl + 1 if mean_kl > 0.08 else 0
+            high_kl = high_kl + 1 if use_reward and mean_kl > 0.08 else 0
             if high_kl >= 3:
                 lr_scale *= 0.5
                 high_kl = 0
@@ -573,7 +585,9 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                       f"ret={s.get('ret', 0):+.2f} aWR={s.get('active_win', 0):.2f} "
                       f"(P {s.get('awr_planner', 0):.2f} MC {s.get('awr_montecarlo', 0):.2f} "
                       f"RS {s.get('awr_randomsafe', 0):.2f} L {s.get('awr_league', 0):.2f}) "
-                      f"sk={s.get('self_kill', 0):.2f} sk/b={s.get('self_kill', 0) / max(0.01, s.get('bombs', 0)):.3f} draw={s.get('draw', 0):.2f} b={s.get('bombs', 0):.1f} | "
+                      f"sk={s.get('self_kill', 0):.2f} sk/b={s.get('self_kill', 0) / max(0.01, s.get('bombs', 0)):.3f} "
+                      f"draw={s.get('draw', 0):.2f} b={s.get('bombs', 0):.1f} | "
+                      f"{'PPO' if use_reward else 'NAUKA'} imi={row['imi']:.2f} acc={row['imi_acc']:.2f} "
                       f"ent={row['ent']:.2f} kl={row['kl']:.3f} ev={explained:.2f} aux={row['aux']:.3f}", flush=True)
 
             if global_steps >= next_ckpt:

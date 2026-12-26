@@ -450,3 +450,53 @@ def test_all_board_sizes_and_floors_from_start():
     cfgs = [sample_match_config(random.Random(i), 0.0) for i in range(200)]
     assert {c.game.width for c in cfgs} == {7, 9, 11, 13, 15}
     assert {c.floor for c in cfgs} == {"grass", "ice", "sand", "mixed"}
+
+
+def test_env_slot_teacher_labels_are_legal(tmp_path):
+    ctx = EnvContext(progress=0.0, imitate=True)
+    for mirror in (False, True):
+        slot = EnvSlot(3, 4, tmp_path, RewardConfig(), mirror)
+        slot.reset(ctx)
+        for _ in range(60):
+            labs = slot.labels(ctx)
+            assert len(labs) == slot.n_agents
+            for s, a in zip(slot.seats, labs):
+                assert a == -1 or slot.game.legal_action_mask(s)[a]
+            if slot.step(np.asarray([max(0, a) for a in labs]), ctx)[1]:
+                break
+        assert slot.labels(EnvContext()) == [-1] * slot.n_agents
+
+
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
+def test_imitation_schedule_and_loss():
+    from bomberman.realtime.train_ppo import PPOConfig, imitation_loss, imitation_weight
+    cfg = PPOConfig(imitation_only_steps=10, imitation_decay_steps=20, imitation_coef=0.5, imitation_coef_end=0.1)
+    assert imitation_weight(cfg, 0) == (1.0, False)
+    assert imitation_weight(cfg, 10) == (0.5, True)
+    assert imitation_weight(cfg, 15)[0] == pytest.approx(0.3)
+    assert imitation_weight(cfg, 99)[0] == pytest.approx(0.1)
+    logits = torch.tensor([[9.0, 0.0, 0.0], [0.0, 9.0, 0.0]])
+    ce, acc = imitation_loss(logits, torch.tensor([0, -1]))
+    assert float(ce) < 0.01 and float(acc) == 1.0
+    assert float(imitation_loss(logits, torch.tensor([-1, -1]))[0]) == 0.0
+
+
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
+def test_training_loop_new_run_from_weights_and_resume(tmp_path, monkeypatch):
+    """Pętla na kilkuset krokach: start z cudzych wag zeruje liczniki, obie fazy działają, wznowienie kontynuuje."""
+    import bomberman.realtime.train_ppo as tp
+    metrics = {"protocol": PROTOCOL, "total_games": 1, "val_score": -0.5, "bombs_per_game": 0.0,
+               "active_wr_randomsafe": 0.0, "self_kill_rate": 0.0}
+    monkeypatch.setattr(tp, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(tp, "LEDGER_PATH", tmp_path / "ledger.json")
+    monkeypatch.setattr(tp, "run_heldout_eval", lambda *a, **k: dict(metrics))
+    src = tmp_path / "obcy" / "best.pt"
+    ActorCriticResNetGRU().save_checkpoint(src, meta={"global_steps": 999_999, "best_score": 0.9})
+    cfg = tp.PPOConfig(total_steps=192, num_workers=1, envs_per_worker=2, mirror_per_worker=1, rollout_steps=32,
+                       ppo_epochs=1, imitation_only_steps=96, imitation_decay_steps=192, device="cpu",
+                       run_id="nowy", resume=str(src))
+    res = tp.train_ppo(cfg)
+    assert res["status"] == "done" and res["steps"] == 192 and res["best_val_score"] == -0.5
+    latest = tmp_path / "runs" / "nowy" / "latest.pt"
+    res2 = tp.train_ppo(replace(cfg, run_id="", resume=str(latest), total_steps=288))
+    assert res2["steps"] == 288 and res2["steps_this_run"] == 96

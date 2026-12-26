@@ -52,7 +52,7 @@ Wagi trafiają do gry (`models/rt_pure_ai/pure_ai_rt.npz`) dopiero po przejściu
 | BC na pojedynczych klatkach z `h = 0` | BC na sekwencjach z ciągłym stanem GRU | inaczej GRU trafia do PPO bez nauki korzystania z pamięci |
 | BC uczy tylko polityki | BC uczy też krytyka | losowy krytyk psuje sklonowaną politykę w pierwszych aktualizacjach |
 | naśladowanie wszystkich akcji | bez 2,5 s przed samobójstwem nauczyciela | Planner i MonteCarlo w realtime też wysadzają same siebie |
-| bez kary KL do nauczyciela | KL do modelu po DAgger, wygasa do 0 po 1 mln kroków | *kickstarting* (Schmitt i in., 2018); po wygaśnięciu nie ogranicza bota |
+| nauczyciel tylko w BC | podpowiedź Plannera w każdym kroku PPO, z malejącą wagą | sama nagroda nie nauczyła uciekać od bomb: v3 ryzykował, v4 przestał je kłaść |
 | gamma 0,99 | 0,995 | przy 15 decyzjach/s 0,99 daje półokres 4,6 s, a 0,995 9,2 s |
 | samo BC | po BC 4 rundy DAgger (Ross i in., 2011) | sieć po samym BC, losując akcje, wysadzała się w ok. 90% gier: nie znała stanów po własnych błędach |
 | self-play tylko z ligą | dodatkowo gry lustrzane z danymi z obu stron | więcej próbek z tej samej symulacji |
@@ -69,4 +69,7 @@ Sprawdzone i odrzucone: dojazd na środek pola przy STAY nie zmniejszył samobó
 - **Nagrody:** krok −0,0025 → −0,001, dopłata za samobójstwo −0,35 → −0,60, skrzynia 0,08 → 0,05, nagroda 0,15 → 0,10,
   zagrożenie 0,12 → 0,06, pułapka 0,35 → 0,25. Przy starych wartościach bomba z 7% ryzykiem śmierci się opłacała.
 - **Plansze:** wszystkie rozmiary i podłoża od początku. Bot uczony na 7×7 i 9×9 ginął na 13×13 pięć razy częściej.
+- **Bieg v4 się załamał:** po samej zmianie nagród bot w ok. 3 mln kroków przestał kłaść bomby (3,9 → 0). Dlatego v5
+  uczy się z podpowiedzi Plannera: 2 mln kroków tylko z nich, potem razem z nagrodą (waga 0,5 → 0,05 do 10 mln).
+  Nagrody za skrzynię i ulepszenie wróciły do 0,08 i 0,15.
 - **Sprawdzone i odrzucone:** losowanie akcji w meczu zamiast argmax (360 gier na temperaturę, brak różnicy).

@@ -49,6 +49,7 @@ _FIELDS: dict[str, tuple[tuple[int, ...], Any]] = {
     "act": ((), np.int64),
     "rew": ((), np.float32),
     "done": ((), np.bool_),
+    "lab": ((), np.int64),       # akcja nauczyciela dla tej obserwacji; -1 = brak
 }
 
 
@@ -58,6 +59,7 @@ class EnvContext:
 
     progress: float = 0.0
     pfsp: dict[str, tuple[float, float]] = field(default_factory=dict)   # checkpoint -> (gry, nasze niewygrane)
+    imitate: bool = False   # czy liczyć podpowiedzi Plannera
 
 
 def pfsp_weight(games: float, losses: float) -> float:
@@ -134,6 +136,7 @@ class EnvSlot:
         self.seats: list[int] = []
         self.drivers: list[BotDriver] = []
         self.policies: dict[int, tuple[NumpyRecurrentPolicy, np.ndarray]] = {}
+        self.teachers: dict[int, BotDriver] = {}
         self.opp_kind = ""
         self.opp_ckpt = ""
         self.ep_len = 0
@@ -187,9 +190,26 @@ class EnvSlot:
             if n_pl > 2:
                 self.opp_kind = "ffa"
 
+        self.teachers = {}
+        if ctx.imitate:
+            for s in self.seats:
+                self.teachers[s] = BotDriver(make_sparring_bot("planner", cfg, seed + 100 + s), s, game,
+                                             seek_items=cfg.powerups, sync=True)
         self.shaper.reset(game, progress=ctx.progress)
         self.ep_len = 0
         self.ep_return = 0.0
+
+    def labels(self, ctx: EnvContext) -> list[int]:
+        """Co w bieżącym stanie zrobiłby Planner na każdym z naszych miejsc (-1 = brak podpowiedzi)."""
+        assert self.game is not None
+        if not ctx.imitate:
+            return [-1] * len(self.seats)
+        out = []
+        for s in self.seats:
+            drv = self.teachers.get(s)
+            a = teacher_label(drv, self.game, s) if drv is not None else -1
+            out.append(a if a >= 0 and self.game.legal_action_mask(s)[a] else -1)
+        return out
 
     def step(self, actions: np.ndarray, ctx: EnvContext) -> tuple[list[float], bool, dict[str, Any] | None, np.ndarray]:
         """Jedna decyzja (frame_skip kroków 60 Hz). Zwraca nagrody agentów, koniec, statystyki i mapę zagrożeń."""
@@ -268,6 +288,7 @@ def _worker_main(conn: Any, raws: dict[str, Any], n_total: int, first_row: int, 
                 views["sc"][row + k] = sc
                 views["mask"][row + k] = mask
                 views["aux"][row + k] = aux
+            views["lab"][row : row + slot.n_agents] = slot.labels(ctx)
 
         while True:
             cmd, payload = conn.recv()
