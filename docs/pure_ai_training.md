@@ -37,7 +37,9 @@ Wagi trafiają do gry (`models/rt_pure_ai/pure_ai_rt.npz`) dopiero po przejściu
 
 - `aWR` (aktywne wygrane) i jego rozbicie na przeciwników powinno rosnąć, a `sk` (samobójstwa) spadać.
 - `b` (bomby na grę) poniżej 1,5 oznacza powrót do biernej gry.
-- `[DAgger k/4]` podaje samobójstwa ucznia przed każdą rundą; z rundy na rundę liczba na bombę powinna maleć.
+- `[DAgger k/4]` podaje samobójstwa ucznia przed każdą rundą, a `[DAgger koniec]` po ostatniej; liczba na bombę
+  powinna maleć (Planner w tych samych warunkach: ok. 0,01, bieg v2 przy 3 mln kroków: ok. 0,14).
+- `ret` nie jest miarą postępu: dłuższe gry zbierają więcej kary czasowej, więc może spadać, gdy bot żyje dłużej.
 - `sk` oceniaj razem z `b`: bot, który kładzie więcej bomb, ma więcej okazji do samobójstwa.
 - `kl` stale powyżej 0,08 lub `ent` poniżej 0,15 przed 40% treningu: obniż `lr_start` albo podnieś `ent_coef_start`.
 - `ev` (jakość krytyka) powinno iść w stronę 1.
@@ -54,6 +56,7 @@ Wagi trafiają do gry (`models/rt_pure_ai/pure_ai_rt.npz`) dopiero po przejściu
 | gamma 0,99 | 0,995 | przy 15 decyzjach/s 0,99 daje półokres 4,6 s, a 0,995 9,2 s |
 | samo BC | po BC 4 rundy DAgger (Ross i in., 2011) | sieć po samym BC, losując akcje, wysadzała się w ok. 90% gier: nie znała stanów po własnych błędach |
 | self-play tylko z ligą | dodatkowo gry lustrzane z danymi z obu stron | więcej próbek z tej samej symulacji |
+| premia za entropię 0,025 → 0,005 | 0,01 → 0,002 | w biegu v2 po wygaśnięciu kickstartu losowość wzrosła dwukrotnie, a bot przestał się poprawiać |
 | stała liczba epok PPO | przerwanie po przekroczeniu `target_kl` | ogranicza zbyt duże zmiany polityki |
 | ruch w ścianę zawsze zamaskowany | dozwolony, gdy gracz ma rzut i obraca się | rzut leci w stronę `face`, także nad ścianą |
 | cofnięcie po 3 walidacjach poniżej rekordu | dopiero 0,15 poniżej rekordu | rekord to maksimum z zaszumionych pomiarów |

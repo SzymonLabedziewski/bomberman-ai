@@ -61,8 +61,8 @@ class PPOConfig:
     clip_eps: float = 0.20
     target_kl: float = 0.03          # przerwanie epok PPO, gdy polityka odjechała za daleko
     vf_coef: float = 0.50
-    ent_coef_start: float = 0.025
-    ent_coef_end: float = 0.005
+    ent_coef_start: float = 0.01     # przy 0.025 (bieg v2) entropia urosła z 0.5 do 1.0, gdy wygasł kickstart
+    ent_coef_end: float = 0.002
     aux_coef: float = 0.25
     lr_start: float = 3e-4
     lr_end: float = 5e-5
@@ -175,6 +175,16 @@ def pack_streams(episodes: list[tuple[int, int]], n_streams: int,
             np.stack([np.concatenate(s)[:length] for s in starts], axis=1))
 
 
+def solo_stats(infos: list[dict[str, Any]]) -> str:
+    """Jak gra sam uczeń (gry z beta=0, akcje losowane z polityki)."""
+    solo = [i for i in infos if i["beta"] == 0.0]
+    n = max(1, len(solo))
+    bombs = sum(i["bombs"] for i in solo)
+    sk = sum(i["self_kill"] for i in solo)
+    return (f"{len(solo)} gier, samobójstwa={sk / n:.2f} na bombę={sk / max(1, bombs):.3f} bomby={bombs / n:.1f} "
+            f"czas={sum(i['seconds'] for i in solo) / n:.0f}s")
+
+
 def imitation_warmstart(model: ActorCriticResNetGRU, cfg: PPOConfig, reward_cfg: RewardConfig, device: torch.device,
                         run_dir: Path) -> None:
     """Klonowanie nauczycieli, a potem rundy DAgger: uczeń gra, nauczyciel podpisuje stany, uczeń się douczy.
@@ -258,15 +268,18 @@ def imitation_warmstart(model: ActorCriticResNetGRU, cfg: PPOConfig, reward_cfg:
                 for ep, info in pool.map(collect_dagger_game, jobs2):
                     buf.append(ep)
                     infos.append(info)
-            solo = [i for i in infos if i["beta"] == 0.0]
-            bombs = sum(i["bombs"] for i in solo)
-            sk = sum(i["self_kill"] for i in solo)
-            print(f"[DAgger {rnd}/{cfg.dagger_rounds}] uczeń przed rundą ({len(solo)} gier): "
-                  f"samobójstwa={sk / len(solo):.2f} na bombę={sk / max(1, bombs):.3f} bomby={bombs / len(solo):.1f} "
-                  f"czas={sum(i['seconds'] for i in solo) / len(solo):.0f}s | bufor {buf.size} | "
+            print(f"[DAgger {rnd}/{cfg.dagger_rounds}] przed rundą: {solo_stats(infos)} | bufor {buf.size} | "
                   f"{time.perf_counter() - t0:.0f} s", flush=True)
             fit(f"DAgger {rnd}", cfg.dagger_epochs, cfg.bc_lr * 0.6)
             student.unlink(missing_ok=True)
+
+        if cfg.dagger_rounds > 0:
+            final = run_dir / "dagger_final.npz"
+            model.export_numpy_weights(final)
+            jobs2 = [(seeds.randint(1, 900_000_000), cfg.frame_skip, reward_cfg, str(final), 0.0)
+                     for _ in range(2 * batch)]
+            print(f"[DAgger koniec] {solo_stats([i for _, i in pool.map(collect_dagger_game, jobs2)])}", flush=True)
+            final.unlink(missing_ok=True)
 
 
 # --- pętla główna ---
