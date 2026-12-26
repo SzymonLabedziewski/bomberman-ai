@@ -64,4 +64,9 @@ Wagi trafiają do gry (`models/rt_pure_ai/pure_ai_rt.npz`) dopiero po przejściu
 
 Sprawdzone i odrzucone: dojazd na środek pola przy STAY nie zmniejszył samobójstw (22,1% i 22,5%, po 240 gier).
 
-Nagrody liczbowo są takie jak w audycie, poza `gamma`.
+## Zmiany po biegu v3
+
+- **Nagrody:** krok −0,0025 → −0,001, dopłata za samobójstwo −0,35 → −0,60, skrzynia 0,08 → 0,05, nagroda 0,15 → 0,10,
+  zagrożenie 0,12 → 0,06, pułapka 0,35 → 0,25. Przy starych wartościach bomba z 7% ryzykiem śmierci się opłacała.
+- **Plansze:** wszystkie rozmiary i podłoża od początku. Bot uczony na 7×7 i 9×9 ginął na 13×13 pięć razy częściej.
+- **Sprawdzone i odrzucone:** losowanie akcji w meczu zamiast argmax (360 gier na temperaturę, brak różnicy).

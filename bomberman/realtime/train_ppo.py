@@ -330,7 +330,8 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         run_dir = Path(cfg.resume).resolve().parent
     else:
         run_dir = RUNS_DIR / time.strftime("ppo_%Y%m%d_%H%M%S")
-    if not cfg.resume and (run_dir / "latest.pt").exists():
+    same_run = bool(cfg.resume) and Path(cfg.resume).resolve().parent == run_dir.resolve()
+    if not same_run and (run_dir / "latest.pt").exists():
         raise FileExistsError(f"{run_dir} zawiera już bieg; użyj --resume {run_dir}/latest.pt albo innego --run-id")
     league_dir = run_dir / "league"
     league_dir.mkdir(parents=True, exist_ok=True)
@@ -363,6 +364,10 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         pfsp = {str(k): (float(v[0]), float(v[1])) for k, v in (meta.get("pfsp") or {}).items()}
         # Bez tego wznowienie z większym --total-steps cofnęłoby curriculum i włączyło wygaszony shaping
         schedule_steps = cfg.schedule_steps or int(meta.get("schedule_steps", schedule_steps))
+        if run_dir.resolve() != Path(cfg.resume).resolve().parent:
+            # Nowy bieg z cudzych wag: własny rekord i własna liga, zaczynająca się od tych wag
+            best_score, lr_scale, pfsp = -1.0, 1.0, {}
+            model.export_numpy_weights(league_dir / f"ckpt_{global_steps:010d}.npz")
         print(f"[RESUME] {cfg.resume}: krok {global_steps}, rekord {best_score:.4f}", flush=True)
     else:
         model = ActorCriticResNetGRU(n_blocks=cfg.n_blocks, gru_dim=cfg.gru_dim).to(device)
@@ -568,7 +573,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                       f"ret={s.get('ret', 0):+.2f} aWR={s.get('active_win', 0):.2f} "
                       f"(P {s.get('awr_planner', 0):.2f} MC {s.get('awr_montecarlo', 0):.2f} "
                       f"RS {s.get('awr_randomsafe', 0):.2f} L {s.get('awr_league', 0):.2f}) "
-                      f"sk={s.get('self_kill', 0):.2f} draw={s.get('draw', 0):.2f} b={s.get('bombs', 0):.1f} | "
+                      f"sk={s.get('self_kill', 0):.2f} sk/b={s.get('self_kill', 0) / max(0.01, s.get('bombs', 0)):.3f} draw={s.get('draw', 0):.2f} b={s.get('bombs', 0):.1f} | "
                       f"ent={row['ent']:.2f} kl={row['kl']:.3f} ev={explained:.2f} aux={row['aux']:.3f}", flush=True)
 
             if global_steps >= next_ckpt:

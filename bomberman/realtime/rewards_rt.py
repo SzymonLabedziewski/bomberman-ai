@@ -21,28 +21,32 @@ from bomberman.realtime.obs_rt import compute_aux_threat_targets
 
 @dataclass(frozen=True)
 class RewardConfig:
+    """Wartości po biegu v3. Wcześniej strata na samobójstwie wynosiła ok. 0.7 (życie kosztowało -0.0025 na krok),
+    a przeżyta bomba dawała ok. +0.07 premii, więc bot zatrzymał się na 7% śmiertelnych bomb: tyle się opłacało.
+    """
+
     gamma: float = 0.995   # musi być równa gamma w PPO (inaczej PBRS zmienia optymalną politykę)
     win_active: float = 1.50
     win_passive: float = -0.10
     loss_enemy: float = -1.00
     draw_timeout: float = -1.15
-    self_kill_extra: float = -0.35
+    self_kill_extra: float = -0.60
     frag_bonus_2p: float = 0.25
     frag_bonus_ffa: float = 0.40
-    step_time_penalty: float = -0.0025
+    step_time_penalty: float = -0.0010
 
     w_safe: float = 0.25
     w_ctrl: float = 0.12
     w_enemy: float = 0.15
     w_box: float = 0.08
 
-    box_reward: float = 0.08
+    box_reward: float = 0.05
     box_cap: int = 12
-    pickup_reward: float = 0.15
+    pickup_reward: float = 0.10
     pickup_cap: int = 8
-    bomb_threat_reward: float = 0.12
+    bomb_threat_reward: float = 0.06
     bomb_threat_cap: int = 4
-    bomb_trap_reward: float = 0.35
+    bomb_trap_reward: float = 0.25
     bomb_trap_cap: int = 2
     chain_reward: float = 0.15
     chain_cap: int = 3

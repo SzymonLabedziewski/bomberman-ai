@@ -67,19 +67,18 @@ def pfsp_weight(games: float, losses: float) -> float:
 
 
 def sample_match_config(rng: random.Random, progress: float) -> RealtimeConfig:
-    """Curriculum i losowanie warunków gry (rozmiar, podłoże, skrzynie, nagrody, czas)."""
+    """Losowanie warunków gry. Z postępem rosną tylko czas meczu i udział dużych plansz.
+
+    Wszystkie rozmiary i podłoża są od początku: w biegu v3, który zaczynał od 7x7 i 9x9, bot ginął na 13x13
+    pięć razy częściej (na bombę) niż na małych planszach.
+    """
     base = load_realtime_config()
-    if progress < 0.15:
-        board = rng.choice((7, 9, 9))
-        floor = rng.choices(FLOORS, weights=(0.55, 0.15, 0.15, 0.15), k=1)[0]
-        match_s = rng.uniform(40.0, 60.0)
-    elif progress < 0.50:
-        board = rng.choice((7, 9, 9, 11, 11))
-        floor = rng.choice(FLOORS)
+    floor = rng.choice(FLOORS)
+    if progress < 0.50:
+        board = rng.choices((7, 9, 11, 13, 15), weights=(0.15, 0.30, 0.27, 0.18, 0.10), k=1)[0]
         match_s = rng.uniform(45.0, 75.0)
     else:
-        board = rng.choice((7, 9, 9, 11, 11, 13, 15))
-        floor = rng.choice(FLOORS)
+        board = rng.choices((7, 9, 11, 13, 15), weights=(0.12, 0.26, 0.26, 0.20, 0.16), k=1)[0]
         match_s = rng.uniform(60.0, 120.0)
     return replace(
         base,

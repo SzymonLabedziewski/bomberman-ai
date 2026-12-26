@@ -432,3 +432,21 @@ def test_imitation_warmstart_smoke(tmp_path):
     cfg = PPOConfig(num_workers=2, bc_steps=300, bc_epochs=1, dagger_rounds=1, dagger_steps=100, dagger_epochs=1)
     imitation_warmstart(m, cfg, RewardConfig(), torch.device("cpu"), tmp_path)
     assert not torch.equal(before, m.actor.weight) and torch.isfinite(m.actor.weight).all()
+
+
+def test_risky_bombs_do_not_pay():
+    """Bomba z 7% ryzykiem samobójstwa nie może się opłacać samymi premiami (tak utknął bieg v3)."""
+    c = RewardConfig()
+    alive = c.step_time_penalty / (1.0 - c.gamma)          # życie bez rozstrzygnięcia
+    loss = alive - (c.loss_enemy + c.self_kill_extra)      # strata na samobójstwie
+    assert loss > 1.2
+    assert 0.07 * loss > c.box_reward
+    assert 0.07 * loss > c.bomb_threat_reward
+
+
+def test_all_board_sizes_and_floors_from_start():
+    import random
+    from bomberman.realtime.vec_env_rt import sample_match_config
+    cfgs = [sample_match_config(random.Random(i), 0.0) for i in range(200)]
+    assert {c.game.width for c in cfgs} == {7, 9, 11, 13, 15}
+    assert {c.floor for c in cfgs} == {"grass", "ice", "sand", "mixed"}
