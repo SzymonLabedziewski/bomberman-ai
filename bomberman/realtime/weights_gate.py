@@ -226,7 +226,7 @@ def check_and_promote(
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Ewaluacja wag Pure AI na osobnych ziarnach (95% CI Wilsona)")
-    p.add_argument("--weights", default=str(PROD_NPZ), help="plik .npz (V2 albo starszy DQN)")
+    p.add_argument("--weights", default=str(PROD_NPZ), help="plik .npz")
     p.add_argument("--games", type=int, default=50, help="gry na przeciwnika")
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--base-seed", type=int, default=5_000_000)

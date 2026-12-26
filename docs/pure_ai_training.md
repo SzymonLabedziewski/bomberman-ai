@@ -76,3 +76,19 @@ Sprawdzone i odrzucone: dojazd na środek pola przy STAY nie zmniejszył samobó
   przesunięciu tego samego obrazu o 1–2 pola myliła się dwa razy częściej (trafność 83% → 67%). Od v6 sieć ma okno cech
   7×7 wokół gracza, a podpowiedzi w zagrożeniu ważą 3 razy więcej. `accZ` w logu to zgodność w zagrożeniu.
 - **Sprawdzone i odrzucone:** losowanie akcji w meczu zamiast argmax (360 gier na temperaturę, brak różnicy).
+
+## Wynik biegu v6 (model w grze)
+
+1920 gier na planszach nieużywanych w treningu ani w walidacji: 60 s, wszystkie podłoża, rozmiary 7–13, po równo
+przeciwko Plannerowi, MonteCarlo i RandomSafe.
+
+| Bot | Wygrane | Porażki | Gry zakończone samobójstwem |
+|---|---|---|---|
+| v6, 25 mln kroków | 48% | 13% | 7% |
+| v6, 16,6 mln (najwyższy `val_score`) | 47% | 18% | 12% |
+| Planner | 39% | 18% | 10% |
+
+Bezpośrednio przeciw Plannerowi: 27% wygranych, 8% porażek, 65% remisów.
+
+W grze jest wersja z 25 mln, choć bramka jej nie wybrała: rekord z 150 gier bywa szczęśliwym trafem, więc po treningu
+warto porównać `best.npz` z ostatnim zapisem na większej liczbie gier.

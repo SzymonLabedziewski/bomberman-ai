@@ -280,19 +280,12 @@ class BotDriver:
 
     def _launch(self, game: RtGame) -> None:
         state = discrete_state(game, me=self.pid)
-        # Pure AI: dokładna obserwacja treningowa (parity z extract_observation)
+        # Pure AI: dokładnie ta sama obserwacja co w treningu
         if getattr(self.bot, "name", "") == "pure_ai":
-            try:
-                if state.rt is None:
-                    state.rt = {}
-                if getattr(getattr(self.bot, "policy", None), "is_recurrent", False):
-                    from bomberman.realtime.obs_rt import extract_observation_v2
-                    state.rt["raw_obs_v2"] = extract_observation_v2(game, self.pid)
-                else:
-                    from bomberman.realtime.env_rt import extract_observation
-                    state.rt["raw_obs"] = extract_observation(game, self.pid)
-            except Exception:
-                pass
+            from bomberman.realtime.obs_rt import extract_observation_v2
+            if state.rt is None:
+                state.rt = {}
+            state.rt["raw_obs_v2"] = extract_observation_v2(game, self.pid)
         p = game.state.players[self.pid]
         items = list(game.state.items) if game.cfg.powerups else []
         args = (state, items, p.cell, game.game_cfg)

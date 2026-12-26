@@ -1,4 +1,4 @@
-"""Benchmark bota Pure AI (Realtime Dueling DQN) przeciwko RandomSafe, Planner i MonteCarlo.
+"""Benchmark bota Pure AI (sieć ResNet+GRU) przeciwko RandomSafe, Planner i MonteCarlo.
 
 Test 1v1 w trybie ciągłym 60Hz (RtGame) z losowymi mapami, zmienną gęstością skrzyń,
 zmiennym prawdopodobieństwem i rodzajami power-upów oraz różnymi typami podłoża.

@@ -10,7 +10,7 @@ import pytest
 
 from bomberman.realtime.config import load_realtime_config
 from bomberman.realtime.engine import RtGame
-from bomberman.realtime.nn_model import NumpyRecurrentPolicy, load_any_numpy_policy
+from bomberman.realtime.nn_model import NumpyRecurrentPolicy
 from bomberman.realtime.obs_rt import (
     CANONICAL_H,
     CANONICAL_W,
@@ -171,7 +171,7 @@ def test_actor_critic_resnet_gru_numpy_parity_sequence(tmp_path):
     npz_path = tmp_path / "ppo_v2.npz"
     model.export_numpy_weights(npz_path)
 
-    np_pol = load_any_numpy_policy(npz_path, use_cache=False)
+    np_pol = NumpyRecurrentPolicy.load(npz_path, use_cache=False)
     assert isinstance(np_pol, NumpyRecurrentPolicy)
 
     rng = np.random.default_rng(7)
@@ -531,7 +531,7 @@ def test_local_branch_upgrade_parity_and_translation(tmp_path):
         # zgodność PyTorch i NumPy, także przy krawędzi mapy
         for name, model in (("old", old), ("new", new)):
             model.export_numpy_weights(tmp_path / f"{name}.npz")
-            pol = load_any_numpy_policy(tmp_path / f"{name}.npz")
+            pol = NumpyRecurrentPolicy.load(tmp_path / f"{name}.npz")
             for cell in ((0, 0), (14, 14), (4, 9)):
                 x = sp.copy()
                 x[2] = 0.0

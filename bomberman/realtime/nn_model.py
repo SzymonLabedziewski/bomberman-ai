@@ -1,8 +1,4 @@
-"""Inferencja Pure AI w czystym NumPy (bez PyTorcha przy starcie meczu / serwera).
-
-`DuelingDQN` jest dostępny leniwie przez `from bomberman.realtime.nn_model import DuelingDQN`
-(ładuje `nn_torch` + torch dopiero przy tym imporcie).
-"""
+"""Inferencja Pure AI w czystym NumPy (bez PyTorcha przy starcie meczu / serwera)."""
 
 from __future__ import annotations
 
@@ -11,8 +7,7 @@ from typing import Any
 
 import numpy as np
 
-# Cache: (resolved_path, mtime_ns) -> NumpyPolicy
-_NPZ_CACHE: dict[tuple[str, int], NumpyPolicy] = {}
+# Cache: (resolved_path, mtime_ns) -> polityka
 _RECURRENT_NPZ_CACHE: dict[tuple[str, int], NumpyRecurrentPolicy] = {}
 
 
@@ -27,8 +22,6 @@ def _conv3x3_gemm(x: np.ndarray, w_mat: np.ndarray, b: np.ndarray) -> np.ndarray
 class NumpyRecurrentPolicy:
     """Czysta inferencja NumPy dla ActorCriticResNetGRU (<2 ms/decyzję, bez PyTorcha)."""
 
-    is_recurrent = True
-
     def __init__(self, weights_path: str | Path | None = None, *, _data: Any = None) -> None:
         if _data is not None:
             data = _data
@@ -36,6 +29,8 @@ class NumpyRecurrentPolicy:
             if weights_path is None:
                 raise ValueError("weights_path lub _data jest wymagane")
             data = np.load(weights_path)
+        if "meta_gru_dim" not in data:
+            raise ValueError(f"{weights_path}: to nie są wagi sieci ResNet+GRU")
         self.n_blocks = int(data["meta_n_blocks"][0])
         self.gru_dim = int(data["meta_gru_dim"][0])
         self.num_actions = int(data["meta_num_actions"][0])
@@ -70,10 +65,6 @@ class NumpyRecurrentPolicy:
 
         self.actor_w = data["actor.weight"].astype(np.float32)
         self.actor_b = data["actor.bias"].astype(np.float32)
-
-    @classmethod
-    def is_recurrent_archive(cls, data: Any) -> bool:
-        return "meta_gru_dim" in data.files if hasattr(data, "files") else ("meta_gru_dim" in data)
 
     @classmethod
     def load(cls, weights_path: str | Path, *, use_cache: bool = True) -> NumpyRecurrentPolicy:
@@ -153,111 +144,3 @@ class NumpyRecurrentPolicy:
             gen = rng if rng is not None else np.random.default_rng()
             act_idx = int(gen.choice(self.num_actions, p=probs))
         return act_idx, h_next, masked
-
-
-def load_any_numpy_policy(weights_path: str | Path, *, use_cache: bool = True) -> NumpyPolicy | NumpyRecurrentPolicy:
-    """Automatycznie rozpoznaje architekturę pliku .npz (ResNet+GRU v2 vs legacy DuelingDQN)."""
-    with np.load(weights_path) as probe:
-        is_rec = NumpyRecurrentPolicy.is_recurrent_archive(probe)
-    if is_rec:
-        return NumpyRecurrentPolicy.load(weights_path, use_cache=use_cache)
-    return NumpyPolicy.load(weights_path, use_cache=use_cache)
-
-
-class NumpyPolicy:
-    """Czysty silnik inferencji w NumPy — nie wymaga PyTorcha, inferencja <0.3 ms."""
-
-    def __init__(self, weights_path: str | Path | None = None, *, _data: Any = None) -> None:
-        if _data is not None:
-            data = _data
-        else:
-            if weights_path is None:
-                raise ValueError("weights_path lub _data jest wymagane")
-            data = np.load(weights_path)
-        self.conv1_w = data["conv1.weight"]
-        self.conv1_b = data["conv1.bias"]
-        self.conv2_w = data["conv2.weight"]
-        self.conv2_b = data["conv2.bias"]
-        self.conv3_w = data["conv3.weight"]
-        self.conv3_b = data["conv3.bias"]
-        self.spatial_fc_w = data["spatial_fc.weight"]
-        self.spatial_fc_b = data["spatial_fc.bias"]
-        self.ds_w = data["dense_scalar.weight"]
-        self.ds_b = data["dense_scalar.bias"]
-        self.val_fc_w = data["val_fc.weight"]
-        self.val_fc_b = data["val_fc.bias"]
-        self.val_out_w = data["val_out.weight"]
-        self.val_out_b = data["val_out.bias"]
-        self.adv_fc_w = data["adv_fc.weight"]
-        self.adv_fc_b = data["adv_fc.bias"]
-        self.adv_out_w = data["adv_out.weight"]
-        self.adv_out_b = data["adv_out.bias"]
-        self.num_actions = int(self.adv_out_w.shape[0])
-
-    @classmethod
-    def load(cls, weights_path: str | Path, *, use_cache: bool = True) -> NumpyPolicy:
-        """Wczytuje `.npz` z cache'em po ścieżce i mtime."""
-        path = Path(weights_path)
-        key_path = str(path.resolve())
-        try:
-            mtime = path.stat().st_mtime_ns
-        except OSError:
-            mtime = -1
-        cache_key = (key_path, mtime)
-        if use_cache and mtime >= 0 and cache_key in _NPZ_CACHE:
-            return _NPZ_CACHE[cache_key]
-        policy = cls(path)
-        if use_cache and mtime >= 0:
-            _NPZ_CACHE[cache_key] = policy
-        return policy
-
-    def _conv2d_relu(self, x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
-        c_in, h, w_in = x.shape
-        c_out = w.shape[0]
-        padded = np.pad(x, ((0, 0), (1, 1), (1, 1)), mode="constant")
-        out = np.zeros((c_out, h, w_in), dtype=np.float32)
-        for ky in range(3):
-            for kx in range(3):
-                sub = padded[:, ky : ky + h, kx : kx + w_in]
-                kernel = w[:, :, ky, kx]
-                out += np.tensordot(kernel, sub, axes=([1], [0]))
-        out += b[:, None, None]
-        return np.maximum(out, 0.0)
-
-    def _conv1x1_relu(self, x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
-        # w: (c_out, c_in, 1, 1)
-        out = np.tensordot(w[:, :, 0, 0], x, axes=([1], [0]))
-        out += b[:, None, None]
-        return np.maximum(out, 0.0)
-
-    def forward(self, spatial: np.ndarray, scalars: np.ndarray) -> np.ndarray:
-        c1 = self._conv2d_relu(spatial, self.conv1_w, self.conv1_b)
-        c2 = self._conv2d_relu(c1, self.conv2_w, self.conv2_b)
-        c3 = self._conv1x1_relu(c2, self.conv3_w, self.conv3_b)
-        flat_spatial = np.maximum(self.spatial_fc_w @ c3.ravel() + self.spatial_fc_b, 0.0)
-
-        s_act = np.maximum(self.ds_w @ scalars + self.ds_b, 0.0)
-        feat = np.concatenate([flat_spatial, s_act])
-
-        v_hid = np.maximum(self.val_fc_w @ feat + self.val_fc_b, 0.0)
-        v = self.val_out_w @ v_hid + self.val_out_b
-
-        adv_hid = np.maximum(self.adv_fc_w @ feat + self.adv_fc_b, 0.0)
-        adv = self.adv_out_w @ adv_hid + self.adv_out_b
-
-        return v + (adv - np.mean(adv))
-
-    def act(self, spatial: np.ndarray, scalars: np.ndarray, epsilon: float = 0.0) -> int:
-        if epsilon > 0.0 and np.random.random() < epsilon:
-            return int(np.random.randint(0, self.num_actions))
-        q = self.forward(spatial, scalars)
-        return int(np.argmax(q))
-
-
-def __getattr__(name: str) -> Any:
-    """Leniwy re-export `DuelingDQN` — torch ładuje się dopiero przy pierwszym użyciu."""
-    if name == "DuelingDQN":
-        from bomberman.realtime.nn_torch import DuelingDQN as _DQN
-        globals()["DuelingDQN"] = _DQN
-        return _DQN
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

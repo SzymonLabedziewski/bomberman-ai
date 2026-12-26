@@ -3,34 +3,26 @@
 import numpy as np
 import pytest
 
-try:
-    import torch
-except ImportError:
-    torch = None
-
 from bomberman.config import load_config
 from bomberman.engine.board import new_game
 from bomberman.engine.state import Action
 from bomberman.realtime.ai_driver import PureAiBot, RtPureAiDriver
-from bomberman.realtime.bots import BotDriver, discrete_state, seek_item
+from bomberman.realtime.bots import BotDriver, seek_item
 from bomberman.realtime.config import load_realtime_config
 from bomberman.realtime.engine import RtGame
-from bomberman.realtime.env_rt import (
-    CANONICAL_H,
-    CANONICAL_W,
-    SCALAR_DIM,
-    SPATIAL_CH,
-    STACKED_SCALARS,
-    STACKED_SPATIAL_CH,
-    extract_observation,
-)
-from bomberman.realtime.nn_model import NumpyPolicy
+from bomberman.realtime.nn_model import NumpyRecurrentPolicy
+from bomberman.realtime.obs_rt import extract_observation_v2
 from bomberman.realtime.state import RtItem
 
-if torch is not None:
-    from bomberman.realtime.nn_torch import DuelingDQN
-else:
-    DuelingDQN = None  # type: ignore
+
+@pytest.fixture
+def policy(tmp_path):
+    """Mała losowa sieć zapisana tak samo jak produkcyjna."""
+    pytest.importorskip("torch")
+    from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
+    path = tmp_path / "w.npz"
+    ActorCriticResNetGRU(n_blocks=1).export_numpy_weights(path)
+    return NumpyRecurrentPolicy.load(path)
 
 
 def test_starting_radius_follows_fire_up():
@@ -52,131 +44,38 @@ def test_starting_radius_follows_fire_up():
     assert RtGame(wide, seed=1).state.players[0].stats.radius == 2
 
 
-def test_env_observation_shapes():
-    """Fakty planszy: bez krzyża rażenia, ze statystykami wrogów."""
-    cfg = load_realtime_config()
-    game = RtGame(cfg, seed=42)
-    spatial, scalars = extract_observation(game, pid=0)
-
-    assert spatial.shape == (SPATIAL_CH, CANONICAL_H, CANONICAL_W)
-    assert spatial.dtype == np.float32
-    assert scalars.shape == (SCALAR_DIM,)
-    assert scalars.dtype == np.float32
-
-    # Sprawdź, czy poza planszą (padding) są ściany
-    assert np.all(spatial[0, 0, :] == 1.0)
-    assert np.all(spatial[0, -1, :] == 1.0)
-
-    # Sprawdź obecność gracza na kanale 2
-    assert np.max(spatial[2]) > 0.0
-
-
-def test_dueling_dqn_and_numpy_parity(tmp_path):
-    """Sprawdza spójność numeryczną inferencji między PyTorch a czystym NumPy."""
-    if torch is None:
-        return
-    model = DuelingDQN()
-    sp = np.random.randn(STACKED_SPATIAL_CH, CANONICAL_H, CANONICAL_W).astype(np.float32)
-    sc = np.random.randn(STACKED_SCALARS).astype(np.float32)
-
-    # Forward PyTorch
-    sp_t = torch.from_numpy(sp).unsqueeze(0)
-    sc_t = torch.from_numpy(sc).unsqueeze(0)
-    q_pt = model(sp_t, sc_t).detach().numpy().ravel()
-    act_pt = model.act(sp, sc)
-
-    # Eksport do npz i test w NumpyPolicy
-    npz_file = tmp_path / "weights.npz"
-    model.export_numpy_weights(npz_file)
-
-    policy_np = NumpyPolicy(npz_file)
-    q_np = policy_np.forward(sp, sc)
-    act_np = policy_np.act(sp, sc)
-
-    diff = np.max(np.abs(q_pt - q_np))
-    assert diff < 1e-6, f"Zbyt duża różnica między PyTorch a NumPy: {diff}"
-    assert act_pt == act_np
-
-
-@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
-def test_pure_ai_bot_and_driver():
-    """Weryfikuje integrację PureAiBot z interfejsem Bot oraz sterownika RtPureAiDriver."""
+def test_pure_ai_bot_and_driver(policy):
+    """PureAiBot działa przez interfejs Bot, a RtPureAiDriver bezpośrednio w grze 60 Hz."""
     cfg = load_config()
-    bot = PureAiBot(cfg, seed=42, model=DuelingDQN())
+    bot = PureAiBot(cfg, seed=42, model=policy)
     assert bot.name == "pure_ai"
+    assert isinstance(bot.act(new_game(cfg, seed=42), me=0), Action)
 
-    state = new_game(cfg, seed=42)
-    action = bot.act(state, me=0)
-    assert isinstance(action, Action)
-
-    # Test bezpośredniego sterownika czasu rzeczywistego
-    rt_cfg = load_realtime_config()
-    game = RtGame(rt_cfg, seed=42)
-    driver = RtPureAiDriver(pid=0, policy=bot.policy, frame_skip=6)
-
-    # Kilka klatek aktualizacji
+    game = RtGame(load_realtime_config(), seed=42)
+    driver = RtPureAiDriver(pid=0, policy=policy)
     for _ in range(12):
         driver.update(game)
         game.step()
-
-    assert driver.step_counter == 12
-
-
-@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
-def test_pure_ai_uses_raw_obs_parity_via_botdriver():
-    """BotDriver dokłada extract_observation do state.rt['raw_obs'] dla pure_ai."""
-    rt_cfg = load_realtime_config()
-    game = RtGame(rt_cfg, seed=7)
-    bot = PureAiBot(game.game_cfg, seed=7, model=DuelingDQN())
-    driver = BotDriver(bot, 0, game, seek_items=False, sync=True)
-    driver._launch(game)
-    assert driver.future is not None and driver.future.done()
-    # Po _decide bot powinien mieć dostać raw_obs — sprawdzamy przez ponowne discrete_state + raw
-    state = discrete_state(game, me=0)
-    from bomberman.realtime.env_rt import extract_observation as ex
-    spatial, scalars = ex(game, 0)
-    state.rt = dict(state.rt or {})
-    state.rt["raw_obs"] = (spatial, scalars)
-    # Q z raw_obs i z extract_observation muszą być identyczne ścieżką _observation
-    sp2, sc2 = bot._observation(state, 0)
-    assert np.allclose(sp2, spatial)
-    assert np.allclose(sc2, scalars)
+    assert driver.step_counter == 12 and len(driver.traces) == 3
 
 
-def test_numpy_policy_cache(tmp_path):
-    """Cache NumpyPolicy zwraca tę samą instancję przy tym samym mtime."""
-    if torch is None:
-        # Minimalny sztuczny npz
-        flat = 16 * CANONICAL_H * CANONICAL_W
-        w = {
-            "conv1.weight": np.zeros((32, STACKED_SPATIAL_CH, 3, 3), np.float32),
-            "conv1.bias": np.zeros(32, np.float32),
-            "conv2.weight": np.zeros((64, 32, 3, 3), np.float32),
-            "conv2.bias": np.zeros(64, np.float32),
-            "conv3.weight": np.zeros((16, 64, 1, 1), np.float32),
-            "conv3.bias": np.zeros(16, np.float32),
-            "spatial_fc.weight": np.zeros((256, flat), np.float32),
-            "spatial_fc.bias": np.zeros(256, np.float32),
-            "dense_scalar.weight": np.zeros((64, STACKED_SCALARS), np.float32),
-            "dense_scalar.bias": np.zeros(64, np.float32),
-            "val_fc.weight": np.zeros((64, 320), np.float32),
-            "val_fc.bias": np.zeros(64, np.float32),
-            "val_out.weight": np.zeros((1, 64), np.float32),
-            "val_out.bias": np.zeros(1, np.float32),
-            "adv_fc.weight": np.zeros((64, 320), np.float32),
-            "adv_fc.bias": np.zeros(64, np.float32),
-            "adv_out.weight": np.zeros((7, 64), np.float32),
-            "adv_out.bias": np.zeros(7, np.float32),
-        }
-        path = tmp_path / "t.npz"
-        np.savez_compressed(path, **w)
-    else:
-        model = DuelingDQN()
-        path = tmp_path / "t.npz"
-        model.export_numpy_weights(path)
-    a = NumpyPolicy.load(path)
-    b = NumpyPolicy.load(path)
-    assert a is b
+def test_botdriver_passes_training_observation(policy, monkeypatch):
+    """Przez BotDriver sieć dostaje dokładnie tę obserwację, na której była uczona."""
+    game = RtGame(load_realtime_config(), seed=7)
+    seen = []
+    real = NumpyRecurrentPolicy.act
+    monkeypatch.setattr(NumpyRecurrentPolicy, "act",
+                        lambda self, sp, sc, h, m=None, **k: seen.append((sp, sc, m)) or real(self, sp, sc, h, m, **k))
+    BotDriver(PureAiBot(game.game_cfg, seed=7, model=policy), 0, game, seek_items=False, sync=True)._launch(game)
+    for got, want in zip(seen[0], extract_observation_v2(game, 0)):
+        assert np.array_equal(got, want)
+
+
+def test_policy_cache_and_wrong_file(tmp_path, policy):
+    assert NumpyRecurrentPolicy.load(tmp_path / "w.npz") is policy
+    np.savez(tmp_path / "stare.npz", **{"conv1.weight": np.zeros(3)})
+    with pytest.raises(ValueError, match="ResNet"):
+        NumpyRecurrentPolicy.load(tmp_path / "stare.npz")
 
 
 def test_seek_item_skips_dangerous_target():

@@ -1004,6 +1004,32 @@
       "best_val_score": -0.0227,
       "wall_seconds": 639.4,
       "framework": "torch_recurrent_ppo"
+    },
+    {
+      "timestamp": "2026-12-26T16:56:09",
+      "model": "rt_pure_ai_ppo_v2",
+      "run_dir": "models/rt_pure_ai/runs/v6",
+      "status": "interrupted",
+      "steps": 12057600,
+      "steps_this_run": 12057600,
+      "workers": 12,
+      "device": "cuda",
+      "best_val_score": 0.2953,
+      "wall_seconds": 3559.1,
+      "framework": "torch_recurrent_ppo"
+    },
+    {
+      "timestamp": "2026-12-26T18:00:01",
+      "model": "rt_pure_ai_ppo_v2",
+      "run_dir": "/home/szymon/Dokumenty/03_Studia_AGH/IS/Przedmioty/Sem08_AI_w_Grach/Bomberman_AI/models/rt_pure_ai/runs/v6",
+      "status": "done",
+      "steps": 25000960,
+      "steps_this_run": 12943360,
+      "workers": 16,
+      "device": "cuda",
+      "best_val_score": 0.3307,
+      "wall_seconds": 3798.8,
+      "framework": "torch_recurrent_ppo"
     }
   ],
   "total_episodes": 778300,
