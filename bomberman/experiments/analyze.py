@@ -726,6 +726,8 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
 
     meta = {}
     for path in sorted(results_dir.glob("E*.meta.json")):
+        if path.name.startswith("E_rt"):
+            continue
         with open(path, encoding="utf-8") as f:
             m = json.load(f)
         meta[path.name.split(".")[0]] = {"title": m["config"].get("title", ""), "seconds": m["seconds"],
@@ -802,6 +804,7 @@ PERCENT_COLUMNS = {
     "win_rate", "win_lo", "win_hi", "draw_rate", "loss_rate", "self_kill_rate", "escape_rate",
     "physics_death_share", "success_rate", "escapable_rate",
     "wr_no_obs", "wr_obs", "esc_no_obs", "esc_obs",
+    "wr_pu_off", "wr_pu_on", "selfkill_pu_off", "selfkill_pu_on", "difficulty",
 }
 HEADERS = {
     "matchup": "para", "bot": "bot", "variant": "wariant", "games": "gry",
@@ -831,7 +834,1081 @@ HEADERS = {
     "cpu_game_no_obs": "CPU/grę [ms] (bez)", "cpu_game_obs": "CPU/grę [ms] (+ przeszk.)",
     "ops_no_obs": "ops/ruch (bez)", "ops_obs": "ops/ruch (+ przeszk.)",
     "ram_no_obs": "RAM [KiB] (bez)", "ram_obs": "RAM [KiB] (+ przeszk.)",
+    "n_players": "gracze", "lineup": "skład", "board_size": "plansza", "box_density": "gęstość skrzyń",
+    "floor": "podłoże", "powerup_rate": "szansa power-up", "bomb_timer": "zapalnik", "bomb_radius": "promień",
+    "placement_mean": "śr. miejsce", "survival_s": "czas przeżycia [s]", "duration_s": "czas meczu [s]",
+    "throws_per_game": "rzuty/grę", "boxes_per_game": "skrzynie/grę", "powerups_per_game": "nagrody/grę",
+    "opponent": "przeciwnik", "opponents_group": "przeciwnicy w meczu",
+    "pu_bomb_up": "BombUp/grę", "pu_fire_up": "FireUp/grę",
+    "pu_speed_up": "SpeedUp/grę", "pu_kick": "Kick/grę", "pu_throw": "Throw/grę",
+    "bomb_label": "bomba (t×r)",
+    "powerups_mode": "ulepszenia", "wr_pu_off": "WR (bez ulepszeń)", "wr_pu_on": "WR (z ulepszeniami)",
+    "wr_pu_diff_pp": "zmiana WR [p.p.]",
+    "ms_pu_off": "decyzja [ms] (bez)", "ms_pu_on": "decyzja [ms] (z)",
+    "cpu_game_pu_off": "CPU/grę [ms] (bez)", "cpu_game_pu_on": "CPU/grę [ms] (z)",
+    "ops_pu_off": "ops/ruch (bez)", "ops_pu_on": "ops/ruch (z)",
+    "energy_pu_off": "energia/grę [mWh] (bez)", "energy_pu_on": "energia/grę [mWh] (z)",
+    "selfkill_pu_off": "self-kill (bez)", "selfkill_pu_on": "self-kill (z)",
+    "kicks_pu_off": "kopnięcia (bez)", "kicks_pu_on": "kopnięcia (z)",
+    "throws_pu_off": "rzuty (bez)", "throws_pu_on": "rzuty (z)",
+    "energy_mwh_game": "energia/grę [mWh]", "cpu_ms_mean": "CPU/ruch [ms]",
+    "ops_sum": "ops/grę", "rss_kb_max": "RAM max [KiB]",
+    "wins_per_wh": "wygrane / Wh", "wr_per_cpu_s": "WR / s CPU",
+    "cpu_per_wr": "CPU [ms] / WR", "difficulty": "trudność przeciwnika",
+    "challenge_cost_ms": "koszt wyzwania [ms CPU]",
+    "ref_bot": "bot odniesienia", "ref_cpu_ms": "CPU odniesienia/grę [ms]",
+    "bot_cpu_ms": "CPU bota/grę [ms]", "saved_cpu_ms": "oszczędność CPU/grę [ms]",
+    "saved_mwh": "oszczędność energii/grę [mWh]",
+    "breakeven_vs_mc_games": "próg opłacalności vs MC [gier]",
 }
+
+POWERUP_TYPE_COLS = (
+    ("powerups_bomb_up", "pu_bomb_up", "BombUp"),
+    ("powerups_fire_up", "pu_fire_up", "FireUp"),
+    ("powerups_speed_up", "pu_speed_up", "SpeedUp"),
+    ("powerups_kick", "pu_kick", "Kick"),
+    ("powerups_throw", "pu_throw", "Throw"),
+)
+
+
+def aggregate_realtime(df: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    """Agreguje statystyki rozgrywek w czasie rzeczywistym dla dowolnego przekroju `keys`."""
+    rows = []
+    for key, g in df.groupby(keys, sort=False):
+        key = key if isinstance(key, tuple) else (key,)
+        n = len(g)
+        wins = (g["result"] == "win").sum()
+        draws = (g["result"] == "draw").sum()
+        losses = (g["result"] == "loss").sum()
+        win, win_lo, win_hi = wilson(wins, n)
+        loss, loss_lo, loss_hi = wilson(losses, n)
+        dec_mean = g["decision_ms_mean"].mean()
+        cpu_sum = g["cpu_ms_sum"].mean() if "cpu_ms_sum" in g else g["decision_ms_sum"].mean()
+        cpu_mean = g["cpu_ms_mean"].mean() if "cpu_ms_mean" in g else dec_mean
+        ops_mean = g["ops_mean"].mean() if "ops_mean" in g else 0.0
+        ops_sum = g["ops_sum"].mean() if "ops_sum" in g else 0.0
+        rss_mean = g["rss_kb_mean"].mean() if "rss_kb_mean" in g else 0.0
+        rss_max = g["rss_kb_max"].max() if "rss_kb_max" in g else rss_mean
+        energy_mwh = (cpu_sum / 1000.0) / 3600.0 * ASSUMED_CPU_WATTS * 1000.0
+        row = {
+            **dict(zip(keys, key)),
+            "games": int(n),
+            "wins": int(wins),
+            "draws": int(draws),
+            "losses": int(losses),
+            "win_rate": win,
+            "win_lo": win_lo,
+            "win_hi": win_hi,
+            "draw_rate": draws / n if n else 0.0,
+            "loss_rate": loss,
+            "loss_lo": loss_lo,
+            "loss_hi": loss_hi,
+            "placement_mean": g["placement"].mean() if "placement" in g else 0.0,
+            "survival_s": g["survival_time_s"].mean() if "survival_time_s" in g else 0.0,
+            "duration_s": g["match_duration_s"].mean() if "match_duration_s" in g else 0.0,
+            "self_kill_rate": g["self_kill"].mean() if "self_kill" in g else 0.0,
+            "bombs_per_game": g["bombs_placed"].mean() if "bombs_placed" in g else 0.0,
+            "boxes_per_game": g["boxes_destroyed"].mean() if "boxes_destroyed" in g else 0.0,
+            "kicks_per_game": g["kicks"].mean() if "kicks" in g else 0.0,
+            "throws_per_game": g["throws"].mean() if "throws" in g else 0.0,
+            "powerups_per_game": g["powerups_picked"].mean() if "powerups_picked" in g else 0.0,
+            "decision_ms": dec_mean,
+            "decision_ms_max": g["decision_ms_max"].max() if "decision_ms_max" in g else 0.0,
+            "cpu_ms_mean": cpu_mean,
+            "cpu_ms_sum": cpu_sum,
+            "ops_mean": ops_mean,
+            "ops_sum": ops_sum,
+            "rss_kb_mean": rss_mean,
+            "rss_kb_max": rss_max,
+            "energy_mwh_game": energy_mwh,
+        }
+        for src, dst, _label in POWERUP_TYPE_COLS:
+            row[dst] = g[src].mean() if src in g else 0.0
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _rt_bot_series(agg: pd.DataFrame, bots: list[str], index_vals, index_col: str,
+                   value_col: str, with_ci: bool = False) -> list[dict[str, Any]]:
+    series = []
+    for bot in bots:
+        sub = agg[agg["bot"] == bot].set_index(index_col).reindex(index_vals)
+        vals = sub[value_col].fillna(0)
+        if with_ci and "win_lo" in sub.columns and "win_hi" in sub.columns:
+            series.append(_series(bot, vals, sub["win_lo"].fillna(0), sub["win_hi"].fillna(0)))
+        else:
+            series.append(_series(bot, vals))
+    return series
+
+
+def _plot_rt_efficiency_cost(overall: pd.DataFrame, path: Path) -> dict[str, Any]:
+    """3 panele jak klasyczne `bot_efficiency_cost`: WR vs ms, CPU/grę, skumulowana energia rozrywki."""
+    labels = _ordered(overall["bot"].unique())
+    o = overall.set_index("bot").reindex(labels).reset_index()
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.6))
+
+    ax0 = axes[0]
+    for _, r in o.iterrows():
+        x = max(0.005, float(r["decision_ms"]))
+        y = float(r["win_rate"]) * 100.0
+        ax0.scatter(x, y, s=95, zorder=3)
+        ax0.annotate(r["bot"], (x, y), textcoords="offset points", xytext=(6, 5), fontsize=8.5)
+    ax0.set_xscale("log")
+    ax0.set_xlabel("Średni czas decyzji na ruch [ms, skala log]")
+    ax0.set_ylabel("Odsetek zwycięstw [%]")
+    ax0.set_title("Skuteczność vs czas decyzji")
+    ax0.set_ylim(0, 100)
+    ax0.grid(alpha=0.3)
+
+    ax1 = axes[1]
+    vals_cpu = [max(0.1, float(v)) for v in o["cpu_ms_sum"]]
+    bars = ax1.bar(range(len(labels)), vals_cpu, color="#42a5f5")
+    ax1.set_yscale("log")
+    ax1.set_xticks(range(len(labels)))
+    ax1.set_xticklabels(labels, rotation=18, ha="right")
+    ax1.set_ylabel("Czas CPU na 1 grę [ms, skala log]")
+    ax1.set_title("Obciążenie procesora na 1 rozgrywkę")
+    ax1.grid(axis="y", alpha=0.3)
+    for b, v in zip(bars, vals_cpu):
+        ax1.text(b.get_x() + b.get_width() / 2, v * 1.12, f"{v:.0f} ms",
+                 ha="center", va="bottom", fontsize=8)
+
+    ax2 = axes[2]
+    energy = {r["bot"]: float(r["energy_mwh_game"]) for _, r in o.iterrows()}
+    max_games = 50_000
+    xs = [0, max_games // 4, max_games // 2, (3 * max_games) // 4, max_games]
+    for bot in labels:
+        mwh = energy.get(bot, 0.0)
+        ax2.plot(xs, [n * mwh / 1000.0 for n in xs], label=bot, linewidth=2)
+    # Break-even tańszy bot vs MonteCarlo (oszczędność energii przy tej samej liczbie gier)
+    if "MonteCarlo" in energy and len(labels) > 1:
+        mc = energy["MonteCarlo"]
+        cheapest = min((b for b in labels if b != "MonteCarlo"), key=lambda b: energy.get(b, 1e9))
+        cheap = energy.get(cheapest, 0.0)
+        if mc > cheap > 0:
+            # nie ma kosztu treningu — pokazujemy ile Wh oszczędzamy vs MC po N grach
+            ax2.annotate(
+                f"vs MC: {cheapest} tańszy o\n~{(mc - cheap):.3f} mWh/grę",
+                (max_games * 0.55, max_games * 0.55 * mc / 1000.0),
+                fontsize=8.5, color="#c62828",
+            )
+    ax2.set_xlabel("Liczba rozegranych rund (np. z człowiekiem)")
+    ax2.set_ylabel("Skumulowana energia [Wh]")
+    ax2.set_title("Koszt energetyczny rozrywki (bot jako przeciwnik)")
+    ax2.legend(fontsize=8)
+    ax2.grid(alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+    return _chart(
+        path.stem,
+        "bot_efficiency_cost (realtime): skuteczność, CPU i energia",
+        "ms / mWh",
+        labels,
+        [
+            _series("decyzja śr. [ms]", o["decision_ms"]),
+            _series("CPU na grę [s]", [v / 1000.0 for v in o["cpu_ms_sum"]]),
+            _series("energia/grę [mWh]", o["energy_mwh_game"]),
+        ],
+        percent=False,
+    )
+
+
+def _rt_efficiency_rows(overall: pd.DataFrame) -> pd.DataFrame:
+    """Metryki efektywności: ile skuteczności za jednostkę CPU / energii."""
+    rows = []
+    for _, r in overall.iterrows():
+        wr = float(r["win_rate"])
+        cpu = float(r["cpu_ms_sum"])
+        energy = float(r["energy_mwh_game"])
+        cpu_s = cpu / 1000.0
+        rows.append({
+            "bot": r["bot"],
+            "games": int(r["games"]),
+            "win_rate": wr,
+            "decision_ms": float(r["decision_ms"]),
+            "cpu_ms_mean": float(r.get("cpu_ms_mean", 0.0)),
+            "cpu_ms_sum": cpu,
+            "ops_mean": float(r["ops_mean"]),
+            "ops_sum": float(r.get("ops_sum", 0.0)),
+            "rss_kb_mean": float(r.get("rss_kb_mean", 0.0)),
+            "rss_kb_max": float(r.get("rss_kb_max", 0.0)),
+            "energy_mwh_game": energy,
+            "wins_per_wh": (wr / (energy / 1000.0)) if energy > 0 else 0.0,
+            "wr_per_cpu_s": (wr / cpu_s) if cpu_s > 0 else 0.0,
+            "cpu_per_wr": (cpu / wr) if wr > 0 else float("inf"),
+        })
+    return pd.DataFrame(rows)
+
+
+def _rt_breakeven_vs_reference(overall: pd.DataFrame, ref_bot: str = "MonteCarlo") -> pd.DataFrame:
+    """Oszczędność CPU/energii tańszych botów względem drogiego odniesienia (np. MonteCarlo)."""
+    if ref_bot not in set(overall["bot"]):
+        return pd.DataFrame()
+    ref = overall[overall["bot"] == ref_bot].iloc[0]
+    ref_cpu = float(ref["cpu_ms_sum"])
+    ref_e = float(ref["energy_mwh_game"])
+    rows = []
+    for _, r in overall.iterrows():
+        if r["bot"] == ref_bot:
+            continue
+        bot_cpu = float(r["cpu_ms_sum"])
+        bot_e = float(r["energy_mwh_game"])
+        saved_cpu = ref_cpu - bot_cpu
+        saved_e = ref_e - bot_e
+        rows.append({
+            "bot": r["bot"],
+            "ref_bot": ref_bot,
+            "ref_cpu_ms": ref_cpu,
+            "bot_cpu_ms": bot_cpu,
+            "saved_cpu_ms": saved_cpu,
+            "saved_mwh": saved_e,
+            "win_rate": float(r["win_rate"]),
+            # ile gier trzeba, by skumulowana oszczędność „zrównoważyła” różnicę w wyzwaniu —
+            # tu: próg przy którym tańszy bot zużywa łącznie tyle samo energii co 1 gra MC
+            "breakeven_vs_mc_games": int(round(ref_e / bot_e)) if bot_e > 0 else -1,
+        })
+    return pd.DataFrame(rows)
+
+
+def _rt_powerups_on_off_compare(df: pd.DataFrame, bots: list[str]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Porównanie bez ulepszeń (rate=0) vs z ulepszeniami (rate>0) — analog klasycznego off/on fizyki."""
+    off = df[df["powerup_rate"] <= 0] if "powerup_rate" in df.columns else df.iloc[0:0]
+    on = df[df["powerup_rate"] > 0] if "powerup_rate" in df.columns else df.iloc[0:0]
+    agg_off = aggregate_realtime(off, ["bot"]) if len(off) else pd.DataFrame()
+    agg_on = aggregate_realtime(on, ["bot"]) if len(on) else pd.DataFrame()
+    if agg_off.empty or agg_on.empty:
+        return pd.DataFrame(), agg_off, agg_on
+
+    o_idx = agg_off.set_index("bot").reindex(bots)
+    n_idx = agg_on.set_index("bot").reindex(bots)
+    rows = []
+    for bot in bots:
+        rb, rn = o_idx.loc[bot], n_idx.loc[bot]
+        if pd.isna(rb.get("games", float("nan"))) or pd.isna(rn.get("games", float("nan"))):
+            continue
+        rows.append({
+            "bot": bot,
+            "wr_pu_off": float(rb["win_rate"]),
+            "wr_pu_on": float(rn["win_rate"]),
+            "wr_pu_diff_pp": round((float(rn["win_rate"]) - float(rb["win_rate"])) * 100.0, 2),
+            "selfkill_pu_off": float(rb["self_kill_rate"]),
+            "selfkill_pu_on": float(rn["self_kill_rate"]),
+            "kicks_pu_off": float(rb["kicks_per_game"]),
+            "kicks_pu_on": float(rn["kicks_per_game"]),
+            "throws_pu_off": float(rb["throws_per_game"]),
+            "throws_pu_on": float(rn["throws_per_game"]),
+            "ms_pu_off": float(rb["decision_ms"]),
+            "ms_pu_on": float(rn["decision_ms"]),
+            "cpu_game_pu_off": float(rb["cpu_ms_sum"]),
+            "cpu_game_pu_on": float(rn["cpu_ms_sum"]),
+            "ops_pu_off": float(rb["ops_mean"]),
+            "ops_pu_on": float(rn["ops_mean"]),
+            "energy_pu_off": float(rb["energy_mwh_game"]),
+            "energy_pu_on": float(rn["energy_mwh_game"]),
+        })
+    return pd.DataFrame(rows), agg_off, agg_on
+
+
+def _plot_heatmap(matrix: pd.DataFrame, title: str, path: Path, fmt: str = ".1%",
+                  cmap: str = "RdYlGn") -> None:
+    """Prosta mapa ciepła (wiersz = bot, kolumna = przeciwnik / kategoria)."""
+    fig, ax = plt.subplots(figsize=(max(5.5, 1.1 * len(matrix.columns) + 2.2),
+                                    max(4.0, 0.7 * len(matrix.index) + 1.8)))
+    data = matrix.to_numpy(dtype=float)
+    im = ax.imshow(data, cmap=cmap, aspect="auto", vmin=0.0, vmax=1.0 if fmt.endswith("%") else None)
+    ax.set_xticks(range(len(matrix.columns)))
+    ax.set_xticklabels([str(c) for c in matrix.columns], rotation=30, ha="right")
+    ax.set_yticks(range(len(matrix.index)))
+    ax.set_yticklabels([str(r) for r in matrix.index])
+    ax.set_title(title)
+    for i in range(data.shape[0]):
+        for j in range(data.shape[1]):
+            v = data[i, j]
+            if math.isnan(v):
+                txt = "—"
+            elif fmt.endswith("%"):
+                txt = f"{100 * v:.1f}%"
+            else:
+                txt = format(v, fmt)
+            ax.text(j, i, txt, ha="center", va="center", fontsize=8.5,
+                    color="black" if (math.isnan(v) or 0.25 < v < 0.75 or not fmt.endswith("%")) else "white")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def _split_opponents(opponents_val: Any) -> list[str]:
+    """Rozbija kolumnę `opponents` (np. 'Planner+MonteCarlo') na unikalnych rywali z zachowaniem kolejności."""
+    if not isinstance(opponents_val, str) or not opponents_val.strip():
+        return []
+    seen: list[str] = []
+    for part in opponents_val.split("+"):
+        p = part.strip()
+        if p and p not in seen:
+            seen.append(p)
+    return seen
+
+
+def _explode_by_opponent(df: pd.DataFrame) -> pd.DataFrame:
+    """Rozwija każdy wiersz gracza na osobne wiersze dla każdego unikalnego typu rywala w meczu.
+
+    W 2p daje 1:1 (dokładny przeciwnik). W 3p/4p pozwala odpowiedzieć na pytanie:
+    „jak radzi sobie bot X, gdy w meczu uczestniczy rywal Y” (niezależnie od liczby graczy).
+    """
+    if "opponents" not in df.columns or df.empty:
+        return pd.DataFrame()
+    tmp = df.copy()
+    tmp["opponent"] = tmp["opponents"].map(_split_opponents)
+    tmp = tmp.explode("opponent")
+    tmp = tmp[tmp["opponent"].notna() & (tmp["opponent"] != "")]
+    return tmp.reset_index(drop=True)
+
+
+def _head_to_head_matrix(df: pd.DataFrame, bots: list[str],
+                         n_players: int | None = 2) -> pd.DataFrame:
+    """Macierz WR: wiersz = bot, kolumna = obecny w meczu rywal.
+
+    Dla `n_players=2` to klasyczna macierz 1v1; dla `n_players=None` lub 3/4 pokazuje odsetek wygranych
+    wiersza w meczach, w których uczestniczył dany rywal z kolumny.
+    """
+    mat = pd.DataFrame(index=bots, columns=bots, dtype=float)
+    sub = df[df["n_players"] == n_players] if (n_players is not None and "n_players" in df.columns) else df
+    exp = _explode_by_opponent(sub)
+    if exp.empty:
+        return mat
+    for bot in bots:
+        for opp in bots:
+            if bot == opp:
+                g = exp[(exp["bot"] == bot) & (exp["opponent"] == opp)]
+                mat.loc[bot, opp] = (g["result"] == "win").mean() if len(g) > 0 else float("nan")
+                continue
+            g = exp[(exp["bot"] == bot) & (exp["opponent"] == opp)]
+            if len(g) == 0:
+                mat.loc[bot, opp] = float("nan")
+            else:
+                mat.loc[bot, opp] = (g["result"] == "win").mean()
+    return mat
+
+
+def _placement_matrix(df: pd.DataFrame, bots: list[str],
+                      n_players: int | None = None) -> pd.DataFrame:
+    """Macierz średniego miejsca (1 = najlepsze): wiersz = bot, kolumna = obecny w meczu rywal."""
+    mat = pd.DataFrame(index=bots, columns=bots, dtype=float)
+    sub = df[df["n_players"] == n_players] if (n_players is not None and "n_players" in df.columns) else df
+    exp = _explode_by_opponent(sub)
+    if exp.empty or "placement" not in exp.columns:
+        return mat
+    for bot in bots:
+        for opp in bots:
+            g = exp[(exp["bot"] == bot) & (exp["opponent"] == opp)]
+            mat.loc[bot, opp] = float(g["placement"].mean()) if len(g) > 0 else float("nan")
+    return mat
+
+
+def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -> dict[str, Any]:
+    """Tworzy tabele, wykresy i JSON dla `E_rt*.csv` w osobnym katalogu `results/realtime/<stem>/`."""
+    if stem:
+        target = results_dir / (stem if stem.endswith(".csv") else f"{stem}.csv")
+        csv_files = [target] if target.exists() else []
+    else:
+        csv_files = sorted(results_dir.glob("E_rt*.csv"))
+
+    if not csv_files:
+        print(f"Brak plików eksperymentów realtime (E_rt*.csv) w {results_dir}.")
+        return {}
+
+    frames = []
+    for p in csv_files:
+        try:
+            df_part = pd.read_csv(p)
+            if len(df_part) > 0:
+                df_part["_source_file"] = p.stem
+                frames.append(df_part)
+        except Exception:
+            pass
+
+    if not frames:
+        print(f"Pliki E_rt*.csv w {results_dir} są puste.")
+        return {}
+
+    df = pd.concat(frames, ignore_index=True)
+    if "task_id" in df.columns and "seat" in df.columns:
+        df = df.drop_duplicates(subset=["task_id", "seat"], keep="last").reset_index(drop=True)
+
+    out_prefix = csv_files[0].stem if len(csv_files) == 1 else "E_rt_combined"
+    out_dir = results_dir / "realtime" / out_prefix
+    plots = out_dir / "plots"
+    plots.mkdir(parents=True, exist_ok=True)
+
+    charts: list[dict[str, Any]] = []
+    tables: dict[str, list[dict[str, Any]]] = {}
+    unique_games = df["task_id"].nunique() if "task_id" in df.columns else len(df) // 2
+    md: list[str] = [
+        f"# Raport diagnostyczny i statystyczny Realtime (`{out_prefix}`)",
+        "",
+        f"Źródło CSV: `{', '.join(p.name for p in csv_files)}`.",
+        f"Łącznie gier: **{unique_games}**, wierszy graczy: **{len(df)}**.",
+        f"Wyniki zapisane w: `{out_dir.as_posix()}` (oddzielnie od klasycznego trybu).",
+        "",
+    ]
+
+    bots_order = _ordered(df["bot"].unique())
+
+    def _save_grouped(cid: str, title: str, ylabel: str, labels: list[str],
+                      series: list[dict[str, Any]], percent: bool = True) -> None:
+        ch = _chart(cid, title, ylabel, labels, series, percent=percent)
+        _plot_grouped(ch, plots / f"{cid}.png")
+        charts.append(ch)
+
+    # --- 1. Ogólny ranking ---
+    overall = aggregate_realtime(df, ["bot"])
+    overall = overall.set_index("bot").reindex(bots_order).reset_index()
+    tables["overall_bots"] = _records(overall)
+    md += _md_table(
+        "1. Ogólny ranking botów (wszystkie rozgrywki łącznie)",
+        overall,
+        ["bot", "games", "wins", "draws", "losses", "win_rate", "win_lo", "win_hi",
+         "placement_mean", "survival_s", "self_kill_rate", "bombs_per_game", "boxes_per_game",
+         "kicks_per_game", "throws_per_game", "powerups_per_game",
+         "pu_bomb_up", "pu_fire_up", "pu_speed_up", "pu_kick", "pu_throw",
+         "decision_ms", "cpu_ms_sum", "ops_mean", "energy_mwh_game"],
+    )
+    _save_grouped(
+        f"{out_prefix}_overall_winrate",
+        "Ogólny odsetek zwycięstw botów",
+        "% wygranych",
+        bots_order,
+        [_series("win rate", overall.set_index("bot").reindex(bots_order)["win_rate"],
+                 overall.set_index("bot").reindex(bots_order)["win_lo"],
+                 overall.set_index("bot").reindex(bots_order)["win_hi"])],
+    )
+
+    # --- 2. Head-to-head (kto z kim) ---
+    by_lineup = aggregate_realtime(df, ["n_players", "lineup", "bot"])
+    tables["by_lineup"] = _records(by_lineup)
+    md += _md_table(
+        "2. Wyniki head-to-head w składach (kto z kim)",
+        by_lineup,
+        ["n_players", "lineup", "bot", "games", "wins", "draws", "losses",
+         "win_rate", "draw_rate", "placement_mean", "survival_s", "decision_ms"],
+    )
+    if (df["n_players"] == 2).any():
+        h2h = by_lineup[by_lineup["n_players"] == 2].copy()
+        h2h["matchup"] = h2h["lineup"]
+        charts.append(_plot_matchups(
+            h2h, "Head-to-head 2p: wygrana pierwszego / remis / wygrana drugiego",
+            plots / f"{out_prefix}_head_to_head.png",
+        ))
+        wr_mat = _head_to_head_matrix(df, bots_order, n_players=2)
+        tables["head_to_head_matrix"] = _records(
+            wr_mat.reset_index().rename(columns={"index": "bot"})
+        )
+        _plot_heatmap(
+            wr_mat,
+            "Macierz zwycięstw 2p (wiersz vs kolumna)",
+            plots / f"{out_prefix}_h2h_heatmap.png",
+        )
+        md += [
+            "### Macierz zwycięstw 2p (odsetek wygranych wiersza przeciw kolumnie)",
+            "",
+            "| bot \\ przeciwnik | " + " | ".join(bots_order) + " |",
+            "|" + "---|" * (len(bots_order) + 1),
+        ]
+        for bot in bots_order:
+            cells = []
+            for opp in bots_order:
+                v = wr_mat.loc[bot, opp]
+                cells.append("—" if pd.isna(v) else f"{100 * float(v):.1f}%")
+            md.append(f"| {bot} | " + " | ".join(cells) + " |")
+        md.append("")
+
+    # Składy 3p i 4p + obecność konkretnego rywala w meczu
+    for np_multi in (3, 4):
+        sub_np = by_lineup[by_lineup["n_players"] == np_multi]
+        if sub_np.empty:
+            continue
+        lineups_np = list(dict.fromkeys(sub_np["lineup"]))
+        _save_grouped(
+            f"{out_prefix}_lineups_{np_multi}p_winrate",
+            f"Składy {np_multi}-osobowe: odsetek zwycięstw wg składu",
+            "% wygranych",
+            lineups_np,
+            _rt_bot_series(sub_np, bots_order, lineups_np, "lineup", "win_rate", with_ci=True),
+        )
+        _save_grouped(
+            f"{out_prefix}_lineups_{np_multi}p_placement",
+            f"Składy {np_multi}-osobowe: średnie miejsce (1 = najlepsze)",
+            "średnie miejsce",
+            lineups_np,
+            _rt_bot_series(sub_np, bots_order, lineups_np, "lineup", "placement_mean"),
+            percent=False,
+        )
+
+    exp_all = _explode_by_opponent(df)
+    if not exp_all.empty:
+        by_vs_opp = aggregate_realtime(exp_all, ["n_players", "bot", "opponent"]).sort_values(
+            ["n_players", "bot", "opponent"]
+        )
+        tables["by_opponent_presence"] = _records(by_vs_opp)
+        md += _md_table(
+            "2b. Skuteczność bota, gdy w meczu uczestniczy dany rywal (2p / 3p / 4p)",
+            by_vs_opp,
+            ["n_players", "bot", "opponent", "games", "wins", "draws", "losses",
+             "win_rate", "draw_rate", "placement_mean", "survival_s", "self_kill_rate", "decision_ms"],
+        )
+        # Jeśli są gry 3p lub 4p, dorzuć łączną macierz WR i średniego miejsca względem obecności rywala
+        if (df["n_players"] > 2).any():
+            wr_any = _head_to_head_matrix(df, bots_order, n_players=None)
+            tables["opponent_presence_winrate_matrix"] = _records(
+                wr_any.reset_index().rename(columns={"index": "bot"})
+            )
+            _plot_heatmap(
+                wr_any,
+                "Odsetek wygranych, gdy w meczu jest dany rywal (wszystkie tryby)",
+                plots / f"{out_prefix}_opp_presence_wr_heatmap.png",
+            )
+            pl_any = _placement_matrix(df, bots_order, n_players=None)
+            tables["opponent_presence_placement_matrix"] = _records(
+                pl_any.reset_index().rename(columns={"index": "bot"})
+            )
+            _plot_heatmap(
+                pl_any,
+                "Średnie miejsce (1=najlepsze), gdy w meczu jest dany rywal",
+                plots / f"{out_prefix}_opp_presence_place_heatmap.png",
+                fmt=".2f",
+                cmap="RdYlGn_r",
+            )
+
+    # --- 3. Liczba graczy ---
+    by_np = aggregate_realtime(df, ["n_players", "bot"])
+    tables["by_n_players"] = _records(by_np)
+    md += _md_table(
+        "3. Skuteczność wg liczby graczy (2 / 3 / 4)",
+        by_np,
+        ["n_players", "bot", "games", "wins", "draws", "losses", "win_rate", "draw_rate",
+         "placement_mean", "survival_s", "self_kill_rate", "bombs_per_game", "powerups_per_game"],
+    )
+    np_vals = sorted(df["n_players"].unique())
+    if len(np_vals) > 1:
+        _save_grouped(
+            f"{out_prefix}_by_players",
+            "Odsetek zwycięstw wg liczby graczy",
+            "% wygranych",
+            [f"{n} graczy" for n in np_vals],
+            _rt_bot_series(by_np, bots_order, np_vals, "n_players", "win_rate", with_ci=True),
+        )
+        _save_grouped(
+            f"{out_prefix}_placement_by_players",
+            "Średnie miejsce wg liczby graczy (1 = najlepsze)",
+            "średnie miejsce",
+            [f"{n} graczy" for n in np_vals],
+            _rt_bot_series(by_np, bots_order, np_vals, "n_players", "placement_mean"),
+            percent=False,
+        )
+        _save_grouped(
+            f"{out_prefix}_survival_by_players",
+            "Średni czas przeżycia wg liczby graczy",
+            "sekundy",
+            [f"{n} graczy" for n in np_vals],
+            _rt_bot_series(by_np, bots_order, np_vals, "n_players", "survival_s"),
+            percent=False,
+        )
+
+    # Przekroje łączone z liczbą graczy: (n_players × podłoże), (n_players × rozmiar), (n_players × gęstość)
+    if len(np_vals) > 1:
+        by_np_floor = aggregate_realtime(df, ["n_players", "floor", "bot"]).sort_values(
+            ["n_players", "floor", "bot"]
+        )
+        tables["by_n_players_floor"] = _records(by_np_floor)
+        md += _md_table(
+            "3b. Liczba graczy × podłoże (jak zmienia się przewaga na lodzie/piasku przy 2/3/4 graczach)",
+            by_np_floor,
+            ["n_players", "floor", "bot", "games", "win_rate", "placement_mean",
+             "survival_s", "self_kill_rate", "decision_ms"],
+        )
+        by_np_size = aggregate_realtime(df, ["n_players", "board_size", "bot"]).sort_values(
+            ["n_players", "board_size", "bot"]
+        )
+        tables["by_n_players_board_size"] = _records(by_np_size)
+        md += _md_table(
+            "3c. Liczba graczy × rozmiar planszy (ciasnota mapy przy 2/3/4 graczach)",
+            by_np_size,
+            ["n_players", "board_size", "bot", "games", "win_rate", "placement_mean",
+             "survival_s", "self_kill_rate", "decision_ms"],
+        )
+        by_np_dens = aggregate_realtime(df, ["n_players", "box_density", "bot"]).sort_values(
+            ["n_players", "box_density", "bot"]
+        )
+        tables["by_n_players_box_density"] = _records(by_np_dens)
+        md += _md_table(
+            "3d. Liczba graczy × gęstość skrzyń",
+            by_np_dens,
+            ["n_players", "box_density", "bot", "games", "win_rate", "placement_mean",
+             "survival_s", "boxes_per_game", "powerups_per_game"],
+        )
+
+    # --- 4. Podłoże ---
+    by_floor = aggregate_realtime(df, ["floor", "bot"])
+    tables["by_floor"] = _records(by_floor)
+    md += _md_table(
+        "4. Wpływ podłoża (grass / ice / sand / mixed)",
+        by_floor,
+        ["floor", "bot", "games", "win_rate", "draw_rate", "placement_mean", "survival_s",
+         "self_kill_rate", "kicks_per_game", "throws_per_game", "decision_ms"],
+    )
+    floor_vals = [f for f in ("grass", "ice", "sand", "mixed") if f in set(df["floor"].unique())]
+    if floor_vals:
+        _save_grouped(
+            f"{out_prefix}_by_floor",
+            "Odsetek zwycięstw wg podłoża",
+            "% wygranych",
+            floor_vals,
+            _rt_bot_series(by_floor, bots_order, floor_vals, "floor", "win_rate", with_ci=True),
+        )
+        _save_grouped(
+            f"{out_prefix}_survival_by_floor",
+            "Średni czas przeżycia wg podłoża",
+            "sekundy",
+            floor_vals,
+            _rt_bot_series(by_floor, bots_order, floor_vals, "floor", "survival_s"),
+            percent=False,
+        )
+
+    # --- 5. Rozmiar planszy: WR + survival + decyzje ---
+    by_size = aggregate_realtime(df, ["board_size", "bot"]).sort_values(["board_size", "bot"])
+    tables["by_board_size"] = _records(by_size)
+    md += _md_table(
+        "5. Wpływ rozmiaru planszy (7×7 – 15×15): wyniki, przeżycie, koszt decyzji",
+        by_size,
+        ["board_size", "bot", "games", "win_rate", "draw_rate", "survival_s", "duration_s",
+         "self_kill_rate", "decision_ms", "cpu_ms_sum", "ops_mean"],
+    )
+    size_vals = sorted(df["board_size"].unique())
+    size_labels = [f"{s}x{s}" for s in size_vals]
+    if size_vals:
+        _save_grouped(
+            f"{out_prefix}_by_board_size",
+            "Odsetek zwycięstw wg rozmiaru planszy",
+            "% wygranych",
+            size_labels,
+            _rt_bot_series(by_size, bots_order, size_vals, "board_size", "win_rate", with_ci=True),
+        )
+        _save_grouped(
+            f"{out_prefix}_survival_by_board_size",
+            "Średni czas przeżycia wg rozmiaru planszy",
+            "sekundy",
+            size_labels,
+            _rt_bot_series(by_size, bots_order, size_vals, "board_size", "survival_s"),
+            percent=False,
+        )
+        _save_grouped(
+            f"{out_prefix}_decision_by_board_size",
+            "Średni czas decyzji [ms] wg rozmiaru planszy",
+            "ms / decyzja",
+            size_labels,
+            _rt_bot_series(by_size, bots_order, size_vals, "board_size", "decision_ms"),
+            percent=False,
+        )
+        _save_grouped(
+            f"{out_prefix}_ops_by_board_size",
+            "Średnia liczba ops/ruch wg rozmiaru planszy",
+            "ops / ruch",
+            size_labels,
+            _rt_bot_series(by_size, bots_order, size_vals, "board_size", "ops_mean"),
+            percent=False,
+        )
+
+    # Survival × opponent × board size (2p / 3p / 4p — rozbite po obecności rywala)
+    if not exp_all.empty:
+        by_surv_opp = aggregate_realtime(
+            exp_all, ["n_players", "board_size", "bot", "opponent"]
+        ).sort_values(["n_players", "board_size", "bot", "opponent"])
+        tables["survival_by_size_vs_opponent"] = _records(by_surv_opp)
+        md += _md_table(
+            "5b. Średni czas przeżycia i wygrane na danym rozmiarze względem obecnego w meczu przeciwnika (2p/3p/4p)",
+            by_surv_opp,
+            ["n_players", "board_size", "bot", "opponent", "games", "win_rate",
+             "placement_mean", "survival_s", "duration_s", "decision_ms"],
+        )
+        # Wykresy po botach (uśrednione po wszystkich dostępnych trybach lub w ramach jedynego trybu)
+        by_surv_opp_all = aggregate_realtime(
+            exp_all, ["board_size", "bot", "opponent"]
+        ).sort_values(["board_size", "bot", "opponent"])
+        for bot in bots_order:
+            sub = by_surv_opp_all[by_surv_opp_all["bot"] == bot]
+            opps = _ordered(sub["opponent"].unique())
+            if not opps:
+                continue
+            series = []
+            for opp in opps:
+                row = sub[sub["opponent"] == opp].set_index("board_size").reindex(size_vals)
+                series.append(_series(f"vs {opp}", row["survival_s"].fillna(0)))
+            _save_grouped(
+                f"{out_prefix}_survival_{bot}_vs_opp_by_size",
+                f"Czas przeżycia {bot} gdy w meczu jest dany przeciwnik (wg rozmiaru planszy)",
+                "sekundy",
+                size_labels,
+                series,
+                percent=False,
+            )
+
+    # --- 6. Bomby ---
+    by_bomb = aggregate_realtime(df, ["bomb_timer", "bomb_radius", "bot"]).sort_values(
+        ["bomb_timer", "bomb_radius", "bot"]
+    )
+    tables["by_bomb_params"] = _records(by_bomb)
+    md += _md_table(
+        "6. Wpływ zapalnika (3/4/5) i promienia startowego (1/2)",
+        by_bomb,
+        ["bomb_timer", "bomb_radius", "bot", "games", "win_rate", "draw_rate",
+         "self_kill_rate", "survival_s", "decision_ms"],
+    )
+    bomb_labels = sorted(
+        {(int(t), int(r)) for t, r in zip(df["bomb_timer"], df["bomb_radius"])},
+        key=lambda x: (x[0], x[1]),
+    )
+    if bomb_labels:
+        bomb_keys = [f"t{t}r{r}" for t, r in bomb_labels]
+        bomb_view = by_bomb.copy()
+        bomb_view["bomb_label"] = bomb_view.apply(
+            lambda r: f"t{int(r['bomb_timer'])}r{int(r['bomb_radius'])}", axis=1
+        )
+        _save_grouped(
+            f"{out_prefix}_by_bomb_params",
+            "Odsetek zwycięstw wg parametrów bomby (timer × radius)",
+            "% wygranych",
+            bomb_keys,
+            _rt_bot_series(bomb_view, bots_order, bomb_keys, "bomb_label", "win_rate", with_ci=True),
+        )
+        _save_grouped(
+            f"{out_prefix}_selfkill_by_bomb",
+            "Odsetek samobójstw (self-kill) wg parametrów bomby",
+            "% self-kill",
+            bomb_keys,
+            _rt_bot_series(bomb_view, bots_order, bomb_keys, "bomb_label", "self_kill_rate"),
+        )
+
+    # --- 7. Power-upy: rate + typy ---
+    by_pu = aggregate_realtime(df, ["powerup_rate", "bot"]).sort_values(["powerup_rate", "bot"])
+    tables["by_powerup_rate"] = _records(by_pu)
+    md += _md_table(
+        "7. Wpływ szansy wypadnięcia ulepszeń (0% – 100%)",
+        by_pu,
+        ["powerup_rate", "bot", "games", "win_rate", "draw_rate", "powerups_per_game",
+         "pu_bomb_up", "pu_fire_up", "pu_speed_up", "pu_kick", "pu_throw",
+         "kicks_per_game", "throws_per_game", "survival_s"],
+    )
+    pu_vals = sorted(df["powerup_rate"].unique())
+    if pu_vals:
+        pu_labels = [f"{int(round(100 * v))}%" for v in pu_vals]
+        _save_grouped(
+            f"{out_prefix}_by_powerup_rate",
+            "Odsetek zwycięstw wg szansy power-upów",
+            "% wygranych",
+            pu_labels,
+            _rt_bot_series(by_pu, bots_order, pu_vals, "powerup_rate", "win_rate", with_ci=True),
+        )
+        _save_grouped(
+            f"{out_prefix}_pickups_by_powerup_rate",
+            "Średnia liczba zebranych nagród wg szansy power-upów",
+            "nagrody / grę",
+            pu_labels,
+            _rt_bot_series(by_pu, bots_order, pu_vals, "powerup_rate", "powerups_per_game"),
+            percent=False,
+        )
+
+    # Typy power-upów (średnio / grę, tylko gdy powerupy włączone)
+    pu_on = df[df["powerup_rate"] > 0] if "powerup_rate" in df.columns else df
+    if len(pu_on) > 0:
+        by_pu_types = aggregate_realtime(pu_on, ["bot"])
+        by_pu_types = by_pu_types.set_index("bot").reindex(bots_order).reset_index()
+        tables["powerup_types"] = _records(by_pu_types)
+        md += _md_table(
+            "7b. Rozbicie zebranych ulepszeń na typy (mecze z powerup_rate > 0)",
+            by_pu_types,
+            ["bot", "games", "powerups_per_game", "pu_bomb_up", "pu_fire_up",
+             "pu_speed_up", "pu_kick", "pu_throw", "kicks_per_game", "throws_per_game"],
+        )
+        type_labels = [label for _src, _dst, label in POWERUP_TYPE_COLS]
+        type_series = []
+        for bot in bots_order:
+            row = by_pu_types[by_pu_types["bot"] == bot]
+            if row.empty:
+                vals = [0.0] * len(POWERUP_TYPE_COLS)
+            else:
+                vals = [float(row.iloc[0][dst]) for _src, dst, _label in POWERUP_TYPE_COLS]
+            type_series.append(_series(bot, vals))
+        _save_grouped(
+            f"{out_prefix}_powerup_types",
+            "Średnia liczba zebranych ulepszeń wg typu",
+            "szt. / grę",
+            type_labels,
+            type_series,
+            percent=False,
+        )
+
+    # --- 8. Gęstość skrzyń ---
+    by_dens = aggregate_realtime(df, ["box_density", "bot"]).sort_values(["box_density", "bot"])
+    tables["by_box_density"] = _records(by_dens)
+    md += _md_table(
+        "8. Wpływ zagęszczenia skrzyń (10% – 70%)",
+        by_dens,
+        ["box_density", "bot", "games", "win_rate", "draw_rate", "survival_s", "duration_s",
+         "boxes_per_game", "powerups_per_game", "decision_ms"],
+    )
+    dens_vals = sorted(df["box_density"].unique())
+    if dens_vals:
+        dens_labels = [f"{int(round(100 * v))}%" for v in dens_vals]
+        _save_grouped(
+            f"{out_prefix}_by_box_density",
+            "Odsetek zwycięstw wg zagęszczenia skrzyń",
+            "% wygranych",
+            dens_labels,
+            _rt_bot_series(by_dens, bots_order, dens_vals, "box_density", "win_rate", with_ci=True),
+        )
+        _save_grouped(
+            f"{out_prefix}_survival_by_box_density",
+            "Średni czas przeżycia wg zagęszczenia skrzyń",
+            "sekundy",
+            dens_labels,
+            _rt_bot_series(by_dens, bots_order, dens_vals, "box_density", "survival_s"),
+            percent=False,
+        )
+
+    # --- 9. Ulepszenia / „fizyka” włączona vs wyłączona ---
+    # W realtime kick/throw (fizyka) są dostępne dopiero gdy wypadają ulepszenia ze skrzyń.
+    pu_cmp, agg_pu_off, agg_pu_on = _rt_powerups_on_off_compare(df, bots_order)
+    if not pu_cmp.empty:
+        tables["compare_powerups_on_off"] = _records(pu_cmp)
+        md += _md_table(
+            "9. Porównanie: ulepszenia wyłączone (rate=0%) vs włączone (rate>0%) "
+            "— w tym kick/throw (= fizyka interaktywna)",
+            pu_cmp,
+            ["bot", "wr_pu_off", "wr_pu_on", "wr_pu_diff_pp",
+             "selfkill_pu_off", "selfkill_pu_on",
+             "kicks_pu_off", "kicks_pu_on", "throws_pu_off", "throws_pu_on",
+             "ms_pu_off", "ms_pu_on", "cpu_game_pu_off", "cpu_game_pu_on",
+             "ops_pu_off", "ops_pu_on", "energy_pu_off", "energy_pu_on"],
+        )
+        _save_grouped(
+            f"{out_prefix}_powerups_on_off_winrate",
+            "Odsetek zwycięstw: bez ulepszeń vs z ulepszeniami",
+            "% wygranych",
+            bots_order,
+            [
+                _series("bez ulepszeń (0%)", pu_cmp.set_index("bot").reindex(bots_order)["wr_pu_off"]),
+                _series("z ulepszeniami (>0%)", pu_cmp.set_index("bot").reindex(bots_order)["wr_pu_on"]),
+            ],
+        )
+        _save_grouped(
+            f"{out_prefix}_powerups_on_off_cost",
+            "Koszt CPU/grę: bez ulepszeń vs z ulepszeniami",
+            "ms CPU / grę",
+            bots_order,
+            [
+                _series("bez ulepszeń", pu_cmp.set_index("bot").reindex(bots_order)["cpu_game_pu_off"]),
+                _series("z ulepszeniami", pu_cmp.set_index("bot").reindex(bots_order)["cpu_game_pu_on"]),
+            ],
+            percent=False,
+        )
+        _save_grouped(
+            f"{out_prefix}_powerups_on_off_physics_actions",
+            "Akcje fizyczne (kopnięcia / rzuty) bez vs z ulepszeniami",
+            "akcje / grę",
+            bots_order,
+            [
+                _series("kopnięcia (bez)", pu_cmp.set_index("bot").reindex(bots_order)["kicks_pu_off"]),
+                _series("kopnięcia (z)", pu_cmp.set_index("bot").reindex(bots_order)["kicks_pu_on"]),
+                _series("rzuty (bez)", pu_cmp.set_index("bot").reindex(bots_order)["throws_pu_off"]),
+                _series("rzuty (z)", pu_cmp.set_index("bot").reindex(bots_order)["throws_pu_on"]),
+            ],
+            percent=False,
+        )
+
+    # --- 10. Zużycie zasobów + energia ---
+    resources = overall.copy()
+    tables["resources"] = _records(resources)
+    md += _md_table(
+        "10. Zużycie zasobów obliczeniowych, pamięci i energii "
+        f"(założenie {ASSUMED_CPU_WATTS:.0f} W procesora)",
+        resources,
+        ["bot", "games", "decision_ms", "decision_ms_max", "cpu_ms_mean", "cpu_ms_sum",
+         "ops_mean", "ops_sum", "rss_kb_mean", "rss_kb_max", "energy_mwh_game"],
+    )
+    _save_grouped(
+        f"{out_prefix}_decision_ms_overall",
+        "Średni czas podejmowania decyzji [ms]",
+        "ms / decyzja",
+        bots_order,
+        [_series("decision_ms", overall.set_index("bot").reindex(bots_order)["decision_ms"])],
+        percent=False,
+    )
+    _save_grouped(
+        f"{out_prefix}_cpu_ms_overall",
+        "Średni koszt CPU na grę [ms]",
+        "ms CPU / grę",
+        bots_order,
+        [_series("cpu_ms_sum", overall.set_index("bot").reindex(bots_order)["cpu_ms_sum"])],
+        percent=False,
+    )
+    _save_grouped(
+        f"{out_prefix}_energy_mwh_overall",
+        f"Szacunkowa energia na grę [mWh] (CPU ≈ {ASSUMED_CPU_WATTS:.0f} W)",
+        "mWh / grę",
+        bots_order,
+        [_series("energy_mwh_game", overall.set_index("bot").reindex(bots_order)["energy_mwh_game"])],
+        percent=False,
+    )
+
+    # --- 11. bot_efficiency_cost + ekonomia rozrywki ---
+    eff = _rt_efficiency_rows(overall)
+    tables["bot_efficiency"] = _records(eff)
+    md += _md_table(
+        "11. Efektywność botów (skuteczność vs koszt CPU / energii) — analog `bot_efficiency_cost`",
+        eff,
+        ["bot", "games", "win_rate", "decision_ms", "cpu_ms_sum", "ops_mean",
+         "energy_mwh_game", "wins_per_wh", "wr_per_cpu_s", "cpu_per_wr"],
+    )
+    charts.append(_plot_rt_efficiency_cost(overall, plots / f"{out_prefix}_bot_efficiency_cost.png"))
+
+    be_vs_mc = _rt_breakeven_vs_reference(overall, ref_bot="MonteCarlo")
+    if not be_vs_mc.empty:
+        tables["economy_vs_montecarlo"] = _records(be_vs_mc)
+        md += _md_table(
+            "11b. Ekonomia względem MonteCarlo (tańszy bot jako przeciwnik w rozrywce)",
+            be_vs_mc,
+            ["bot", "ref_bot", "win_rate", "ref_cpu_ms", "bot_cpu_ms", "saved_cpu_ms",
+             "saved_mwh", "breakeven_vs_mc_games"],
+        )
+        md += [
+            f"_Założenie mocy CPU: **{ASSUMED_CPU_WATTS:.0f} W**. "
+            "`breakeven_vs_mc_games` = ile gier tańszego bota zużywa łącznie tyle energii, "
+            "co **jedna** gra MonteCarlo._",
+            "",
+        ]
+
+    # --- 12. Trudność przeciwnika vs zużycie zasobów (2p / 3p / 4p) ---
+    if not exp_all.empty:
+        by_opp = aggregate_realtime(exp_all, ["n_players", "bot", "opponent"])
+        # trudność przeciwnika = jego ogólny win_rate (im wyższy, tym trudniejszy)
+        opp_strength = overall.set_index("bot")["win_rate"].to_dict()
+        by_opp["difficulty"] = by_opp["opponent"].map(opp_strength).fillna(0.5)
+        by_opp["challenge_cost_ms"] = by_opp["cpu_ms_sum"] * by_opp["difficulty"]
+        by_opp = by_opp.sort_values(["n_players", "bot", "difficulty"], ascending=[True, True, False])
+        tables["difficulty_vs_resources"] = _records(by_opp)
+        md += _md_table(
+            "12. Trudność przeciwnika a zużycie zasobów (2p / 3p / 4p): "
+            "difficulty = ogólny WR przeciwnika; challenge_cost = CPU×difficulty",
+            by_opp,
+            ["n_players", "bot", "opponent", "difficulty", "games", "win_rate",
+             "placement_mean", "survival_s", "decision_ms", "cpu_ms_sum",
+             "energy_mwh_game", "challenge_cost_ms"],
+        )
+        # Uśrednione po trybach (lub jedyny tryb w pliku) do wykresów per bot
+        by_opp_all = aggregate_realtime(exp_all, ["bot", "opponent"])
+        by_opp_all["difficulty"] = by_opp_all["opponent"].map(opp_strength).fillna(0.5)
+        by_opp_all["challenge_cost_ms"] = by_opp_all["cpu_ms_sum"] * by_opp_all["difficulty"]
+        for bot in bots_order:
+            sub = by_opp_all[by_opp_all["bot"] == bot].sort_values("difficulty")
+            if sub.empty:
+                continue
+            opp_labels = list(sub["opponent"])
+            _save_grouped(
+                f"{out_prefix}_resources_vs_opp_{bot}",
+                f"{bot}: koszt CPU i WR gdy w meczu jest dany przeciwnik (posort. trudnością)",
+                "ms CPU / WR",
+                opp_labels,
+                [
+                    _series("CPU/grę [ms]", sub["cpu_ms_sum"]),
+                    _series("WR × 1000", sub["win_rate"] * 1000.0),
+                ],
+                percent=False,
+            )
+        # W 3p/4p także trudność całego składu rywali (średni WR wszystkich przeciwników w meczu)
+        if "opponents" in df.columns and (df["n_players"] > 2).any():
+            def _group_difficulty(opps_str: Any) -> float:
+                parts = [p.strip() for p in str(opps_str).split("+") if p.strip()]
+                if not parts:
+                    return 0.5
+                return sum(opp_strength.get(p, 0.5) for p in parts) / len(parts)
+
+            multi = df[df["n_players"] > 2].copy()
+            multi["opponents_group"] = multi["opponents"].map(
+                lambda s: "+".join(sorted(p.strip() for p in str(s).split("+") if p.strip()))
+            )
+            by_group = aggregate_realtime(multi, ["n_players", "bot", "opponents_group"])
+            by_group["difficulty"] = by_group["opponents_group"].map(_group_difficulty)
+            by_group["challenge_cost_ms"] = by_group["cpu_ms_sum"] * by_group["difficulty"]
+            by_group = by_group.sort_values(["n_players", "bot", "difficulty"], ascending=[True, True, False])
+            tables["difficulty_by_opponents_group"] = _records(by_group)
+            md += _md_table(
+                "12b. Trudność pełnego składu rywali w grach 3p/4p vs zasoby "
+                "(difficulty = średni WR rywali w meczu)",
+                by_group,
+                ["n_players", "bot", "opponents_group", "difficulty", "games", "win_rate",
+                 "placement_mean", "survival_s", "decision_ms", "cpu_ms_sum",
+                 "energy_mwh_game", "challenge_cost_ms"],
+            )
+
+        # Scatter: difficulty przeciwnika vs energia/grę
+        fig, ax = plt.subplots(figsize=(7.2, 4.8))
+        for bot in bots_order:
+            sub = by_opp_all[by_opp_all["bot"] == bot]
+            ax.scatter(sub["difficulty"] * 100, sub["energy_mwh_game"], s=80, label=bot, zorder=3)
+            for _, r in sub.iterrows():
+                ax.annotate(r["opponent"], (r["difficulty"] * 100, r["energy_mwh_game"]),
+                            textcoords="offset points", xytext=(5, 4), fontsize=7.5)
+        ax.set_xlabel("Trudność przeciwnika (jego ogólny WR) [%]")
+        ax.set_ylabel("Energia tej rozgrywki [mWh / grę]")
+        ax.set_title("Trudność przeciwnika vs koszt energetyczny")
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(plots / f"{out_prefix}_difficulty_vs_energy.png", dpi=130)
+        plt.close(fig)
+        charts.append(_chart(
+            f"{out_prefix}_difficulty_vs_energy",
+            "Trudność przeciwnika vs energia/grę",
+            "mWh",
+            bots_order,
+            [_series(b, by_opp_all[by_opp_all["bot"] == b]["energy_mwh_game"]) for b in bots_order],
+            percent=False,
+        ))
+
+    # Plot index in markdown
+    plot_files = sorted(plots.glob("*.png"))
+    if plot_files:
+        md += ["## Indeks wykresów", ""]
+        for pf in plot_files:
+            md.append(f"- `{pf.name}`")
+        md.append("")
+
+    summary_path = out_dir / "summary.json"
+    tables_path = out_dir / "tables.md"
+    summary_obj = {
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "mode": "realtime",
+        "out_dir": str(out_dir),
+        "source_files": [p.name for p in csv_files],
+        "unique_games": int(unique_games),
+        "rows": int(len(df)),
+        "charts": charts,
+        "tables": tables,
+    }
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary_obj, f, ensure_ascii=False, indent=2)
+    with open(tables_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(md) + "\n")
+    print(
+        f"Analiza realtime: {unique_games} gier → {tables_path} + {summary_path} "
+        f"({len(plot_files)} wykresów w {plots})."
+    )
+    return summary_obj
 
 
 def _md_table(title: str, df: pd.DataFrame, columns: list[str]) -> list[str]:

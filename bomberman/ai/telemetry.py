@@ -2,18 +2,41 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 FAMILIES = ("random", "search", "rl")
 
+_PROC: Any = None
+_PROC_INIT = False
+_RSS_CACHE_KB: float = 0.0
+_RSS_CACHE_T: float = 0.0
+_RSS_TTL_S = 0.5
+
 
 def rss_kb() -> float:
-    """RSS bieżącego procesu w KiB (0, gdy psutil niedostępny)."""
-    try:
-        import psutil
-        return psutil.Process().memory_info().rss / 1024.0
-    except Exception:
+    """RSS bieżącego procesu w KiB (0, gdy psutil niedostępny). Cache ~0.5 s."""
+    global _PROC, _PROC_INIT, _RSS_CACHE_KB, _RSS_CACHE_T
+    now = time.monotonic()
+    if _RSS_CACHE_T > 0.0 and (now - _RSS_CACHE_T) < _RSS_TTL_S:
+        return _RSS_CACHE_KB
+    if not _PROC_INIT:
+        _PROC_INIT = True
+        try:
+            import psutil
+            _PROC = psutil.Process()
+        except Exception:
+            _PROC = None
+    if _PROC is None:
+        _RSS_CACHE_KB = 0.0
+        _RSS_CACHE_T = now
         return 0.0
+    try:
+        _RSS_CACHE_KB = _PROC.memory_info().rss / 1024.0
+    except Exception:
+        _RSS_CACHE_KB = 0.0
+    _RSS_CACHE_T = now
+    return _RSS_CACHE_KB
 
 
 def make_compute(ops: int, detail: str = "", wall_ms: float | None = None,

@@ -6,14 +6,17 @@ signal connected(hello: Dictionary)
 signal disconnected
 signal message(msg: Dictionary)
 
-const URL := "ws://127.0.0.1:8765"
+const DEFAULT_URL := "ws://127.0.0.1:8765"
 const RETRY_SECONDS := 2.0
 # Powtórki i podsumowanie wyników mogą mieć kilka MB (domyślny bufor Godota to 64 KiB).
 const BUFFER_BYTES := 16 * 1024 * 1024
 
 var hello: Dictionary = {}
 var enabled := true
+var current_url: String = DEFAULT_URL
 
+var _candidate_urls: Array[String] = []
+var _url_idx := 0
 var _ws: WebSocketPeer
 var _last_state := WebSocketPeer.STATE_CLOSED
 var _retry := 0.0
@@ -22,6 +25,32 @@ var _retry := 0.0
 func _ready() -> void:
 	if "--offline" in OS.get_cmdline_user_args():
 		enabled = false
+	_init_candidates()
+
+
+func _get_file_url() -> String:
+	if FileAccess.file_exists("res://server_url.txt"):
+		var f := FileAccess.open("res://server_url.txt", FileAccess.READ)
+		if f != null:
+			var txt := f.get_as_text().strip_edges()
+			if txt.begins_with("ws://") or txt.begins_with("wss://"):
+				return txt
+	return ""
+
+
+func _init_candidates() -> void:
+	_candidate_urls.clear()
+	if OS.has_environment("BOMBERMAN_SERVER"):
+		_candidate_urls.append(OS.get_environment("BOMBERMAN_SERVER").strip_edges())
+	var file_url := _get_file_url()
+	if file_url != "" and not _candidate_urls.has(file_url):
+		_candidate_urls.append(file_url)
+	if not _candidate_urls.has("ws://127.0.0.1:8765"):
+		_candidate_urls.append("ws://127.0.0.1:8765")
+	if not _candidate_urls.has("ws://localhost:8765"):
+		_candidate_urls.append("ws://localhost:8765")
+	if _candidate_urls.size() > 0:
+		current_url = _candidate_urls[_url_idx % _candidate_urls.size()]
 
 
 func is_open() -> bool:
@@ -58,6 +87,7 @@ func _process(delta: float) -> void:
 		var was_open := _last_state == WebSocketPeer.STATE_OPEN
 		_ws = null
 		_retry = RETRY_SECONDS
+		_url_idx += 1
 		if was_open:
 			hello = {}
 			disconnected.emit()
@@ -65,10 +95,14 @@ func _process(delta: float) -> void:
 
 
 func _open() -> void:
+	_init_candidates()
+	if _candidate_urls.size() > 0:
+		current_url = _candidate_urls[_url_idx % _candidate_urls.size()]
 	_ws = WebSocketPeer.new()
 	_ws.inbound_buffer_size = BUFFER_BYTES
 	_ws.outbound_buffer_size = 1024 * 1024
-	if _ws.connect_to_url(URL) != OK:
+	if _ws.connect_to_url(current_url) != OK:
 		_ws = null
 		_retry = RETRY_SECONDS
+		_url_idx += 1
 	_last_state = WebSocketPeer.STATE_CONNECTING

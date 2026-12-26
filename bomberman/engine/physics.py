@@ -316,9 +316,17 @@ def apply_knockback(state: GameState, cfg: GameConfig, blasts: list, events: lis
     if not blasts:
         return
     w = state.width
+    global_knock = cfg.physics.knockback
     for cell, dx, dy, impulse in knock_targets(state, cfg, blasts):
-        bodies: list[Body] = [b for b in state.bombs if _cell(b, w) == cell]
-        bodies += [p for p in state.players if p.alive and _cell(p, w) == cell]
+        bodies: list[Body] = []
+        if global_knock:
+            bodies.extend(b for b in state.bombs if _cell(b, w) == cell)
+        for p in state.players:
+            if not p.alive or _cell(p, w) != cell:
+                continue
+            vulnerable = p.knockback_vulnerability if p.knockback_vulnerability is not None else global_knock
+            if vulnerable:
+                bodies.append(p)
         for body in bodies:
             dv = impulse / _mass(body, cfg)
             _set_velocity(body, body.vx + dx * dv, body.vy + dy * dv)

@@ -21,9 +21,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from bomberman.ai.registry import LABELS, make_bot
+from bomberman.ai.registry import FAMILIES, LABELS, make_bot
 from bomberman.config import PROJECT_ROOT, GameConfig, load_config
-from bomberman.experiments.metrics import play_measured, result_for
+from bomberman.experiments.metrics import play_measured, play_realtime_measured, result_for
 from bomberman.experiments.scenarios import is_escapable, make_scenario, run_escape
 
 RESULTS_DIR = PROJECT_ROOT / "results"
@@ -39,6 +39,20 @@ MATCH_COLUMNS = [
     "kicks", "bombs_placed",
 ]
 ESCAPE_COLUMNS = ["experiment", "variant", "scenario", "seed", "bot", "escapable", "success", "ticks"]
+REALTIME_COLUMNS = [
+    "experiment", "task_id", "n_players", "lineup", "game_id", "seed",
+    "board_size", "box_density", "floor", "powerups_enabled", "powerup_rate",
+    "bomb_timer", "bomb_radius", "match_limit_s",
+    "seat", "bot", "opponents", "result", "placement",
+    "match_duration_s", "survival_time_s", "ticks",
+    "died", "self_kill", "killed_by",
+    "bombs_placed", "boxes_destroyed", "kicks", "throws",
+    "powerups_picked", "powerups_bomb_up", "powerups_fire_up", "powerups_speed_up",
+    "powerups_kick", "powerups_throw",
+    "decisions", "decision_ms_mean", "decision_ms_max", "decision_ms_sum",
+    "cpu_ms_mean", "cpu_ms_sum",
+    "ops_mean", "ops_sum", "rss_kb_mean", "rss_kb_max", "family",
+]
 
 
 def _spec(bot: str | dict[str, Any]) -> dict[str, Any]:
@@ -95,16 +109,271 @@ def _escape_task(task: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
+    from bomberman.realtime.config import POWERUP_KEYS, load_realtime_config
+    from bomberman.realtime.serialize import logical_tick
+
+    bsize = int(task["board_size"])
+    box_density = float(task["box_density"])
+    bomb_timer = int(task["bomb_timer"])
+    bomb_radius = int(task["bomb_radius"])
+    floor = str(task["floor"])
+    pu_enabled = bool(task["powerups_enabled"])
+    pu_rate = float(task["powerup_rate"])
+    match_seconds = float(task["match_seconds"])
+    seed = int(task["seed"])
+    specs = task["seats"]
+    n_players = len(specs)
+
+    overrides = {
+        "width": bsize,
+        "height": bsize,
+        "box_density": box_density,
+        "bomb_timer": bomb_timer,
+        "bomb_radius": bomb_radius,
+        "floor": floor,
+        "match_seconds": match_seconds,
+        "powerups": {
+            "enabled": pu_enabled,
+            "rate": pu_rate,
+            "kinds": list(POWERUP_KEYS),
+        },
+        "physics": {
+            "kick": True,
+            "knockback": False,
+            "moving_obstacles": False,
+        },
+    }
+    rt_cfg = load_realtime_config().with_match_overrides(overrides)
+    bots = [_bot(s, rt_cfg.game, seed * 8 + seat + 1) for seat, s in enumerate(specs)]
+    game, stats = play_realtime_measured(rt_cfg, bots, seed)
+
+    ticks = logical_tick(game)
+    duration_s = round(game.state.time, 3)
+    rows: list[dict[str, Any]] = []
+    for seat in range(n_players):
+        opps = " + ".join(specs[j]["label"] for j in range(n_players) if j != seat)
+        row = {
+            "experiment": task["experiment"],
+            "task_id": task["task_id"],
+            "n_players": n_players,
+            "lineup": task["lineup"],
+            "game_id": task["game_id"],
+            "seed": seed,
+            "board_size": bsize,
+            "box_density": box_density,
+            "floor": floor,
+            "powerups_enabled": int(pu_enabled),
+            "powerup_rate": pu_rate,
+            "bomb_timer": bomb_timer,
+            "bomb_radius": bomb_radius,
+            "match_limit_s": match_seconds,
+            "seat": seat,
+            "bot": specs[seat]["label"],
+            "opponents": opps,
+            "result": result_for(game.state, seat),
+            "match_duration_s": duration_s,
+            "ticks": ticks,
+        }
+        row.update(stats[seat].row())
+        if not row.get("family"):
+            row["family"] = FAMILIES.get(specs[seat]["name"], "")
+        rows.append(row)
+    return rows
+
+
 def _run_task(task: dict[str, Any]) -> list[dict[str, Any]]:
-    return _escape_task(task) if task["kind"] == "escape" else _match_task(task)
+    kind = task["kind"]
+    if kind == "escape":
+        return _escape_task(task)
+    if kind == "realtime":
+        return _realtime_task(task)
+    return _match_task(task)
 
 
 # --- budowanie zadań z konfiguracji ---
 
-def build_tasks(config: dict[str, Any], scale: float = 1.0) -> list[dict[str, Any]]:
+def _default_realtime_lineups(bots_cfg: list[Any]) -> list[list[dict[str, Any]]]:
+    """Generuje 7 zróżnicowanych składów (każdy z każdym) dla 3 botów (2, 3 i 4 graczy)."""
+    specs = [_spec(b) for b in bots_cfg]
+    lineups: list[list[dict[str, Any]]] = []
+    # 2 graczy: wszystkie unikalne pary (3 pary dla 3 botów)
+    for a, b in itertools.combinations(specs, 2):
+        lineups.append([a, b])
+    # 3 graczy: wszystkie trójki bez powtórzeń (1 trójka dla 3 botów)
+    if len(specs) >= 3:
+        for trio in itertools.combinations(specs, 3):
+            lineups.append(list(trio))
+    # 4 graczy: wszystkie składy 2+1+1 zawierające każdego z 3 botów (3 składy dla 3 botów)
+    if len(specs) == 3:
+        for i, dup_spec in enumerate(specs):
+            others = [specs[j] for j in range(3) if j != i]
+            lineups.append([dup_spec, dup_spec, others[0], others[1]])
+    elif len(specs) >= 4:
+        for quad in itertools.combinations(specs, 4):
+            lineups.append(list(quad))
+    return lineups
+
+
+def _parse_players_filter(players_filter: str | list[int] | set[int] | None) -> set[int] | None:
+    if players_filter is None:
+        return None
+    if isinstance(players_filter, str):
+        parts = [p.strip() for p in players_filter.replace(";", ",").split(",") if p.strip()]
+        if not parts:
+            return None
+        out = {int(p) for p in parts}
+    else:
+        out = {int(p) for p in players_filter}
+    invalid = out - {2, 3, 4}
+    if invalid:
+        raise ValueError(f"Dozwolona liczba graczy to 2, 3 lub 4 (podano: {sorted(invalid)}).")
+    return out
+
+
+def _build_realtime_grid_tasks(
+    config: dict[str, Any],
+    scale: float = 1.0,
+    players_filter: str | list[int] | set[int] | None = None,
+    match_seconds_override: float | None = None,
+) -> list[dict[str, Any]]:
+    name = config["name"]
+    base_seed = int(config.get("seed", 50000))
+    match_seconds = float(
+        match_seconds_override
+        if match_seconds_override is not None
+        else config.get("match_seconds", 180.0)
+    )
+    allowed_players = _parse_players_filter(players_filter or config.get("players_filter"))
+
+    if "lineups" in config:
+        raw_lineups = [[_spec(b) for b in lup] for lup in config["lineups"]]
+    else:
+        bots_cfg = config.get(
+            "bots",
+            [
+                "randomsafe",
+                "planner",
+                {"name": "montecarlo", "params": {"rollouts": 30, "depth": 8}},
+            ],
+        )
+        raw_lineups = _default_realtime_lineups(bots_cfg)
+
+    lineups = [
+        lup for lup in raw_lineups
+        if allowed_players is None or len(lup) in allowed_players
+    ]
+
+    floors: list[str] = [str(f) for f in config.get("floors", ["grass", "ice", "sand", "mixed"])]
+    powerup_rates_raw: list[float] = [
+        round(float(r), 2)
+        for r in config.get(
+            "powerup_rates",
+            [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+        )
+    ]
+    bomb_timers: list[int] = [int(t) for t in config.get("bomb_timers", [3, 4, 5])]
+    bomb_radii: list[int] = [int(r) for r in config.get("bomb_radii", [1, 2])]
+    box_densities: list[float] = [
+        round(float(d), 2)
+        for d in config.get("box_densities", [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7])
+    ]
+    board_sizes: list[int] = [int(s) for s in config.get("board_sizes", [7, 9, 11, 13, 15])]
+    size_weights_cfg: dict[str, int] = {
+        str(k): int(v)
+        for k, v in config.get(
+            "board_size_weights",
+            {"7": 1, "9": 2, "11": 4, "13": 2, "15": 1},
+        ).items()
+    }
+
+    rng = random.Random(base_seed)
+    tasks: list[dict[str, Any]] = []
+
+    for bsize in board_sizes:
+        base_w = size_weights_cfg.get(str(bsize), 1)
+        if scale >= 1.0:
+            n_rep = max(1, round(base_w * scale))
+        else:
+            # Przy scale < 1.0 zachowujemy rozkład normalny po rozmiarach plansz z probabilistycznym zaokrągleniem
+            exact = base_w * scale
+            whole = int(exact)
+            frac = exact - whole
+            n_rep = whole + (1 if rng.random() < frac else 0)
+        if n_rep <= 0:
+            continue
+
+        for lup in lineups:
+            n_p = len(lup)
+            lineup_label = " vs ".join(s["label"] for s in lup)
+            for floor in floors:
+                for pu_rate in powerup_rates_raw:
+                    pu_enabled = pu_rate > 0.0
+                    eff_rate = pu_rate if pu_enabled else 0.0
+                    for b_timer in bomb_timers:
+                        for b_radius in bomb_radii:
+                            if b_radius >= b_timer:
+                                continue
+                            for density in box_densities:
+                                for g_idx in range(n_rep):
+                                    # Cykliczna rotacja narożników startowych A..D
+                                    shift = g_idx % n_p
+                                    seats = lup[shift:] + lup[:shift]
+                                    pu_tag = f"pu{int(round(eff_rate * 100))}" if pu_enabled else "pu0"
+                                    d_tag = f"d{int(round(density * 100))}"
+                                    task_id = (
+                                        f"{n_p}p|{lineup_label}|{bsize}x{bsize}|{floor}|"
+                                        f"{pu_tag}|t{b_timer}r{b_radius}|{d_tag}|g{g_idx}"
+                                    )
+                                    # Deterministyczne ziarno zależne od klucza kombinacji
+                                    combo_hash = (
+                                        bsize * 1_000_003
+                                        + int(round(density * 100)) * 97_103
+                                        + b_timer * 19_997
+                                        + b_radius * 7_919
+                                        + int(round(eff_rate * 100)) * 1_237
+                                        + floors.index(floor) * 313
+                                        + g_idx * 37
+                                    )
+                                    seed = base_seed + (combo_hash % 9_000_000) + g_idx
+                                    tasks.append({
+                                        "kind": "realtime",
+                                        "experiment": name,
+                                        "task_id": task_id,
+                                        "n_players": n_p,
+                                        "lineup": lineup_label,
+                                        "game_id": g_idx,
+                                        "seed": seed,
+                                        "board_size": bsize,
+                                        "box_density": density,
+                                        "floor": floor,
+                                        "powerups_enabled": pu_enabled,
+                                        "powerup_rate": eff_rate,
+                                        "bomb_timer": b_timer,
+                                        "bomb_radius": b_radius,
+                                        "match_seconds": match_seconds,
+                                        "seats": seats,
+                                    })
+    return tasks
+
+
+def build_tasks(
+    config: dict[str, Any],
+    scale: float = 1.0,
+    players_filter: str | list[int] | set[int] | None = None,
+    match_seconds_override: float | None = None,
+) -> list[dict[str, Any]]:
     name = config["name"]
     base_seed = int(config.get("seed", 0))
-    if config.get("kind", "matches") == "escape":
+    kind = config.get("kind", "matches")
+    if kind == "realtime_grid":
+        return _build_realtime_grid_tasks(
+            config,
+            scale=scale,
+            players_filter=players_filter,
+            match_seconds_override=match_seconds_override,
+        )
+    if kind == "escape":
         n = max(1, round(config["scenarios"] * scale))
         bots = [_spec(b) for b in config["bots"]]
         tasks = []
@@ -168,12 +437,227 @@ def load_experiment(path: str | Path) -> dict[str, Any]:
         return json.load(f)
 
 
-def run_experiment(path: str | Path, workers: int | None = None, scale: float = 1.0,
-                   out_dir: Path = RESULTS_DIR) -> Path:
+def _load_completed_task_ids(csv_path: Path) -> set[str]:
+    """Odczytuje z istniejącego pliku CSV zbiór już wykonanych `task_id`, aby bezpiecznie wznowić pracę."""
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return set()
+    done_ids: set[str] = set()
+    try:
+        with open(csv_path, encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            if not reader.fieldnames or "task_id" not in reader.fieldnames:
+                return set()
+            for row in reader:
+                tid = row.get("task_id")
+                if tid:
+                    done_ids.add(tid)
+    except Exception:
+        return set()
+    return done_ids
+
+
+def _resolve_output_stem(
+    base_name: str,
+    out_dir: Path,
+    sig: dict[str, Any],
+    resume: bool,
+    fresh: bool,
+) -> tuple[str, bool]:
+    """Dobiera nazwę plików wyjściowych (`<stem>.csv`, `<stem>.meta.json`) i decyduje, czy dopisywać (append).
+
+    - Jeśli `fresh=True`, a plik bazowy istnieje, tworzy nowy plik z sufiksem parametrowym lub czasowym.
+    - Jeśli `resume=True`, a istnieje plik z identyczną sygnaturą parametrów (lub pasujący do kontynuacji),
+      wznawia do niego zapis (`append=True`).
+    - Jeśli w katalogu istnieje już plik bazowy, ale ma inną sygnaturę (np. inny `match_seconds` lub `scale`),
+      automatycznie tworzy osobny plik z czytelnym sufiksem parametrów (np. `E_rt_diag_p2_t90s`),
+      aby nie nadpisać ani nie pomieszać wcześniejszych wyników.
+    """
+    def _param_suffix() -> str:
+        parts: list[str] = []
+        pf = sig.get("players_filter")
+        if pf:
+            parts.append("p" + "".join(str(x) for x in sorted(pf)))
+        ms = sig.get("match_seconds")
+        if ms is not None:
+            parts.append(f"t{int(round(float(ms)))}s")
+        sc = sig.get("scale", 1.0)
+        if sc != 1.0:
+            parts.append(f"s{str(sc).replace('.', '_')}")
+        return ("_" + "_".join(parts)) if parts else ""
+
+    candidate_stems = [base_name]
+    suff = _param_suffix()
+    if suff:
+        candidate_stems.insert(0, f"{base_name}{suff}")
+
+    if fresh:
+        stem = candidate_stems[0]
+        csv_p = out_dir / f"{stem}.csv"
+        if csv_p.exists():
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            stem = f"{stem}_{stamp}"
+        return stem, False
+
+    for stem in candidate_stems:
+        csv_p = out_dir / f"{stem}.csv"
+        meta_p = out_dir / f"{stem}.meta.json"
+        if not csv_p.exists():
+            return stem, False
+        if not resume:
+            continue
+        if meta_p.exists():
+            try:
+                old_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                old_sig = old_meta.get("signature")
+                if old_sig == sig:
+                    return stem, True
+            except Exception:
+                pass
+        else:
+            return stem, True
+
+    # Jeśli żaden istniejący plik nie pasuje sygnaturą (lub resume=False przy kolizji), utwórz unikalną nazwę
+    stem = candidate_stems[0]
+    if not resume:
+        return stem, False
+    idx = 2
+    while (out_dir / f"{stem}_run{idx}.csv").exists():
+        idx += 1
+    return f"{stem}_run{idx}", False
+
+
+def run_experiment(
+    path: str | Path,
+    workers: int | None = None,
+    scale: float = 1.0,
+    out_dir: Path = RESULTS_DIR,
+    players_filter: str | list[int] | set[int] | None = None,
+    match_seconds: float | None = None,
+    resume: bool = True,
+    fresh: bool = False,
+) -> Path:
     config = load_experiment(path)
-    tasks = build_tasks(config, scale)
-    workers = workers or max(1, (os.cpu_count() or 2))
     kind = config.get("kind", "matches")
+    workers = workers or max(1, (os.cpu_count() or 2))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tasks = build_tasks(
+        config,
+        scale=scale,
+        players_filter=players_filter,
+        match_seconds_override=match_seconds,
+    )
+
+    if kind == "realtime_grid":
+        parsed_pf = sorted(_parse_players_filter(players_filter or config.get("players_filter")) or [2, 3, 4])
+        eff_match_s = float(match_seconds if match_seconds is not None else config.get("match_seconds", 180.0))
+        sig = {
+            "kind": kind,
+            "scale": scale,
+            "players_filter": parsed_pf,
+            "match_seconds": eff_match_s,
+            "seed": int(config.get("seed", 50000)),
+            "total_planned_tasks": len(tasks),
+        }
+        stem, is_append = _resolve_output_stem(config["name"], out_dir, sig, resume=resume, fresh=fresh)
+        out = out_dir / f"{stem}.csv"
+        meta_path = out_dir / f"{stem}.meta.json"
+
+        completed_ids = _load_completed_task_ids(out) if is_append else set()
+        pending_tasks = [t for t in tasks if t["task_id"] not in completed_ids]
+        total_tasks = len(tasks)
+        already_done = total_tasks - len(pending_tasks)
+
+        print(
+            f"[{stem}] {config.get('title', '')}\n"
+            f"  Gracze: {parsed_pf} | Limit meczu: {eff_match_s:.0f} s | Procesy CPU: {workers}\n"
+            f"  Zaplanowane gry: {total_tasks} | Już ukończone: {already_done} | Do wykonania: {len(pending_tasks)}\n"
+            f"  Plik wyjściowy: {out}",
+            flush=True,
+        )
+
+        t0 = time.perf_counter()
+        prev_seconds = 0.0
+        if is_append and meta_path.exists():
+            try:
+                prev_seconds = float(json.loads(meta_path.read_text(encoding="utf-8")).get("seconds", 0.0))
+            except Exception:
+                prev_seconds = 0.0
+
+        def _save_meta(done_now: int, status: str) -> None:
+            elapsed_now = prev_seconds + (time.perf_counter() - t0)
+            meta_obj = {
+                "config": config,
+                "stem": stem,
+                "signature": sig,
+                "scale": scale,
+                "players_filter": parsed_pf,
+                "match_seconds": eff_match_s,
+                "tasks": total_tasks,
+                "completed_tasks": already_done + done_now,
+                "status": status,
+                "workers": workers,
+                "seconds": round(elapsed_now, 1),
+                "python": sys.version.split()[0],
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            with open(meta_path, "w", encoding="utf-8") as mf:
+                json.dump(meta_obj, mf, ensure_ascii=False, indent=2)
+
+        if not pending_tasks:
+            _save_meta(0, "completed")
+            print(f"[{stem}] Wszystkie zadania ({total_tasks}) są już ukończone w {out}.", flush=True)
+            return out
+
+        order = sorted(range(len(pending_tasks)), key=lambda i: -_cost(pending_tasks[i]))
+        ordered_tasks = [pending_tasks[i] for i in order]
+        step = max(1, min(500, len(ordered_tasks) // 20))
+        flush_every = 100
+        file_mode = "a" if (is_append and out.exists() and out.stat().st_size > 0) else "w"
+        done_count = 0
+
+        _save_meta(0, "running")
+        with open(out, file_mode, newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=REALTIME_COLUMNS)
+            if file_mode == "w":
+                writer.writeheader()
+                f.flush()
+            try:
+                with multiprocessing.Pool(workers) as pool:
+                    for done_count, result in enumerate(
+                        pool.imap_unordered(_run_task, ordered_tasks, chunksize=4), 1
+                    ):
+                        writer.writerows(result)
+                        if done_count % flush_every == 0:
+                            f.flush()
+                            _save_meta(done_count, "running")
+                        if done_count % step == 0 or done_count == len(ordered_tasks):
+                            el = time.perf_counter() - t0
+                            rate = done_count / max(0.001, el)
+                            rem = (len(ordered_tasks) - done_count) / max(0.001, rate)
+                            print(
+                                f"  {already_done + done_count}/{total_tasks} "
+                                f"({100.0 * (already_done + done_count) / total_tasks:.1f}%) | "
+                                f"upłynęło: {el:.0f} s | prędkość: {rate:.1f} gier/s | ETA: {rem / 60:.1f} min",
+                                flush=True,
+                            )
+            except KeyboardInterrupt:
+                f.flush()
+                _save_meta(done_count, "interrupted")
+                print(
+                    f"\n[{stem}] Przerwano (Ctrl+C). Zapisano {already_done + done_count}/{total_tasks} gier w {out}.\n"
+                    f"Aby wznowić dokładnie od tego miejsca, uruchom ponownie to samo polecenie.",
+                    flush=True,
+                )
+                return out
+
+            f.flush()
+
+        _save_meta(done_count, "completed")
+        total_elapsed = prev_seconds + (time.perf_counter() - t0)
+        print(f"[{stem}] Zakończono i zapisano {out} ({total_elapsed:.1f} s)", flush=True)
+        return out
+
     print(f"[{config['name']}] {config.get('title', '')}: {len(tasks)} zadań, procesy: {workers}", flush=True)
     t0 = time.perf_counter()
     rows: list[dict[str, Any]] = []
@@ -186,7 +670,6 @@ def run_experiment(path: str | Path, workers: int | None = None, scale: float = 
             if done % step == 0 or done == len(tasks):
                 print(f"  {done}/{len(tasks)}  ({time.perf_counter() - t0:.0f} s)", flush=True)
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{config['name']}.csv"
     if kind == "escape":
         rows.sort(key=lambda r: (r["variant"], r["scenario"], r["bot"]))
@@ -218,8 +701,14 @@ def _cost(task: dict[str, Any]) -> float:
             cost += 15.0
     if task.get("physics"):
         cost *= 1.8
+    if task.get("kind") == "realtime":
+        bsize = int(task.get("board_size", 9))
+        cost *= (bsize / 9.0) ** 1.3
     return cost
 
 
-def experiment_paths() -> list[Path]:
-    return sorted(EXPERIMENTS_DIR.glob("*.json"))
+def experiment_paths(include_realtime: bool = False) -> list[Path]:
+    paths = sorted(EXPERIMENTS_DIR.glob("*.json"))
+    if not include_realtime:
+        paths = [p for p in paths if not p.stem.startswith("E_rt")]
+    return paths

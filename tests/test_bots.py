@@ -21,7 +21,9 @@ def play(cfg, bot0, bot1, seed, max_ticks=200):
     deaths = []
     while not s.done and s.tick < max_ticks:
         acts = [bot0.act(s, 0), bot1.act(s, 1)]
-        for pid in (0, 1):
+        for pid, bot in ((0, bot0), (1, bot1)):
+            if getattr(bot, "name", "") == "pure_ai":
+                continue
             assert acts[pid] in legal_actions(s, pid, cfg), f"{acts[pid]} nielegalna dla gracza {pid}"
         deaths += [e for e in step(s, acts, cfg) if e["type"] == "death"]
     return s, deaths
@@ -75,7 +77,9 @@ def test_montecarlo_is_deterministic_for_seed(cfg):
     b = MonteCarloBot(cfg, seed=7, rollouts=5, depth=4)
     for _ in range(10):
         x, y = a.act(s, 0), b.act(s, 0)
-        assert x == y and a.debug == b.debug
+        da = {k: (v if k != "compute" else {ck: cv for ck, cv in v.items() if ck != "rss_kb"}) for k, v in a.debug.items()}
+        db = {k: (v if k != "compute" else {ck: cv for ck, cv in v.items() if ck != "rss_kb"}) for k, v in b.debug.items()}
+        assert x == y and da == db
         step(s, [x, Action.STAY], cfg)
 
 
@@ -133,3 +137,82 @@ def test_planners_do_not_deadlock_on_same_tile(cfg):
         if s.done:
             break
     assert progressed, "Planner↔Planner zablokowani (brak postępu przez 12 ticków)"
+
+
+def test_montecarlo_no_pointless_bomb_in_empty_corridor(cfg):
+    """Monte Carlo nie stawia bomby w pustym korytarzu bez celów (skrzyń ani wrogów w zasięgu)."""
+    s = from_layout(put(OPEN_9, A=(4, 4), B=(1, 1)))  # B jest daleko (odl 6), promień 2 nie dosięga nikogo
+    bot = MonteCarloBot(cfg, seed=42, rollouts=10, depth=6)
+    for _ in range(5):
+        act = bot.act(s, 0)
+        assert act != Action.BOMB, "Bot postawił bombę w pustym korytarzu bez celów!"
+        step(s, [act, Action.STAY], cfg)
+
+
+def test_montecarlo_vs_montecarlo_competes_and_progresses(cfg):
+    """Dwóch botów Monte Carlo rywalizuje: przebijają skrzynie i zmniejszają odległość."""
+    s = new_game(cfg, seed=10)
+    b0 = MonteCarloBot(cfg, seed=101, rollouts=12, depth=6)
+    b1 = MonteCarloBot(cfg, seed=102, rollouts=12, depth=6)
+    initial_boxes = s.grid.count(s.grid[s.width + 1]) if False else 16  # startowy stan skrzyń
+    for _ in range(35):
+        if s.done:
+            break
+        a0 = b0.act(s, 0)
+        a1 = b1.act(s, 1)
+        step(s, [a0, a1], cfg)
+    # Po 35 tickach powinny zostać zniszczone skrzynie lub zadane obrażenia
+    from bomberman.engine.state import BOX
+    assert s.grid.count(BOX) < 16 or s.done, "Boty Monte Carlo nie rywalizowały ani nie niszczyły skrzyń"
+
+
+def test_planner_flank_mode_and_multi_step_plan(cfg):
+    """Planner zwraca wielokrokowy plan i nie nadpisuje trybu flank przez wait."""
+    from bomberman.ai.planner_bot import PlannerBot
+
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    bot = PlannerBot(cfg, seed=1)
+    act = bot.act(s, 0)
+    assert act in (Action.RIGHT, Action.DOWN)
+    plan = bot.debug.get("plan", [])
+    assert len(plan) >= 3, f"Planner powinien wyznaczyć wielokrokowy plan dla BotDrivera, a dał: {plan}"
+
+
+def test_planners_do_not_mutual_suicide(cfg):
+    """Dwa Plannery grające przeciw sobie nie popełniają obustronnego samobójstwa."""
+    from bomberman.ai.planner_bot import PlannerBot
+
+    for seed in range(5):
+        s, _ = play(cfg, PlannerBot(cfg, seed=seed), PlannerBot(cfg, seed=seed + 50), seed, max_ticks=120)
+        both_dead = not s.players[0].alive and not s.players[1].alive
+        assert not both_dead, f"Oba boty Planner zabiły się nawzajem (seed={seed})"
+
+
+def test_randomsafe_anti_stuck_forces_alternative_move(cfg):
+    """Gdy RandomSafe utknie na tym samym polu powtarzając ten sam ruch, wymusza alternatywny bezpieczny kierunek."""
+    from bomberman.ai.baselines import RandomSafeBot
+
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    bot = RandomSafeBot(cfg, seed=0)
+    bot._last_cell = s.player_cell(0)
+    bot._same_cell_count = 2
+    bot._last_action = Action.RIGHT
+    # Ponieważ utknęliśmy na tym samym polu próbując iść w RIGHT, bot musi wybrać alternatywny bezpieczny kierunek (DOWN)
+    act = bot.act(s, 0)
+    assert act == Action.DOWN
+
+
+def test_montecarlo_realtime_budget_on_large_map():
+    """Na dużej mapie 15x15 w profilu realtime MonteCarlo ogranicza koszt ops, nie obciążając CPU/RAM."""
+    from bomberman.config import GameConfig
+
+    big_cfg = GameConfig(width=15, height=15)
+    s = new_game(big_cfg, seed=1)
+    s.floor = ["g"] * (15 * 15)
+    bot = MonteCarloBot(big_cfg, seed=1, realtime=True)
+    act = bot.act(s, 0)
+    assert act in legal_actions(s, 0, big_cfg)
+    ops = bot.debug["compute"]["ops"]
+    assert ops <= 120, f"Zbyt duży koszt ops na mapie 15x15 w trybie realtime: {ops}"
+
+

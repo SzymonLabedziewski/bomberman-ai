@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from bomberman.ai.baselines import RandomBot, RandomSafeBot
-from bomberman.ai.features import encode_state, kick_is_useful
+from bomberman.ai.features import encode_state, init_state_priors, kick_is_useful
 from bomberman.ai.q_table import DEFAULT_PHYSICS_TABLE_PATH, DEFAULT_TABLE_PATH, QTable
 from bomberman.ai.qlearner_bot import QLearnerBot
 from bomberman.ai.telemetry import rss_kb
@@ -82,58 +82,7 @@ def _manhattan(state: GameState, me: int) -> int:
     return abs(ax - bx) + abs(ay - by)
 
 
-def _init_state_priors(table: QTable, key: str, legal: list[Action], alpha: float) -> None:
-    """Jednokrotna inicjalizacja nagród kierunkowych dla wszystkich legalnych akcji w nowym stanie O(1)."""
-    parts = key.split("|")
-    if len(parts) < 15:
-        return
-    fire_code = parts[0]
-    esc_code = int(parts[2])
-    nav_code = int(parts[3])
-    dir_mask = parts[4]
-    safe_bomb = parts[9] == "1"
-    useful_bomb = parts[11] == "1"
-    kick_code = parts[13]
-    knock_code = parts[14]
-
-    for a in legal:
-        if a == Action.BOMB:
-            if fire_code != "0" or knock_code == "1" or not safe_bomb:
-                r = UNSAFE_BOMB_PENALTY
-            elif useful_bomb:
-                r = SAFE_BOMB_BONUS + THREAT_BOMB_BONUS
-            else:
-                r = USELESS_BOMB_PENALTY
-        elif a == Action.STAY:
-            r = IDLE_PENALTY + (DANGER_STAY_PENALTY if (fire_code != "0" or knock_code == "1") else 0.0)
-        elif a in MOVES:
-            idx = MOVES.index(a)
-            safety = dir_mask[idx] if idx < len(dir_mask) else "2"
-            code = idx + 1
-            if safety == "0":
-                r = DEATH_PENALTY
-            elif kick_code == "3" and nav_code == code:
-                # Bezpieczne i taktycznie korzystne kopnięcie sąsiedniej bomby ma najwyższy priorytet!
-                r = KICK_ATTACK_BONUS
-            elif fire_code != "0" or knock_code == "1":
-                if esc_code == code and safety == "2":
-                    r = ESCAPE_MOVE_BONUS + 0.08
-                elif safety == "2":
-                    r = ESCAPE_MOVE_BONUS
-                elif esc_code == code:
-                    r = ESCAPE_STEP_BONUS
-                else:
-                    r = WRONG_ESCAPE_PENALTY
-            else:
-                if safety == "1":
-                    r = ENTER_DANGER_PENALTY
-                elif nav_code == code:
-                    r = APPROACH_BONUS + (0.04 if knock_code == "2" else 0.0)
-                else:
-                    r = -0.01
-        else:
-            r = 0.0
-        table.update(key, a.name, r, key, [], alpha, 0.0, True)
+_init_state_priors = init_state_priors
 
 
 def _step_reward(prev: GameState, nxt: GameState, me: int, action: Action,

@@ -89,6 +89,71 @@ def cmd_play(args: argparse.Namespace) -> None:
 
 
 def cmd_train(args: argparse.Namespace) -> None:
+    if getattr(args, "realtime", False):
+        if getattr(args, "ppo", False):
+            from bomberman.realtime.train_ppo import config_from_args, train_ppo
+            if args.workers <= 1:      # 1 = wartość domyślna dla Q-learningu; PPO bierze ją z pliku JSON
+                args.workers = None
+            res = train_ppo(config_from_args(args))
+            print(f"Koniec: {res['status']}, krok {res['steps']}, rekord {res['best_val_score']}, {res['run_dir']}")
+            return
+        if getattr(args, "master", False):
+            import os
+            from bomberman.realtime.train_master import MasterRealtimeTrainer
+            workers = args.workers if args.workers > 1 else max(1, min(12, (os.cpu_count() or 4) - 6))
+            skip: bool | None = None
+            if getattr(args, "skip_bootcamp", False):
+                skip = True
+            elif getattr(args, "no_skip_bootcamp", False):
+                skip = False
+            trainer = MasterRealtimeTrainer(
+                num_workers=workers,
+                learner_threads=getattr(args, "threads", 3),
+                sparring_ratio=getattr(args, "sparring_ratio", 0.20),
+                device=getattr(args, "device", "auto"),
+                fresh=bool(getattr(args, "fresh", False)),
+                lr=getattr(args, "lr", 3e-4),
+                lr_end=getattr(args, "lr_end", None),
+                gamma=getattr(args, "gamma", 0.996),
+                n_step=getattr(args, "n_step", 3),
+                tau=getattr(args, "tau", 0.0015),
+                batch_size=getattr(args, "batch_size", 512),
+                buffer_capacity=getattr(args, "buffer", 80_000),
+                train_steps_per_episode=getattr(args, "train_steps", 12),
+                publish_every=getattr(args, "publish_every", 120),
+                learner_burst=getattr(args, "burst", 16),
+                skip_bootcamp=skip,
+                loadout_prob=getattr(args, "loadout_prob", 0.25),
+                loadouts_from_progress=getattr(args, "loadouts_from", 0.40),
+                shaping_scale=getattr(args, "shaping_scale", 1.0),
+                use_pfsp=bool(getattr(args, "pfsp", True)),
+            )
+            trainer.train_master(
+                total_episodes=args.episodes,
+                eval_interval=getattr(args, "eval_interval", 500),
+                base_seed=args.seed,
+            )
+            return
+
+        from bomberman.realtime.train_rt import RealtimeTrainer
+        threads = getattr(args, "threads", 3)
+        trainer = RealtimeTrainer(batch_size=64, threads=threads, train_freq=4, n_step=3)
+        total_ep = args.episodes
+        p0 = max(10, int(total_ep * 0.125))
+        p1 = max(20, int(total_ep * 0.25))
+        p2 = max(20, int(total_ep * 0.3125))
+        p3 = max(10, total_ep - p0 - p1 - p2)
+        print(f"Trening Realtime Pure AI (Deep RL): {total_ep} epizodów (P0={p0}, P1={p1}, P2={p2}, P3={p3})")
+        res = trainer.train_curriculum(
+            episodes_phase0=p0, episodes_phase1=p1,
+            episodes_phase2=p2, episodes_phase3=p3,
+            base_seed=args.seed,
+        )
+        print("Trening Realtime Pure AI zakończony pomyślnie!")
+        print(f"  Czas: {res['wall_seconds']}s, Energia: {res['energy_wh']} Wh")
+        print(f"  Zapisano wagi do: {res['target_npz']}")
+        return
+
     from bomberman.ai.q_table import DEFAULT_PHYSICS_TABLE_PATH, DEFAULT_TABLE_PATH
     from bomberman.ai.train import train_q
 
@@ -137,16 +202,38 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
 
 def cmd_experiment(args: argparse.Namespace) -> None:
-    from bomberman.experiments.runner import RESULTS_DIR, run_experiment
+    from bomberman.experiments.runner import EXPERIMENTS_DIR, RESULTS_DIR, run_experiment
 
-    run_experiment(args.config, workers=args.workers, scale=args.scale, out_dir=Path(args.out or RESULTS_DIR))
+    cfg_path = Path(args.config)
+    if not cfg_path.exists():
+        alt = EXPERIMENTS_DIR / f"{args.config}.json"
+        if alt.exists():
+            cfg_path = alt
+
+    run_experiment(
+        cfg_path,
+        workers=args.workers,
+        scale=args.scale,
+        out_dir=Path(args.out or RESULTS_DIR),
+        players_filter=getattr(args, "players", None),
+        match_seconds=getattr(args, "match_seconds", None),
+        resume=not getattr(args, "no_resume", False),
+        fresh=getattr(args, "fresh", False),
+    )
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
-    from bomberman.experiments.analyze import analyze
+    from bomberman.experiments.analyze import analyze, analyze_realtime
     from bomberman.experiments.runner import RESULTS_DIR
 
-    analyze(Path(args.out or RESULTS_DIR))
+    out_dir = Path(args.out or RESULTS_DIR)
+    if getattr(args, "realtime", False):
+        analyze_realtime(out_dir, stem=getattr(args, "file", None))
+    else:
+        analyze(out_dir)
+        # Jeśli w katalogu są też pliki E_rt*.csv, przeanalizuj je automatycznie
+        if any(out_dir.glob("E_rt*.csv")):
+            analyze_realtime(out_dir, stem=getattr(args, "file", None))
 
 
 def cmd_reproduce(args: argparse.Namespace) -> None:
@@ -197,6 +284,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_play)
 
     p = sub.add_parser("train", help="trening bota Q-learning (zapis tablicy + kosztów)")
+    p.add_argument("--realtime", action="store_true", help="trening bota Pure AI w trybie czasu rzeczywistego (60Hz Dueling DQN)")
+    p.add_argument("--ppo", action="store_true", help="trening Pure AI V2: Recurrent Maskable PPO (ResNet-lite + GRU)")
+    p.add_argument("--config-json", default="configs/train_ppo_rt.json", help="PPO: plik konfiguracji JSON")
+    p.add_argument("--total-steps", type=int, default=None, help="PPO: łączna liczba kroków (decyzji)")
+    p.add_argument("--envs-per-worker", type=int, default=None, help="PPO: gry na proces")
+    p.add_argument("--bc-steps", type=int, default=None, help="PPO: kroki demonstracji BC (0 = bez warm-startu)")
+    p.add_argument("--run-id", default=None, help="PPO: nazwa katalogu w models/rt_pure_ai/runs/")
+    p.add_argument("--master", action="store_true", help="zaawansowany wieloprocesowy trening Master Realtime z PER i ligą AlphaStar")
+    p.add_argument("--fresh", action="store_true",
+                   help="Pure AI master: archiwizuj stare wagi/ligę i trenuj od zera (nie wznawiaj pasywnego .pt)")
+    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+                   help="Pure AI master: urządzenie learnerа (auto=CUDA jeśli jest; workery zawsze CPU)")
+    p.add_argument("--train-steps", type=int, default=12, help="SGD na epizod (master)")
+    p.add_argument("--batch-size", type=int, default=512, help="batch Learnera (master; 512 = bezpieczny punkt na RTX 5060 8GB)")
+    p.add_argument("--burst", type=int, default=16,
+                   help="epizody zebrane przed paczką SGD (SGD/ep bez zmian)")
+    p.add_argument("--buffer", type=int, default=80_000, help="pojemność PER (master)")
+    p.add_argument("--lr", type=float, default=3e-4, help="learning rate (master)")
+    p.add_argument("--lr-end", type=float, default=None, help="końcowe LR z linear decay (master)")
+    p.add_argument("--n-step", type=int, default=3, help="n-step returns (master)")
+    p.add_argument("--gamma", type=float, default=0.996, help="discount; półokres ~17 s przy decyzji co 0,1 s")
+    p.add_argument("--tau", type=float, default=0.0015, help="soft target update (master)")
+    p.add_argument("--publish-every", type=int, default=120, help="co ile SGD publikować wagi do workerów")
+    p.add_argument("--skip-bootcamp", action="store_true", help="pomiń bootcamp (resume B/C)")
+    p.add_argument("--no-skip-bootcamp", action="store_true", help="wymuś bootcamp nawet przy resume")
+    p.add_argument("--loadout-prob", type=float, default=0.25, help="P losowego loadoutu startowego")
+    p.add_argument("--loadouts-from", type=float, default=0.40, help="progress od którego loadouty (0=od razu)")
+    p.add_argument("--shaping-scale", type=float, default=1.0, help="(master) bez efektu, zostaje dla zgodności starych komend")
+    p.add_argument("--pfsp", action=argparse.BooleanOptionalAction, default=True,
+                   help="PFSP wg częstości porażek (domyślnie włączone; --no-pfsp wyłącza)")
+    p.add_argument("--eval-interval", type=int, default=500, help="co ile epizodów ewaluacja na heldout set")
+    p.add_argument("--sparring-ratio", type=float, default=0.20, help="udział gier sparingowych vs boty klasyczne w trakcie self-play (0.0 = 100%% self-play)")
+    p.add_argument("--threads", type=int, default=2, help="wątki PyTorch Learnera (przy CUDA: 1–2; workery mają własne procesy)")
     p.add_argument("--episodes", type=int, default=3000)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--physics", action="store_true", help="włącza fizykę (domyślnie wszystko lub z --no-obstacles)")
@@ -212,24 +332,34 @@ def build_parser() -> argparse.ArgumentParser:
                    choices=["montecarlo", "aggressive", "curriculum", "randomsafe", "random", "planner", "self"],
                    help="montecarlo = trening vs MonteCarlo + self-play (bez random/planner; domyślne)")
     p.add_argument("--resume", default=None,
-                   help="kontynuuj od istniejącej tablicy JSON")
+                   help="kontynuuj od istniejącej tablicy JSON (Q-learning) albo latest.pt (PPO)")
     p.add_argument("--out", default=None, help="ścieżka tablicy JSON (domyślnie ai/models/q_pure*.json)")
     p.set_defaults(func=cmd_train)
 
     p = sub.add_parser("serve", help="serwer WebSocket dla Godota")
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8765)
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("experiment", help="jeden eksperyment z configs/experiments/")
-    p.add_argument("config")
-    p.add_argument("--workers", type=int, default=None, help="liczba procesów (domyślnie liczba rdzeni)")
-    p.add_argument("--scale", type=float, default=1.0, help="ułamek liczby gier (np. 0.1 do próby)")
+    p.add_argument("config", help="ścieżka do pliku JSON lub nazwa (np. E_rt_diag)")
+    p.add_argument("--workers", type=int, default=None, help="liczba procesów (domyślnie wszystkie wątki CPU)")
+    p.add_argument("--scale", type=float, default=1.0, help="mnożnik liczby gier (np. 0.1 do próby, 2.0 do 2x większej próby)")
+    p.add_argument("--players", type=str, default=None,
+                   help="liczba graczy w eksperymencie realtime, np. '2', '3', '4' lub '2,3,4'")
+    p.add_argument("--match-seconds", type=float, default=None,
+                   help="maksymalny czas trwania jednej rozgrywki w sekundach (np. 90, 120, 180)")
+    p.add_argument("--no-resume", action="store_true",
+                   help="nie wznawiaj z istniejącego pliku CSV (utwórz osobny plik lub nadpisz)")
+    p.add_argument("--fresh", action="store_true",
+                   help="zawsze twórz nowy plik z unikalnym znacznikiem czasu (nie dopisuj do poprzedniego)")
     p.add_argument("--out", default=None, help="katalog wyników (domyślnie results/)")
     p.set_defaults(func=cmd_experiment)
 
     p = sub.add_parser("analyze", help="wykresy, summary.json i tables.md z plików CSV")
     p.add_argument("--out", default=None)
+    p.add_argument("--realtime", action="store_true", help="analizuj wyłącznie eksperymenty realtime (E_rt*.csv)")
+    p.add_argument("--file", default=None, help="konkretny plik/prefiks eksperymentu realtime (np. E_rt_diag_p2_t90s)")
     p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser("reproduce", help="wszystkie eksperymenty (E1, E2, E4-E6) i analiza jednym poleceniem")

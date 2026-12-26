@@ -24,3 +24,24 @@ report/*.toc
 # Systemowe
 .DS_Store
 Thumbs.db
+
+# Środowisko i kopie lokalne
+.venv*/
+.claude/
+.cursor/
+kopia_*.tgz
+
+# Modele i logi treningu (duże, odtwarzalne)
+models/
+logs/
+*.tmp
+
+# Surowe CSV z siatki realtime (dziesiątki MB; podsumowania są w results/realtime/)
+results/E_rt_*.csv
+results/benchmark_run.log
+
+# Prywatne notatki i eksporty
+LEGION/
+export_notebook/
+Audyt Bota Bomberman Pure AI.md
+godot/server_url.txt

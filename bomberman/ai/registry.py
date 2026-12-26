@@ -8,7 +8,7 @@ from bomberman.ai.base import Bot
 from bomberman.config import GameConfig
 
 BOT_NAMES = [
-    "random", "randomsafe", "planner", "montecarlo", "qlearner",
+    "random", "randomsafe", "planner", "montecarlo", "qlearner", "pure_ai",
 ]
 
 LABELS = {
@@ -17,6 +17,7 @@ LABELS = {
     "planner": "Planner",
     "montecarlo": "MonteCarlo",
     "qlearner": "Q-Learning (AI)",
+    "pure_ai": "Pure AI (sieć RL)",
     "human": "Człowiek",
 }
 
@@ -26,6 +27,7 @@ FAMILIES = {
     "planner": "search",
     "montecarlo": "search",
     "qlearner": "rl",
+    "pure_ai": "rl",
 }
 
 
@@ -52,4 +54,7 @@ def make_bot(name: str, cfg: GameConfig, seed: int = 0, **params: Any) -> Bot:
                 return QLearnerBot(cfg, seed, table_path=path, **params)
             return QLearnerBot(cfg, seed, table=QTable(), **params)
         return QLearnerBot(cfg, seed, **params)
+    if name == "pure_ai":
+        from bomberman.realtime.ai_driver import PureAiBot
+        return PureAiBot(cfg, seed, **params)
     raise ValueError(f"Nieznany bot {name!r}. Dostępne: {', '.join(BOT_NAMES)}")

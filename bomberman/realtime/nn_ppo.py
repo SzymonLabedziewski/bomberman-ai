@@ -1,0 +1,228 @@
+"""Architektura ActorCriticResNetGRU dla 100% Pure AI (PyTorch — trening i eksport do NumPy).
+
+Parametry (domyślnie n_blocks=2, c_hid=32, gru_dim=128):
+- Inferencja: 286 924 parametry (1,15 MB fp32), pole recepcyjne 11x11 (n_blocks=3 -> 15x15).
+- Głowica pomocnicza `aux_head` (predykcja mapy zagrożenia i pilności) pracuje WYŁĄCZNIE
+  w treningu i nie jest eksportowana do produkcyjnego pliku .npz.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributions import Categorical
+
+from bomberman.realtime.obs_rt import CANONICAL_H, NUM_ACTIONS, OBS_SCALAR_DIM, OBS_SPATIAL_CH
+
+MASK_FILL_VALUE = -1e9
+
+
+def _ortho_init(layer: nn.Module, gain: float = math.sqrt(2.0)) -> nn.Module:
+    if isinstance(layer, (nn.Conv2d, nn.Linear)):
+        nn.init.orthogonal_(layer.weight, gain=gain)
+        if layer.bias is not None:
+            nn.init.zeros_(layer.bias)
+    return layer
+
+
+class ResBlock(nn.Module):
+    """Lekki blok rezydualny 3x3 bez BatchNorm (pełny parytet PyTorch <-> NumPy)."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv1 = _ortho_init(nn.Conv2d(channels, channels, kernel_size=3, padding=1), gain=math.sqrt(2.0))
+        self.conv2 = _ortho_init(nn.Conv2d(channels, channels, kernel_size=3, padding=1), gain=0.5)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = F.relu(self.conv1(x))
+        out = self.conv2(out)
+        return F.relu(x + out)
+
+
+class ActorCriticResNetGRU(nn.Module):
+    def __init__(
+        self,
+        in_channels: int = OBS_SPATIAL_CH,
+        in_scalars: int = OBS_SCALAR_DIM,
+        num_actions: int = NUM_ACTIONS,
+        c_hid: int = 32,
+        n_blocks: int = 2,
+        c_comp: int = 4,
+        gru_dim: int = 128,
+        spatial_hw: int = CANONICAL_H,
+    ) -> None:
+        super().__init__()
+        self.config: dict[str, Any] = {
+            "arch": "resnet_gru_v2",
+            "in_channels": in_channels,
+            "in_scalars": in_scalars,
+            "num_actions": num_actions,
+            "c_hid": c_hid,
+            "n_blocks": n_blocks,
+            "c_comp": c_comp,
+            "gru_dim": gru_dim,
+            "spatial_hw": spatial_hw,
+        }
+        self.num_actions = num_actions
+        self.gru_dim = gru_dim
+        self.n_blocks = n_blocks
+
+        self.stem = _ortho_init(nn.Conv2d(in_channels, c_hid, kernel_size=3, padding=1))
+        self.blocks = nn.ModuleList([ResBlock(c_hid) for _ in range(n_blocks)])
+        self.comp = _ortho_init(nn.Conv2d(c_hid, c_comp, kernel_size=1))
+
+        flat_dim = c_comp * spatial_hw * spatial_hw
+        self.spatial_fc = _ortho_init(nn.Linear(flat_dim, 128))
+        self.scalar_fc = _ortho_init(nn.Linear(in_scalars, 64))
+
+        self.gru = nn.GRUCell(128 + 64, gru_dim)
+        for name, param in self.gru.named_parameters():
+            if "weight" in name:
+                nn.init.orthogonal_(param)
+            elif "bias" in name:
+                nn.init.zeros_(param)
+
+        self.actor = _ortho_init(nn.Linear(gru_dim, num_actions), gain=0.01)
+        self.critic = _ortho_init(nn.Linear(gru_dim, 1), gain=1.0)
+        self.aux_head = _ortho_init(nn.Conv2d(c_hid, 2, kernel_size=1), gain=1.0)
+
+    def initial_state(self, batch_size: int, device: torch.device | str = "cpu") -> torch.Tensor:
+        return torch.zeros(batch_size, self.gru_dim, dtype=torch.float32, device=device)
+
+    def encode_frame(self, spatial: torch.Tensor, scalars: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = F.relu(self.stem(spatial))
+        for blk in self.blocks:
+            x = blk(x)
+        trunk_feat = x
+        c = F.relu(self.comp(x))
+        sp_f = F.relu(self.spatial_fc(torch.flatten(c, start_dim=1)))
+        sc_f = F.relu(self.scalar_fc(scalars))
+        return torch.cat([sp_f, sc_f], dim=1), trunk_feat
+
+    def forward_step(
+        self,
+        spatial: torch.Tensor,
+        scalars: torch.Tensor,
+        h: torch.Tensor,
+        *,
+        return_aux: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        feat, trunk = self.encode_frame(spatial, scalars)
+        h_next = self.gru(feat, h)
+        logits = self.actor(h_next)
+        value = self.critic(h_next).squeeze(-1)
+        aux = self.aux_head(trunk) if return_aux else None
+        return logits, value, h_next, aux
+
+    def forward_sequence(
+        self,
+        spatial_seq: torch.Tensor,
+        scalars_seq: torch.Tensor,
+        dones_seq: torch.Tensor,
+        h_init: torch.Tensor,
+        *,
+        return_aux: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Przetwarza sekwencję [T, B, ...] z resetowaniem stanu ukrytego GRU po `dones_seq`."""
+        t_len, batch_sz = spatial_seq.shape[0], spatial_seq.shape[1]
+        sp_flat = spatial_seq.reshape(t_len * batch_sz, *spatial_seq.shape[2:])
+        sc_flat = scalars_seq.reshape(t_len * batch_sz, scalars_seq.shape[2])
+        feat_flat, trunk_flat = self.encode_frame(sp_flat, sc_flat)
+        feat_seq = feat_flat.reshape(t_len, batch_sz, -1)
+
+        h = h_init
+        hs: list[torch.Tensor] = []
+        for t in range(t_len):
+            keep = (1.0 - dones_seq[t].float()).unsqueeze(-1)
+            h = self.gru(feat_seq[t], h * keep)
+            hs.append(h)
+
+        h_stack = torch.stack(hs, dim=0)
+        logits = self.actor(h_stack)
+        values = self.critic(h_stack).squeeze(-1)
+        aux = self.aux_head(trunk_flat).reshape(t_len, batch_sz, 2, *spatial_seq.shape[3:]) if return_aux else None
+        return logits, values, h, aux
+
+    @staticmethod
+    def mask_logits(logits: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
+        return logits.masked_fill(~action_mask.bool(), MASK_FILL_VALUE)
+
+    @torch.no_grad()
+    def act_batch(
+        self,
+        spatial: torch.Tensor,
+        scalars: torch.Tensor,
+        action_mask: torch.Tensor,
+        h: torch.Tensor,
+        *,
+        deterministic: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits, value, h_next, _ = self.forward_step(spatial, scalars, h, return_aux=False)
+        masked = self.mask_logits(logits, action_mask)
+        dist = Categorical(logits=masked)
+        action = masked.argmax(dim=-1) if deterministic else dist.sample()
+        log_prob = dist.log_prob(action)
+        return action, log_prob, value, h_next
+
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {
+            "config": self.config,
+            "state_dict": self.state_dict(),
+            "meta": meta or {},
+        }
+        if optimizer is not None:
+            payload["optimizer_state_dict"] = optimizer.state_dict()
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        torch.save(payload, tmp)
+        tmp.replace(p)
+        meta_path = p.with_suffix(".meta.json")
+        meta_tmp = meta_path.with_suffix(".meta.json.tmp")
+        with open(meta_tmp, "w", encoding="utf-8") as f:
+            json.dump({"config": self.config, **(meta or {})}, f, ensure_ascii=False, indent=2)
+        meta_tmp.replace(meta_path)
+
+    @classmethod
+    def load_checkpoint(
+        cls,
+        path: str | Path,
+        map_location: str = "cpu",
+    ) -> tuple[ActorCriticResNetGRU, dict[str, Any], dict[str, Any] | None]:
+        payload = torch.load(path, map_location=map_location, weights_only=False)
+        cfg = dict(payload["config"])
+        cfg.pop("arch", None)
+        model = cls(**cfg)
+        model.load_state_dict(payload["state_dict"])
+        model.eval()
+        return model, payload.get("meta", {}), payload.get("optimizer_state_dict")
+
+    def export_numpy_weights(self, path: str | Path) -> None:
+        """Eksportuje WYŁĄCZNIE warstwy ścieżki inferencji (bez aux_head i bez krytyka)."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        weights: dict[str, np.ndarray] = {
+            "meta_n_blocks": np.array([self.n_blocks], dtype=np.int32),
+            "meta_gru_dim": np.array([self.gru_dim], dtype=np.int32),
+            "meta_num_actions": np.array([self.num_actions], dtype=np.int32),
+        }
+        for k, v in self.state_dict().items():
+            if k.startswith("aux_head.") or k.startswith("critic."):
+                continue
+            weights[k] = v.detach().float().cpu().numpy()
+        tmp = p.with_name(p.name + ".tmp.npz")
+        np.savez_compressed(tmp, **weights)
+        tmp.replace(p)

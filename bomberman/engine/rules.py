@@ -44,14 +44,14 @@ def legal_actions(state: GameState, pid: int, cfg: GameConfig) -> list[Action]:
         return [Action.STAY]
     w = state.width
     here = int(p.y + 0.5) * w + int(p.x + 0.5)
-    other = state.players[1 - pid]
-    other_cell = state.player_cell(other.id) if other.alive else -1
-    kick = cfg.physics.kick
+    occupied = {state.player_cell(q.id) for q in state.players if q.id != pid and q.alive}
+    kick = p.has_kick(cfg)
+    max_bombs = p.effective_max_bombs(cfg)
     result = [Action.STAY]
     for a in MOVES:
         dx, dy = DIRECTIONS[a]
         t = here + dy * w + dx
-        if state.grid[t] != EMPTY or t == other_cell:
+        if state.grid[t] != EMPTY or t in occupied:
             continue
         if state.obstacles and obstacle_at(state, t):
             continue
@@ -59,7 +59,7 @@ def legal_actions(state: GameState, pid: int, cfg: GameConfig) -> list[Action]:
         if b is not None and not (kick and not b.moving):
             continue
         result.append(a)
-    if p.bombs_used < cfg.max_bombs and bomb_at(state, here) is None:
+    if p.bombs_used < max_bombs and bomb_at(state, here) is None:
         result.append(Action.BOMB)
     return result
 
@@ -83,18 +83,21 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
             else:
                 flames[cell] = left
 
-    intents = [Action.STAY, Action.STAY]
+    intents = [Action.STAY] * len(players)
     for p in players:
         if p.alive and not (p.vx or p.vy):
-            intents[p.id] = actions[p.id]
+            intents[p.id] = actions[p.id] if p.id < len(actions) else Action.STAY
 
     placed: set[int] = set()
     for p in players:
         if intents[p.id] != Action.BOMB:
             continue
         cx, cy = int(p.x + 0.5), int(p.y + 0.5)
-        if p.bombs_used < cfg.max_bombs and bomb_at(state, cy * w + cx) is None:
-            b = Bomb(state.next_bomb_id, p.id, float(cx), float(cy), cfg.bomb_timer, cfg.bomb_radius)
+        max_bombs = p.effective_max_bombs(cfg)
+        if p.bombs_used < max_bombs and bomb_at(state, cy * w + cx) is None:
+            b_timer = p.effective_bomb_timer(cfg)
+            b_radius = p.effective_bomb_radius(cfg)
+            b = Bomb(state.next_bomb_id, p.id, float(cx), float(cy), b_timer, b_radius)
             state.next_bomb_id += 1
             state.bombs.append(b)
             p.bombs_used += 1
@@ -102,7 +105,7 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
             if events is not None:
                 events.append({"type": "bomb", "x": cx, "y": cy, "player": p.id, "bomb": b.id})
 
-    targets: list[tuple[int, int] | None] = [None, None]
+    targets: list[tuple[int, int] | None] = [None] * len(players)
     for p in players:
         a = intents[p.id]
         if a == Action.STAY or a == Action.BOMB:
@@ -114,26 +117,32 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
             continue
         if state.obstacles and obstacle_at(state, t):
             continue
-        other = players[1 - p.id]
-        if other.alive and state.player_cell(other.id) == t:
+        if any(q.alive and q.id != p.id and state.player_cell(q.id) == t for q in players):
             continue
         b = bomb_at(state, t)
         if b is not None:
-            if phys.kick and not b.moving:
+            can_kick = p.has_kick(cfg)
+            if can_kick and not b.moving:
                 physics.kick(b, dx, dy, cfg)
                 if events is not None:
                     events.append({"type": "kick", "x": tx, "y": ty, "player": p.id, "bomb": b.id})
             continue
         targets[p.id] = (tx, ty)
-    if targets[0] is not None and targets[0] == targets[1]:
-        targets = [None, None]
+    claimed: dict[tuple[int, int], int] = {}
+    for pid, t2 in enumerate(targets):
+        if t2 is None:
+            continue
+        if t2 in claimed:
+            targets[claimed[t2]] = None
+            targets[pid] = None
+        else:
+            claimed[t2] = pid
     for p in players:
         t2 = targets[p.id]
         if t2 is not None:
             p.x, p.y = float(t2[0]), float(t2[1])
 
-    if phys.enabled and (state.obstacles or any(b.vx or b.vy for b in state.bombs)
-                         or any(p.alive and (p.vx or p.vy) for p in players)):
+    if (phys.enabled and state.obstacles) or any(b.vx or b.vy for b in state.bombs) or any(p.alive and (p.vx or p.vy) for p in players):
         physics.update(state, cfg, events)
 
     boxes: set[Cell] = set()
@@ -152,10 +161,11 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
                 p.alive = False
                 if events is not None:
                     bits = state.flame_info.get(c, 0)
+                    owner_mask = sum(1 << q.id for q in players) & bits
                     events.append({
                         "type": "death", "player": p.id, "x": c % w, "y": c // w,
                         "by_self": bool(bits & (1 << p.id)),
-                        "by_enemy": bool(bits & (1 << (1 - p.id))),
+                        "by_enemy": bool(owner_mask & ~(1 << p.id)),
                         "physics": bool(bits & PHYSICS_BIT) or state.tick - p.knocked_tick <= KNOCK_MEMORY,
                     })
 
@@ -166,10 +176,10 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
 
     state.tick += 1
     if not state.done:
-        a0, a1 = players[0].alive, players[1].alive
-        if not (a0 and a1):
+        alive = [p.id for p in players if p.alive]
+        if len(alive) <= 1:
             state.done = True
-            state.winner = 0 if a0 else (1 if a1 else -1)
+            state.winner = alive[0] if alive else -1
         elif state.tick >= cfg.max_ticks:
             state.done = True
             state.winner = -1
@@ -258,6 +268,6 @@ def _explode(state: GameState, cfg: GameConfig, events: list[Event] | None) -> s
             flames[cell] = duration
         info[cell] = info.get(cell, 0) | bits
 
-    if cfg.physics.knockback:
+    if cfg.physics.knockback or any(p.knockback_vulnerability for p in players):
         physics.apply_knockback(state, cfg, blasts, events)
     return boxes

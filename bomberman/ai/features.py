@@ -6,6 +6,7 @@ from collections import deque
 
 from bomberman.ai.danger import (
     TickInfo,
+    compute_contested_cells,
     danger_ticks,
     default_horizon,
     escape_path,
@@ -15,9 +16,28 @@ from bomberman.ai.danger import (
     predict,
     with_kick_threats,
 )
+from bomberman.ai.opponents import primary_opponent_id
 from bomberman.config import GameConfig
 from bomberman.engine.rules import bomb_at, legal_actions, obstacle_at, step
 from bomberman.engine.state import BOX, DIR4, DIRECTIONS, EMPTY, MOVES, WALL, Action, Cell, GameState
+
+
+def _stay(state: GameState) -> list[Action]:
+    return [Action.STAY] * len(state.players)
+
+
+def _opp_id(state: GameState, me: int) -> int | None:
+    return primary_opponent_id(state, me)
+
+
+def _me_can_kick(state: GameState, me: int, cfg: GameConfig) -> bool:
+    """Kopanie przez flagę globalną lub power-up gracza."""
+    return bool(state.players[me].alive and state.players[me].has_kick(cfg))
+
+
+def _any_can_kick(state: GameState, cfg: GameConfig) -> bool:
+    return any(p.alive and p.has_kick(cfg) for p in state.players)
+
 
 _ACTION_CODE = {
     Action.UP: 1,
@@ -56,20 +76,19 @@ def _blast_cells(state: GameState, center: Cell, radius: int) -> set[Cell]:
 
 
 def bomb_has_escape(state: GameState, me: int, cfg: GameConfig) -> bool:
-    """Czy po położeniu bomby teraz (przeciwnik STAY) istnieje ucieczka."""
+    """Czy po położeniu bomby teraz (przeciwnicy STAY) istnieje ucieczka."""
     if Action.BOMB not in legal_actions(state, me, cfg):
         return False
     sim = state.clone()
-    actions = [Action.STAY, Action.STAY]
+    actions = _stay(sim)
     actions[me] = Action.BOMB
     step(sim, actions, cfg, record=False)
     if not sim.players[me].alive:
         return False
-    horizon = default_horizon(cfg)
+    horizon = default_horizon(cfg, sim)
     tl = predict(sim, horizon, cfg, absent=me)
-    opp = 1 - me
-    if sim.players[opp].alive:
-        reach = opponent_reach(sim, me, horizon, start=state.player_cell(opp))
+    reach = opponent_reach(sim, me, horizon)
+    if reach:
         contested = {c: max(0, t - 1) for c, t in reach.items()}
         cautious = with_kick_threats(sim, me, tl, cfg, contested)
         if escape_path(sim, me, cautious, cfg, contested=contested) is not None:
@@ -77,7 +96,8 @@ def bomb_has_escape(state: GameState, me: int, cfg: GameConfig) -> bool:
     return escape_path(sim, me, tl, cfg) is not None
 
 
-def bomb_is_useful(state: GameState, me: int, cfg: GameConfig) -> bool:
+def bomb_is_useful(state: GameState, me: int, cfg: GameConfig,
+                   *, escape_checked: bool | None = None) -> bool:
     """Czy bomba ma sens taktyczny: niszczy skrzynie albo realnie grozi przeciwnikowi.
 
     Na pustej mapie, gdy przeciwnik jest daleko / ma ucieczkę, zwraca False —
@@ -85,7 +105,9 @@ def bomb_is_useful(state: GameState, me: int, cfg: GameConfig) -> bool:
     """
     if Action.BOMB not in legal_actions(state, me, cfg):
         return False
-    if not bomb_has_escape(state, me, cfg):
+    if escape_checked is False:
+        return False
+    if escape_checked is None and not bomb_has_escape(state, me, cfg):
         return False
 
     here = state.player_cell(me)
@@ -94,11 +116,11 @@ def bomb_is_useful(state: GameState, me: int, cfg: GameConfig) -> bool:
     if boxes > 0:
         return True
 
-    if cfg.physics.kick and _can_setup_kick_attack(state, me, cfg):
+    if _me_can_kick(state, me, cfg) and _can_setup_kick_attack(state, me, cfg):
         return True
 
-    opp = 1 - me
-    if not state.players[opp].alive:
+    opp = _opp_id(state, me)
+    if opp is None or not state.players[opp].alive:
         return False
 
     opp_cell = state.player_cell(opp)
@@ -113,7 +135,7 @@ def bomb_is_useful(state: GameState, me: int, cfg: GameConfig) -> bool:
         return False
 
     sim = state.clone()
-    actions = [Action.STAY, Action.STAY]
+    actions = _stay(sim)
     actions[me] = Action.BOMB
     step(sim, actions, cfg, record=False)
     if not sim.players[opp].alive:
@@ -136,12 +158,12 @@ def bomb_is_useful(state: GameState, me: int, cfg: GameConfig) -> bool:
 
 def _can_setup_kick_attack(state: GameState, me: int, cfg: GameConfig) -> bool:
     """Czy położenie bomby na `here` pozwala cofnąć się o 1 pole i kopnąć ją w realny cel (wroga lub skrzynię)."""
-    if not cfg.physics.kick:
+    if not _me_can_kick(state, me, cfg):
         return False
     w = state.width
     here = state.player_cell(me)
-    opp = 1 - me
-    opp_alive = state.players[opp].alive
+    opp = _opp_id(state, me)
+    opp_alive = opp is not None and state.players[opp].alive
     opp_cell = state.player_cell(opp) if opp_alive else -1
 
     for a in MOVES:
@@ -185,7 +207,7 @@ def _can_setup_kick_attack(state: GameState, me: int, cfg: GameConfig) -> bool:
 
 def kick_score(state: GameState, me: int, action: Action, cfg: GameConfig) -> float:
     """Ocena taktyczna kopnięcia bomby ruchem `action` (> 0 oznacza bezpieczne i celowe kopnięcie)."""
-    if not cfg.physics.kick or action not in MOVES:
+    if not _me_can_kick(state, me, cfg) or action not in MOVES:
         return 0.0
     legal = legal_actions(state, me, cfg)
     if action not in legal:
@@ -199,7 +221,7 @@ def kick_score(state: GameState, me: int, action: Action, cfg: GameConfig) -> fl
         return 0.0
 
     sim = state.clone()
-    actions = [Action.STAY, Action.STAY]
+    actions = _stay(sim)
     actions[me] = action
     step(sim, actions, cfg, record=False)
     if not sim.players[me].alive:
@@ -220,8 +242,8 @@ def kick_score(state: GameState, me: int, action: Action, cfg: GameConfig) -> fl
     passive_tl = predict(state, horizon, cfg, absent=me)
 
     score = 0.0
-    opp = 1 - me
-    opp_alive = state.players[opp].alive
+    opp = _opp_id(state, me)
+    opp_alive = opp is not None and state.players[opp].alive
     if opp_alive:
         if not sim.players[opp].alive:
             return 100.0
@@ -265,7 +287,7 @@ def kick_is_useful(state: GameState, me: int, action: Action, cfg: GameConfig) -
 
 def best_kick_action(state: GameState, me: int, cfg: GameConfig) -> Action | None:
     """Zwraca najlepszy ruch kopiący sąsiednią bombę (lub None, jeśli brak użytecznego kopnięcia)."""
-    if not cfg.physics.kick or not state.bombs or not state.players[me].alive:
+    if not _me_can_kick(state, me, cfg) or not state.bombs or not state.players[me].alive:
         return None
     best_a: Action | None = None
     best_s = 0.0
@@ -299,10 +321,12 @@ _OPPOSITE_MOVE = {
 
 
 def best_escape_action(state: GameState, me: int, cfg: GameConfig,
-                       timeline: list[TickInfo] | None = None) -> Action | None:
+                       timeline: list[TickInfo] | None = None,
+                       cautious: list[TickInfo] | None = None,
+                       reach: dict[Cell, int] | None = None) -> Action | None:
     """Zwraca pierwszy ruch na najkrótszej ścieżce ucieczki z zagrożenia (lub None gdy bezpiecznie).
 
-    Przy włączonym kopaniu bomb (`cfg.physics.kick`), gdy gracz stoi na świeżo położonej bombie,
+    Przy możliwości kopania bomb (`has_kick`), gdy gracz stoi na świeżo położonej bombie,
     preferuje bezpieczny krok w tył, który ustawia gracza do natychmiastowego kopnięcia bomby
     w kolejnym ticku.
     """
@@ -314,11 +338,13 @@ def best_escape_action(state: GameState, me: int, cfg: GameConfig,
             return None
         timeline = predict(state, horizon, cfg, absent=me)
     here = state.player_cell(me)
-    reach = opponent_reach(state, me, horizon)
-    cautious = with_kick_threats(state, me, timeline, cfg, reach)
+    if reach is None:
+        reach = opponent_reach(state, me, horizon)
+    if cautious is None:
+        cautious = with_kick_threats(state, me, timeline, cfg, reach)
 
     # Jeśli gracz stoi na bombie i może się cofnąć tak, by w kolejnym ticku kopnąć ją w cel — wybierz ten krok
-    if cfg.physics.kick and bomb_at(state, here) is not None:
+    if _me_can_kick(state, me, cfg) and bomb_at(state, here) is not None:
         legal = legal_actions(state, me, cfg)
         best_setup_act: Action | None = None
         best_setup_score = 0.0
@@ -326,7 +352,7 @@ def best_escape_action(state: GameState, me: int, cfg: GameConfig,
             if a not in legal:
                 continue
             sim = state.clone()
-            acts = [Action.STAY, Action.STAY]
+            acts = _stay(sim)
             acts[me] = a
             step(sim, acts, cfg, record=False)
             if not sim.players[me].alive:
@@ -358,7 +384,8 @@ def best_escape_action(state: GameState, me: int, cfg: GameConfig,
 
 
 def dir_safety_mask(state: GameState, me: int, cfg: GameConfig,
-                    timeline: list[TickInfo] | None = None) -> str:
+                    timeline: list[TickInfo] | None = None,
+                    cautious: list[TickInfo] | None = None) -> str:
     """4-znakowy kod bezpieczeństwa dla (UP, DOWN, LEFT, RIGHT):
     '0' = nielegalny / pewna śmierć / brak ucieczki,
     '1' = w zasięgu ognia lub odrzutu (knockback), ale z drogą ucieczki,
@@ -371,13 +398,14 @@ def dir_safety_mask(state: GameState, me: int, cfg: GameConfig,
     here = state.player_cell(me)
     horizon = default_horizon(cfg)
     bombs_out = bool(state.bombs or state.flames or (
-        cfg.physics.enabled and (state.obstacles or cfg.physics.knockback)))
+        cfg.physics.moving_obstacles and state.obstacles))
     if bombs_out and timeline is None:
         timeline = predict(state, horizon, cfg, absent=me)
-    cautious = timeline
-    if timeline is not None and cfg.physics.kick and state.bombs:
-        reach = opponent_reach(state, me, horizon)
-        cautious = with_kick_threats(state, me, timeline, cfg, reach)
+    if cautious is None:
+        cautious = timeline
+        if timeline is not None and _any_can_kick(state, cfg) and state.bombs:
+            reach = opponent_reach(state, me, horizon)
+            cautious = with_kick_threats(state, me, timeline, cfg, reach)
 
     fire_next = cautious[1].flames if (cautious and len(cautious) > 1) else set()
     chars: list[str] = []
@@ -388,7 +416,7 @@ def dir_safety_mask(state: GameState, me: int, cfg: GameConfig,
         dx, dy = DIRECTIONS[a]
         n = here + dy * w + dx
         if bomb_at(state, n) is not None:
-            if not cfg.physics.kick:
+            if not _me_can_kick(state, me, cfg):
                 chars.append("0")
                 continue
             ks = kick_score(state, me, a, cfg)
@@ -396,7 +424,7 @@ def dir_safety_mask(state: GameState, me: int, cfg: GameConfig,
                 chars.append("2")
                 continue
             sim = state.clone()
-            acts = [Action.STAY, Action.STAY]
+            acts = _stay(sim)
             acts[me] = a
             step(sim, acts, cfg, record=False)
             if not sim.players[me].alive:
@@ -455,7 +483,10 @@ def box_neighbours(state: GameState) -> set[Cell]:
 
 
 def best_nav_info(state: GameState, me: int, cfg: GameConfig,
-                  timeline: list[TickInfo] | None = None) -> tuple[Action | None, int]:
+                  timeline: list[TickInfo] | None = None,
+                  *, can_bomb_now: bool | None = None,
+                  kick_now: Action | None = None,
+                  kick_checked: bool = False) -> tuple[Action | None, int]:
     """Najkrótsza bezpieczna droga BFS do pozycji ataku/skrzyni/kopnięcia.
 
     Zwraca `(pierwszy_krok_Action_lub_None, dystans_BFS_w_krokach)`.
@@ -463,14 +494,15 @@ def best_nav_info(state: GameState, me: int, cfg: GameConfig,
     if not state.players[me].alive:
         return None, 99
     # 1. Jeśli z obecnego pola można od razu ofensywnie kopnąć bombę — to cel o dystansie 1
-    kick_now = best_kick_action(state, me, cfg)
+    if not kick_checked:
+        kick_now = best_kick_action(state, me, cfg)
     if kick_now is not None:
         return kick_now, 1
 
     w = state.width
     here = state.player_cell(me)
-    opp = 1 - me
-    opp_alive = state.players[opp].alive
+    opp = _opp_id(state, me)
+    opp_alive = opp is not None and state.players[opp].alive
     opp_cell = state.player_cell(opp) if opp_alive else -1
 
     horizon = default_horizon(cfg)
@@ -480,14 +512,15 @@ def best_nav_info(state: GameState, me: int, cfg: GameConfig,
     if timeline is not None:
         danger_set = set(danger_ticks(timeline).keys())
 
-    can_bomb_now = (
-        state.players[me].bombs_used < cfg.max_bombs
-        and bomb_is_useful(state, me, cfg)
-    )
+    if can_bomb_now is None:
+        can_bomb_now = (
+            state.players[me].bombs_used < cfg.max_bombs
+            and bomb_is_useful(state, me, cfg)
+        )
 
     attack_ring = cfg.physics.knock_range if cfg.physics.knockback else cfg.bomb_radius
     attack_targets = attack_cells(state, opp_cell, attack_ring) if opp_alive else set()
-    if cfg.physics.kick and opp_alive:
+    if _any_can_kick(state, cfg) and opp_alive:
         # Pozycje w korytarzach prowadzących do wroga, z których można postawić i kopnąć bombę
         for delta in (-w, w, -1, 1):
             c = opp_cell
@@ -584,7 +617,7 @@ def _dist_bucket(d: int) -> int:
 def _kick_threat(state: GameState, me: int, cfg: GameConfig,
                  kick_act: Action | None = None) -> int:
     """0 brak; 1 bomba sąsiada (do kopnięcia); 2 lecąca bomba na linii; 3 ofensywne kopnięcie gotowe."""
-    if not cfg.physics.kick or not state.bombs:
+    if not _me_can_kick(state, me, cfg) or not state.bombs:
         return 0
     if kick_act is not None:
         return 3
@@ -610,8 +643,8 @@ def _knock_near(state: GameState, me: int, cfg: GameConfig, timeline) -> int:
     for info in timeline[1:]:
         if here in info.knocks:
             return 1
-    opp = 1 - me
-    if state.players[opp].alive:
+    opp = _opp_id(state, me)
+    if opp is not None and state.players[opp].alive:
         opp_cell = state.player_cell(opp)
         for info in timeline[1:]:
             if opp_cell in info.knocks:
@@ -649,7 +682,7 @@ def encode_state(state: GameState, me: int, cfg: GameConfig) -> str:
     """
     if not state.players[me].alive:
         return "dead"
-    opp = 1 - me
+    opp = _opp_id(state, me)
     here = state.player_cell(me)
     horizon = default_horizon(cfg)
 
@@ -657,11 +690,11 @@ def encode_state(state: GameState, me: int, cfg: GameConfig) -> str:
     can_escape = 1
     timeline = None
     cautious = None
-    if state.bombs or state.flames or (
-            cfg.physics.enabled and (state.obstacles or cfg.physics.knockback)):
+    reach = None
+    if state.bombs or state.flames or (cfg.physics.moving_obstacles and state.obstacles):
         timeline = predict(state, horizon, cfg, absent=me)
         cautious = timeline
-        if cfg.physics.kick and state.bombs:
+        if _any_can_kick(state, cfg) and state.bombs:
             reach = opponent_reach(state, me, horizon)
             cautious = with_kick_threats(state, me, timeline, cfg, reach)
         ticks = danger_ticks(cautious)
@@ -670,12 +703,27 @@ def encode_state(state: GameState, me: int, cfg: GameConfig) -> str:
             can_escape = 1 if escape_path(state, me, cautious, cfg) is not None else 0
     fire = _bucket_eta(eta)
 
-    dir_mask = dir_safety_mask(state, me, cfg, timeline=timeline)
-    kick_act = best_kick_action(state, me, cfg) if (cfg.physics.kick and state.bombs) else None
-    knock = _knock_near(state, me, cfg, cautious) if cfg.physics.enabled else 0
+    dir_mask = dir_safety_mask(state, me, cfg, timeline=timeline, cautious=cautious)
+    kick_act = best_kick_action(state, me, cfg) if (_me_can_kick(state, me, cfg) and state.bombs) else None
+    knock = _knock_near(state, me, cfg, cautious) if (cfg.physics.enabled and cautious) else 0
+
+    opp_alive = 1 if opp is not None and state.players[opp].alive else 0
+    max_bombs = state.players[me].custom_max_bombs if getattr(state.players[me], "custom_max_bombs", None) is not None else cfg.max_bombs
+    bomb_ready = 1 if state.players[me].bombs_used < max_bombs else 0
+    physics = 1 if (cfg.physics.kick or cfg.physics.knockback or _any_can_kick(state, cfg)) else 0
+    own_bomb = 0
+    for b in state.bombs:
+        if b.owner == me:
+            own_bomb = 1 if b.timer <= 2 else 2
+            break
+
+    has_esc_bomb = (fire == 0 and bool(bomb_ready) and bomb_has_escape(state, me, cfg))
+    safe_bomb = 1 if has_esc_bomb else 0
+    is_useful_bomb = (has_esc_bomb and bomb_is_useful(state, me, cfg, escape_checked=True))
+    useful = 1 if is_useful_bomb else 0
 
     if fire > 0 or knock == 1:
-        esc_act = best_escape_action(state, me, cfg, timeline=timeline)
+        esc_act = best_escape_action(state, me, cfg, timeline=timeline, cautious=cautious, reach=reach)
         esc_dir = _ACTION_CODE.get(esc_act, 5) if esc_act is not None else 5
         # Jeśli stoimy przy bombie (fire > 0), ale możemy ją od razu kopnąć — zachowaj kierunek kopnięcia w nav_dir!
         nav_dir = _ACTION_CODE.get(kick_act, 0) if kick_act is not None else 0
@@ -683,22 +731,13 @@ def encode_state(state: GameState, me: int, cfg: GameConfig) -> str:
         open_map = 0
     else:
         esc_dir = 0
-        nav_act, nav_dist = best_nav_info(state, me, cfg, timeline=cautious)
+        nav_act, nav_dist = best_nav_info(
+            state, me, cfg, timeline=cautious,
+            can_bomb_now=is_useful_bomb, kick_now=kick_act, kick_checked=True,
+        )
         nav_dir = _ACTION_CODE.get(nav_act, 0) if nav_act is not None else 0
         dist_b = _dist_bucket(nav_dist)
         open_map = boxes_bucket(state)
-
-    opp_alive = 1 if state.players[opp].alive else 0
-    bomb_ready = 1 if state.players[me].bombs_used < cfg.max_bombs else 0
-    physics = 1 if (cfg.physics.kick or cfg.physics.knockback) else 0
-    own_bomb = 0
-    for b in state.bombs:
-        if b.owner == me:
-            own_bomb = 1 if b.timer <= 2 else 2
-            break
-
-    safe_bomb = 1 if (fire == 0 and bomb_ready and bomb_has_escape(state, me, cfg)) else 0
-    useful = 1 if (fire == 0 and bomb_ready and bomb_is_useful(state, me, cfg)) else 0
 
     if cfg.physics.enabled:
         kick = _kick_threat(state, me, cfg, kick_act=kick_act)
@@ -711,3 +750,56 @@ def encode_state(state: GameState, me: int, cfg: GameConfig) -> str:
         f"{opp_alive}|{bomb_ready}|{physics}|{own_bomb}|{safe_bomb}|"
         f"{dist_b}|{useful}|{open_map}|{kick}|{knock}|{obst}"
     )
+
+
+def init_state_priors(table, key: str, legal: list[Action], alpha: float) -> None:
+    """Jednokrotna inicjalizacja nagród kierunkowych dla wszystkich legalnych akcji w nowym stanie O(1)."""
+    parts = key.split("|")
+    if len(parts) < 15:
+        return
+    fire_code = parts[0]
+    esc_code = int(parts[2])
+    nav_code = int(parts[3])
+    dir_mask = parts[4]
+    safe_bomb = parts[9] == "1"
+    useful_bomb = parts[11] == "1"
+    kick_code = parts[13]
+    knock_code = parts[14]
+
+    for a in legal:
+        if a == Action.BOMB:
+            if fire_code != "0" or knock_code == "1" or not safe_bomb:
+                r = -1.0
+            elif useful_bomb:
+                r = 0.60
+            else:
+                r = -0.50
+        elif a == Action.STAY:
+            r = -0.04 + (-0.85 if (fire_code != "0" or knock_code == "1") else 0.0)
+        elif a in MOVES:
+            idx = MOVES.index(a)
+            safety = dir_mask[idx] if idx < len(dir_mask) else "2"
+            code = idx + 1
+            if safety == "0":
+                r = -1.40
+            elif kick_code == "3" and nav_code == code:
+                r = 0.68
+            elif fire_code != "0" or knock_code == "1":
+                if esc_code == code and safety == "2":
+                    r = 0.63
+                elif safety == "2":
+                    r = 0.55
+                elif esc_code == code:
+                    r = 0.25
+                else:
+                    r = -0.45
+            else:
+                if safety == "1":
+                    r = -0.75
+                elif nav_code == code:
+                    r = 0.05 + (0.04 if knock_code == "2" else 0.0)
+                else:
+                    r = -0.01
+        else:
+            r = 0.0
+        table.update(key, a.name, r, key, [], alpha, 0.0, True)

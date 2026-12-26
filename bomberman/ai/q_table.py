@@ -12,6 +12,9 @@ MODELS_DIR = Path(__file__).resolve().parent / "models"
 DEFAULT_TABLE_PATH = MODELS_DIR / "q_pure.json"
 DEFAULT_PHYSICS_TABLE_PATH = MODELS_DIR / "q_pure_physics.json"
 
+# Cache w pamięci dla tablic wczytywanych do rozgrywki: path_str -> (mtime_ns, QTable)
+_TABLE_CACHE: dict[str, tuple[int, QTable]] = {}
+
 
 class QTable:
     """Słownik state_key -> {action_name -> float}; osobno visits[state][action]."""
@@ -91,14 +94,31 @@ class QTable:
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"version": 2, "q": self.data, "visits": self.visits}, f,
                       ensure_ascii=False, separators=(",", ":"))
+        _TABLE_CACHE.pop(str(path.resolve()), None)
 
     @classmethod
-    def load(cls, path: Path | str) -> QTable:
+    def load(cls, path: Path | str, *, include_visits: bool = True, use_cache: bool = True) -> QTable:
         path = Path(path)
+        key = str(path.resolve())
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = -1
+        if use_cache and not include_visits and mtime >= 0 and key in _TABLE_CACHE:
+            cached_mtime, cached_tbl = _TABLE_CACHE[key]
+            if cached_mtime == mtime:
+                # Zwracamy płytką kopię słownika zewnętrznego i referencję do wierszy lub kopię wierszy
+                return cls({k: dict(row) for k, row in cached_tbl.data.items()}, {})
         with open(path, encoding="utf-8") as f:
             raw: dict[str, Any] = json.load(f)
         data = raw.get("q", raw)
-        visits = raw.get("visits") or {}
         q = {k: {a: float(v) for a, v in row.items()} for k, row in data.items()}
-        vis = {k: {a: int(v) for a, v in row.items()} for k, row in visits.items()}
-        return cls(q, vis)
+        if include_visits:
+            visits = raw.get("visits") or {}
+            vis = {k: {a: int(v) for a, v in row.items()} for k, row in visits.items()}
+        else:
+            vis = {}
+        tbl = cls(q, vis)
+        if not include_visits and mtime >= 0:
+            _TABLE_CACHE[key] = (mtime, tbl)
+        return tbl

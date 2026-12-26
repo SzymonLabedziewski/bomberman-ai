@@ -20,8 +20,33 @@ def labels_for(names: Sequence[str]) -> list[str]:
     return [LABELS.get(n, n) for n in names]
 
 
+def parse_player_names(msg: dict[str, Any], *, allow_human: bool = True) -> list[str]:
+    """Lista 2–4 nazw z `players` albo legacy `p1`/`p2`. Max 2× `human`."""
+    from bomberman.ai.registry import BOT_NAMES
+    from bomberman.engine.board import MAX_PLAYERS, MIN_PLAYERS
+
+    raw = msg.get("players")
+    if isinstance(raw, list) and raw:
+        names = [str(n) for n in raw]
+    else:
+        names = [str(msg.get("p1", "human")), str(msg.get("p2", "planner"))]
+    if not MIN_PLAYERS <= len(names) <= MAX_PLAYERS:
+        raise ValueError(f"liczba graczy musi być {MIN_PLAYERS}–{MAX_PLAYERS}, jest {len(names)}")
+    humans = 0
+    for name in names:
+        if name == "human":
+            if not allow_human:
+                raise ValueError("human niedozwolony w tym kontekście")
+            humans += 1
+        elif name not in BOT_NAMES:
+            raise ValueError(f"nieznany bot {name!r}")
+    if humans > 2:
+        raise ValueError("maksymalnie 2 ludzi w jednej rozgrywce")
+    return names
+
+
 def make_bots(names: Sequence[str], cfg: GameConfig, seed: int) -> list[Bot | None]:
-    """Boty dla obu miejsc przy stole; `human` daje None. Ziarna botów wynikają z ziarna gry."""
+    """Boty dla miejsc przy stole; `human` daje None. Ziarna botów wynikają z ziarna gry."""
     return [None if n == "human" else make_bot(n, cfg, seed * 2 + pid + 1) for pid, n in enumerate(names)]
 
 
@@ -29,9 +54,12 @@ def debug_payload(state: GameState, cfg: GameConfig, bots: Sequence[Bot | None],
                   actions: Sequence[Action] | None = None) -> dict[str, Any]:
     """Dane dla nakładek AI: mapa zagrożeń z `predict()` oraz plany, oceny i tryby botów."""
     w = state.width
-    timeline = predict(state, default_horizon(cfg), cfg)
+    danger_map: dict[str, int] = {}
+    if state.bombs or state.flames:
+        timeline = predict(state, default_horizon(cfg), cfg)
+        danger_map = {f"{c % w},{c // w}": t for c, t in sorted(danger_ticks(timeline).items())}
     payload: dict[str, Any] = {
-        "danger": {f"{c % w},{c // w}": t for c, t in sorted(danger_ticks(timeline).items())},
+        "danger": danger_map,
         "plans": {}, "values": {}, "modes": {},
         "families": {}, "compute": {}, "rationales": {},
     }
@@ -59,7 +87,7 @@ def record_game(cfg: GameConfig, names: Sequence[str], seed: int) -> dict[str, A
     if any(b is None for b in bots):
         raise ValueError("powtórkę można nagrać tylko dla botów")
     labels = labels_for(names)
-    state = new_game(cfg, seed)
+    state = new_game(cfg, seed, n_players=len(names))
     frames = []
     events: list[dict[str, Any]] = []
     while not state.done:
@@ -71,6 +99,6 @@ def record_game(cfg: GameConfig, names: Sequence[str], seed: int) -> dict[str, A
         frames.append(state_to_dict(state, events, debug_payload(state, cfg, bots, actions), labels))
         events = step(state, actions, cfg)
     frames.append(state_to_dict(state, events, debug_payload(state, cfg, []), labels))
-    meta = {"p1": labels[0], "p2": labels[1], "bots": list(names), "seed": seed,
+    meta = {"p1": labels[0], "p2": labels[1], "players": list(labels), "bots": list(names), "seed": seed,
             "winner": state.winner, "ticks": state.tick, "config": cfg.to_dict()}
     return {"type": "replay", "meta": meta, "frames": frames}

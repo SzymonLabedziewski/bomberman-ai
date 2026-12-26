@@ -17,6 +17,7 @@ from bomberman.ai.features import (
     bomb_has_escape,
     bomb_is_useful,
     encode_state,
+    init_state_priors,
 )
 from bomberman.ai.q_table import DEFAULT_TABLE_PATH, QTable
 from bomberman.ai.telemetry import set_debug
@@ -66,7 +67,7 @@ class QLearnerBot(BaseBot):
             if not path.exists():
                 raise FileNotFoundError(
                     f"Brak tablicy Q: {path}. Uruchom: python -m bomberman train")
-            self.table = QTable.load(path)
+            self.table = QTable.load(path, include_visits=learn, use_cache=not learn)
 
     def act(self, state: GameState, me: int, precomputed_key: str | None = None) -> Action:
         if state.tick <= 1:
@@ -139,8 +140,7 @@ class QLearnerBot(BaseBot):
                 candidates = safe
 
         if key != "dead" and key not in self.table.data:
-            from bomberman.ai.train import _init_state_priors
-            _init_state_priors(self.table, key, legal, alpha=1.0)
+            init_state_priors(self.table, key, legal, alpha=1.0)
         values = self.table.values_for(key, candidates)
         exploring = self.learn and self.epsilon > 0 and self.rng.random() < self.epsilon
         if exploring:

@@ -26,8 +26,9 @@ Dokumenty: [zasady gry i fizyki](docs/zasady.md), [protokół Python ↔ Godot](
 | Godot | 4.7.2 Standard (nie .NET) | wizualizacja i gra na żywo (opcjonalnie) |
 | pandoc + xelatex | dowolna aktualna | tylko do zbudowania PDF ze sprawozdania |
 
-Biblioteki Pythona (`requirements.txt`, wersje przypięte): `websockets`, `pandas`, `matplotlib`, `pytest`, `psutil`.
-Rdzeń gry i boty (poza pomiarem RSS) korzystają z biblioteki standardowej.
+Biblioteki Pythona (`requirements.txt`): `websockets`, `pandas`, `matplotlib`, `pytest`, `psutil`, **`numpy`** (realtime / Pure AI).
+Tryb turowy (klasyczny silnik + Planner/MC/QLearner) opiera się głównie na bibliotece standardowej (+ `psutil` do RSS).
+Trening Pure AI (Deep RL) wymaga dodatkowo PyTorcha: `pip install -r requirements-train.txt`.
 Nie trzeba pobierać żadnych danych: wszystkie gry i sytuacje testowe generuje symulator z seedów zapisanych w `configs/experiments/`.
 
 ## Instalacja od zera
@@ -76,6 +77,24 @@ python -m bomberman train --episodes 20000 --opponent montecarlo --physics --out
 Zapisuje tablicę Q oraz `*.train.meta.json` (czas treningu, peak RSS, winrate ewaluacji) — koszt **utworzenia** AI.
 Preferowane tablice w grze: `bomberman/ai/models/q_pure.json` (bez fizyki) oraz `bomberman/ai/models/q_pure_physics.json` (z fizyką).
 
+### Pure AI (realtime, sieć ResNet + GRU, trening PPO)
+
+Wymaga `numpy` (już w `requirements.txt`). Trening — dodatkowo `pip install -r requirements-train.txt`.
+
+Wagi produkcyjne: `models/rt_pure_ai/pure_ai_rt.npz` (inferencja NumPy, bez PyTorcha w meczu).
+Trening PPO zapisuje się w `models/rt_pure_ai/runs/<run_id>/` i podmienia ten plik dopiero po przejściu walidacji.
+
+```powershell
+# benchmark vs planner / montecarlo / randomsafe
+python -m bomberman.experiments.benchmark_pure_ai
+
+# trening PPO — uruchamiaj w osobnym terminalu
+python -u -m bomberman train --realtime --ppo --run-id v2 --workers 12
+```
+
+W Godocie wybierz bota **pure_ai**. Obserwacja w meczu = ta sama funkcja `extract_observation_v2` co w treningu.
+Decyzja w meczu = **wyłącznie sieć** (bez BFS/escape) — opis nauki: [docs/pure_ai_training.md](docs/pure_ai_training.md).
+
 ### Gra w terminalu (bez Godota)
 
 ```powershell
@@ -84,7 +103,7 @@ python -m bomberman play --p1 qlearner --p2 randomsafe --stats
 python -m bomberman play --p1 planner --p2 montecarlo --physics --seed 3 --save-replay
 ```
 
-- Boty: `random`, `randomsafe`, `planner`, `montecarlo`, `qlearner` (fizykę włącza `--physics`).
+- Boty: `random`, `randomsafe`, `planner`, `montecarlo`, `qlearner`, `pure_ai` (fizykę włącza `--physics`).
 - `--stats` wypisuje średni czas decyzji, ops i RSS (bez animacji).
 - Fizyka: `--physics` włącza wszystko, a `--kick`, `--knockback` i `--obstacles` pojedyncze elementy.
 - `--save-replay [PLIK]` zapisuje powtórkę do odtworzenia w Godocie (domyślnie w `results/replays/`).
@@ -99,7 +118,14 @@ python -m bomberman play --p1 planner --p2 montecarlo --physics --seed 3 --save-
 
 2. Otwórz Godota, wybierz **Import**, wskaż `godot/project.godot` i uruchom projekt klawiszem **F5**.
    Za pierwszym razem Godot importuje pliki (kilka sekund).
-3. W menu wybierz graczy (człowiek albo bot), ziarno planszy, prędkość i elementy fizyki, a potem kliknij **Start**.
+3. W menu wybierz 2–4 graczy (przyciski **Dodaj gracza** / **Usuń**; max 2 ludzi), ziarno planszy i tryb gry, a potem kliknij **Start**.
+
+Domyślny tryb to **czas rzeczywisty**: płynny ruch (60 Hz) bez przypisania do ticków, wejście z klawiatury
+łapane w momencie naciśnięcia, wybór podłoża (trawa, lód, piasek, mieszane, własne z edytora mapy)
+i nagrody ze skrzyń (dodatkowa bomba, większy zasięg, szybszy chód, kopanie i rzut bombą). Boty zbierają nagrody.
+W tym trybie nie ma ruchomych przeszkód ani odrzutu po wybuchu, a kopanie bomb wymaga nagrody `kick`.
+Klasyczny, turowy silnik (tick = jedna akcja, fizyka z `--physics`) włączysz w menu albo argumentem `--engine=classic`.
+Opis zasad: `docs/zasady.md` (rozdziały 7 i 8), protokół: `docs/protokol.md`.
 
 Bez serwera działa odtwarzanie powtórek (przykładowa powtórka jest w `godot/mock/replay.json`) i ekran wyników
 czytający `results/summary.json`.
@@ -109,7 +135,8 @@ Sterowanie:
 | Klawisz | Działanie |
 |---|---|
 | strzałki albo WSAD, spacja | ruch i bomba (jeden człowiek) |
-| A: WSAD + spacja, B: strzałki + Enter | dwóch ludzi przy jednej klawiaturze |
+| E albo Shift | rzut bombą (po zdobyciu nagrody) |
+| A: WSAD + spacja (rzut: E), B: strzałki + Enter (rzut: `/` albo Num 0) | dwóch ludzi przy jednej klawiaturze |
 | P (albo spacja, gdy nie gra człowiek) | pauza |
 | N albo `.` | jeden tick do przodu; w powtórce także strzałki w lewo i w prawo |
 | `+` / `-` | prędkość |
@@ -124,11 +151,14 @@ i pozwala uruchomić na serwerze turniej dwóch botów z podglądem wyników na 
 Godot można też uruchomić z argumentami (po `--`), np. do demo albo testów bez okna:
 
 ```powershell
-godot --path godot -- --live=human,planner --physics --tps=6
+godot --path godot -- --live=human,planner --floor=mixed --powerups
+godot --path godot -- --live=human,planner --engine=classic --physics --tps=6
+godot --path godot -- --live=human,planner,random,montecarlo --floor=mixed --powerups
 godot --path godot -- --replay=../results/replays/planner_vs_montecarlo_seed3_fizyka.json
 godot --path godot -- --results --chart=E1_E2_winrate
 godot --headless --path godot -- --live=planner,montecarlo --tps=30 --autoquit
 ```
+
 
 ## Import artefaktów (modele, wyniki, wykresy)
 

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import socket
 import time
 import traceback
 from pathlib import Path
@@ -18,14 +20,16 @@ from websockets.exceptions import ConnectionClosed
 
 from bomberman import __version__
 from bomberman.ai.registry import BOT_NAMES, FAMILIES, LABELS
-from bomberman.ai.telemetry import compute_totals, enrich_wall_ms
+from bomberman.ai.telemetry import compute_totals, enrich_wall_ms, rss_kb
 from bomberman.config import PROJECT_ROOT, load_config
-from bomberman.engine.board import new_game
+from bomberman.engine.board import from_layout, new_game, preview_grid, validate_custom_grid
 from bomberman.engine.rules import step
 from bomberman.engine.serialize import save_replay, state_to_dict
 from bomberman.engine.state import Action
 from bomberman.experiments.metrics import play_measured
-from bomberman.match import debug_payload, labels_for, make_bots
+from bomberman.match import debug_payload, labels_for, make_bots, parse_player_names
+from bomberman.realtime.match import RealtimeMatch
+from bomberman.realtime.terrain import generate_floor
 
 RESULTS_DIR = PROJECT_ROOT / "results"
 MOVES = {"UP", "DOWN", "LEFT", "RIGHT"}
@@ -65,6 +69,7 @@ class Session:
         self.results_dir = results_dir
         self.game: asyncio.Task | None = None
         self.tournament: asyncio.Task | None = None
+        self.rt: RealtimeMatch | None = None
         self.inputs = [HumanInput(), HumanInput()]
         self.humans: list[int] = []
         self.paused = False
@@ -95,19 +100,26 @@ class Session:
 
     async def handle(self, msg: dict[str, Any]) -> None:
         kind = msg["type"]
-        if kind in ("start", "tournament"):
-            for key, default in (("p1", "human"), ("p2", "planner")):
-                name = str(msg.get(key, default))
-                if name not in BOT_NAMES and not (name == "human" and kind == "start"):
-                    raise ValueError(f"nieznany bot {name!r}")
+        if kind == "start":
+            parse_player_names(msg, allow_human=True)
+        elif kind == "tournament":
+            parse_player_names(msg, allow_human=False)
         if kind == "start":
             self._cancel(self.game)
-            self.game = asyncio.create_task(self.play(msg))
-        elif kind == "input":
-            pid = msg.get("player")
-            if pid is None:
-                pid = self.humans[0] if self.humans else 0
-            self.inputs[int(pid)].press(str(msg["action"]).upper())
+            self.rt = None
+            if str(msg.get("engine", "classic")) == "realtime":
+                self.rt = RealtimeMatch(self.send, msg, self.results_dir)
+                self.game = asyncio.create_task(self.play_realtime(self.rt))
+            else:
+                self.game = asyncio.create_task(self.play(msg))
+        elif kind in ("input", "input_state"):
+            if self.rt is not None and self.game is not None and not self.game.done():
+                self.rt.handle_input(msg)
+            elif kind == "input":
+                pid = msg.get("player")
+                if pid is None:
+                    pid = self.humans[0] if self.humans else 0
+                self.inputs[int(pid)].press(str(msg["action"]).upper())
         elif kind == "control":
             self.control(msg)
         elif kind == "get_results":
@@ -115,22 +127,30 @@ class Session:
             summary = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
             await self.send({"type": "results", "summary": summary})
         elif kind == "list_replays":
-            await self.send({"type": "replays", "items": self.replay_names()})
+            items = await asyncio.to_thread(self.replay_names)
+            await self.send({"type": "replays", "items": items})
         elif kind == "get_replay":
             name = Path(str(msg["name"])).name
             path = self.results_dir / "replays" / name
             if not path.exists():
                 raise ValueError(f"nie ma powtórki {name}")
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = await asyncio.to_thread(lambda: json.loads(path.read_text(encoding="utf-8")))
             await self.send({"type": "replay", "name": name, "data": data})
         elif kind == "tournament":
             self._cancel(self.tournament)
             self.tournament = asyncio.create_task(self.run_tournament(msg))
+        elif kind == "preview_board":
+            await self.handle_preview(msg)
         else:
             raise ValueError(f"nieznany typ wiadomości {kind!r}")
 
     def control(self, msg: dict[str, Any]) -> None:
         cmd = msg["cmd"]
+        if self.rt is not None and cmd in ("pause", "resume", "overlays"):
+            self.rt.control(msg)
+            return
+        if cmd == "overlays":
+            return
         if cmd == "pause":
             self.paused = True
         elif cmd == "resume":
@@ -151,8 +171,20 @@ class Session:
         directory = self.results_dir / "replays"
         if not directory.exists():
             return []
-        files = sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        return [p.name for p in files]
+        entries: list[tuple[float, str]] = []
+        try:
+            with os.scandir(directory) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.endswith(".json"):
+                        try:
+                            mtime = entry.stat().st_mtime
+                        except OSError:
+                            mtime = 0.0
+                        entries.append((mtime, entry.name))
+        except OSError:
+            return []
+        entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [name for _, name in entries]
 
     @staticmethod
     def _cancel(task: asyncio.Task | None) -> None:
@@ -161,20 +193,45 @@ class Session:
 
     # --- gra na żywo ---
 
+    async def play_realtime(self, match: RealtimeMatch) -> None:
+        try:
+            await match.run()
+        except (asyncio.CancelledError, ConnectionClosed):
+            pass
+        except Exception as e:
+            await self.report(e)
+
     async def play(self, msg: dict[str, Any]) -> None:
-        names = [str(msg.get("p1", "human")), str(msg.get("p2", "planner"))]
+        names = parse_player_names(msg, allow_human=True)
         seed = int(msg.get("seed", 1))
-        cfg = load_config().with_physics(msg.get("physics", False))
+        cfg = load_config().with_match_overrides(msg)
         self.tps = min(MAX_TPS, max(0.5, float(msg.get("tps", 6.0))))
         self.paused = False
-        self.inputs = [HumanInput(), HumanInput()]
+        self.inputs = [HumanInput() for _ in names]
         self.humans = [pid for pid, n in enumerate(names) if n == "human"]
-        bots = make_bots(names, cfg, seed)
         labels = labels_for(names)
-        state = new_game(cfg, seed)
+        n = len(names)
+        custom_grid = msg.get("custom_grid")
+        if custom_grid:
+            error = validate_custom_grid(custom_grid, cfg.width, cfg.height, n_players=n)
+            if error:
+                await self.send({"type": "error", "message": error})
+                return
+            state = from_layout(custom_grid, cfg=cfg, seed=seed, populate_boxes=True, n_players=n)
+        else:
+            state = new_game(cfg, seed, n_players=n)
+
+        # Natychmiast wyślij klatkę 0 z planszą, aby UI w Godocie pokazało grę w 0 ms bez czekania na AI
+        initial_debug = {
+            "danger": {}, "plans": {}, "values": {}, "modes": {},
+            "families": {}, "compute": {}, "rationales": {},
+        }
+        await self.send(state_to_dict(state, [], initial_debug, labels))
+
+        bots = await asyncio.to_thread(make_bots, names, cfg, seed)
         frames: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
-        compute_traces: list[list[dict[str, Any]]] = [[], []]
+        compute_traces: list[list[dict[str, Any]]] = [[] for _ in names]
         families = [FAMILIES.get(n, "") if n != "human" else "human" for n in names]
 
         def decide() -> tuple[list[Action | None], dict[str, Any]]:
@@ -202,7 +259,8 @@ class Session:
                 actions, debug = await asyncio.to_thread(decide)
                 frame = state_to_dict(state, events, debug, labels)
                 frames.append(frame)
-                await self.send(frame)
+                if state.tick > 0:
+                    await self.send(frame)
                 await self.wait_tick(t0)
                 final = [a if a is not None else self.inputs[pid].take() for pid, a in enumerate(actions)]
                 events = step(state, final, cfg)
@@ -210,17 +268,20 @@ class Session:
             frames.append(frame)
             await self.send(frame)
             totals = []
-            for pid in (0, 1):
+            for pid in range(len(names)):
                 tot = compute_totals(compute_traces[pid])
                 tot["name"] = labels[pid]
                 tot["family"] = families[pid]
                 totals.append(tot)
+            meta = {"p1": labels[0], "p2": labels[1], "players": labels, "bots": names, "seed": seed,
+                    "winner": state.winner, "ticks": state.tick, "config": cfg.to_dict(), "live": True,
+                    "compute_totals": totals}
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            tag = "_vs_".join(names)
+            replay_path = self.results_dir / "replays" / f"live_{stamp}_{tag}.json"
+            await asyncio.to_thread(save_replay, replay_path, frames, meta)
             await self.send({"type": "game_over", "winner": state.winner, "ticks": state.tick,
                              "stats": {"names": labels, "seed": seed, "compute_totals": totals}})
-            meta = {"p1": labels[0], "p2": labels[1], "bots": names, "seed": seed, "winner": state.winner,
-                    "ticks": state.tick, "config": cfg.to_dict(), "live": True, "compute_totals": totals}
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            save_replay(self.results_dir / "replays" / f"live_{stamp}_{names[0]}_vs_{names[1]}.json", frames, meta)
         except (asyncio.CancelledError, ConnectionClosed):
             pass
         except Exception as e:
@@ -254,11 +315,29 @@ class Session:
 
     # --- turniej na żywo ---
 
+    async def handle_preview(self, msg: dict[str, Any]) -> None:
+        """Generuje podgląd planszy dla danego seeda i rozmiaru."""
+        cfg = load_config().with_match_overrides(msg)
+        seed = int(msg.get("seed", 1))
+        n_players = int(msg.get("n_players", 2))
+        grid = preview_grid(cfg, seed, n_players=n_players)
+        box_count = sum(row.count("+") for row in grid)
+        floor = generate_floor(str(msg.get("floor", "grass")), cfg.width, cfg.height, seed, n_players=n_players)
+        await self.send({
+            "type": "preview_board",
+            "grid": grid,
+            "floor": floor,
+            "box_count": box_count,
+            "seed": seed,
+            "width": cfg.width,
+            "height": cfg.height,
+        })
+
     async def run_tournament(self, msg: dict[str, Any]) -> None:
         names = [str(msg.get("p1", "planner")), str(msg.get("p2", "montecarlo"))]
         games = max(1, min(1000, int(msg.get("games", 20))))
         seed = int(msg.get("seed", 1))
-        cfg = load_config().with_physics(msg.get("physics", False))
+        cfg = load_config().with_match_overrides(msg)
         labels = labels_for(names)
         wins, draws, ticks = [0, 0], 0, 0
         try:
@@ -281,22 +360,85 @@ class Session:
             await self.report(e)
 
 
+def _warmup_sync() -> None:
+    """Pre-import i wstępne rozgrzanie wszystkich botów i tablic Q w pamięci RAM."""
+    try:
+        rss_kb()
+        cfg = load_config()
+        cfg_phys = cfg.with_physics({"kick": True, "knockback": True, "moving_obstacles": False})
+        st = new_game(cfg, 1)
+        for name in ("planner", "randomsafe", "montecarlo", "qlearner", "pure_ai"):
+            b = make_bots(["human", name], cfg, 1)[1]
+            if b is not None:
+                b.act(st, 1)
+        b_phys = make_bots(["human", "qlearner"], cfg_phys, 1)[1]
+        if b_phys is not None:
+            b_phys.act(st, 1)
+        from bomberman.realtime.bots import discrete_state
+        from bomberman.realtime.config import load_realtime_config
+        from bomberman.realtime.engine import RtGame
+        from bomberman.realtime.nn_model import load_any_numpy_policy
+        rt_game = RtGame(load_realtime_config(), 1)
+        discrete_state(rt_game, me=0)
+        # Cold-start Pure AI (.npz) — bez importu torch
+        from pathlib import Path
+        npz = Path("models/rt_pure_ai/pure_ai_rt.npz")
+        if npz.exists():
+            load_any_numpy_policy(npz)
+        rt_game.step()
+    except Exception:
+        pass
+
+
 async def serve_forever(host: str, port: int, results_dir: Path = RESULTS_DIR,
                         ready: asyncio.Future | None = None) -> None:
     async def handler(ws: ServerConnection) -> None:
+        sock = ws.transport.get_extra_info("socket") if ws.transport is not None else None
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         try:
             await Session(ws, results_dir).run()
         except ConnectionClosed:
             pass
 
-    async with serve(handler, host, port, max_size=2 ** 22) as server:
+    # compression=None: kompresja każdej wiadomości to zbędne opóźnienie przy 60 snapshotach na sekundę
+    async with serve(handler, host, port, max_size=2 ** 22, compression=None) as server:
         if ready is not None:
             ready.set_result(server.sockets[0].getsockname()[1])
+        asyncio.create_task(asyncio.to_thread(_warmup_sync))
         await server.serve_forever()
 
 
-def main(host: str = "127.0.0.1", port: int = 8765) -> None:
-    print(f"Serwer Bomberman AI: ws://{host}:{port}  (Ctrl+C kończy)")
+def _detect_local_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def _write_server_url(host: str, port: int) -> str:
+    try:
+        godot_dir = PROJECT_ROOT / "godot"
+        if godot_dir.is_dir():
+            ip = _detect_local_ip() if host in ("0.0.0.0", "") else host
+            url = f"ws://{ip}:{port}"
+            (godot_dir / "server_url.txt").write_text(url + "\n", encoding="utf-8")
+            return url
+    except Exception:
+        pass
+    return f"ws://127.0.0.1:{port}"
+
+
+def main(host: str = "0.0.0.0", port: int = 8765) -> None:
+    detected_url = _write_server_url(host, port)
+    print(f"Serwer Bomberman AI: ws://127.0.0.1:{port} oraz {detected_url} (Ctrl+C kończy)")
     print("Teraz uruchom projekt godot/ w Godocie (F5).")
     try:
         asyncio.run(serve_forever(host, port))
