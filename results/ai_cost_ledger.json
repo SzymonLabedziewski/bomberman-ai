@@ -978,6 +978,32 @@
       "best_val_score": -0.1277,
       "wall_seconds": 1461.8,
       "framework": "torch_recurrent_ppo"
+    },
+    {
+      "timestamp": "2026-12-26T15:38:57",
+      "model": "rt_pure_ai_ppo_v2",
+      "run_dir": "models/rt_pure_ai/runs/v4",
+      "status": "interrupted",
+      "steps": 10360320,
+      "steps_this_run": 5291520,
+      "workers": 12,
+      "device": "cuda",
+      "best_val_score": -0.015,
+      "wall_seconds": 1319.1,
+      "framework": "torch_recurrent_ppo"
+    },
+    {
+      "timestamp": "2026-12-26T15:50:31",
+      "model": "rt_pure_ai_ppo_v2",
+      "run_dir": "models/rt_pure_ai/runs/v5",
+      "status": "interrupted",
+      "steps": 2526720,
+      "steps_this_run": 2526720,
+      "workers": 12,
+      "device": "cuda",
+      "best_val_score": -0.0227,
+      "wall_seconds": 639.4,
+      "framework": "torch_recurrent_ppo"
     }
   ],
   "total_episodes": 778300,

@@ -1,7 +1,8 @@
 """Architektura ActorCriticResNetGRU dla 100% Pure AI (PyTorch — trening i eksport do NumPy).
 
 Parametry (domyślnie n_blocks=2, c_hid=32, gru_dim=128):
-- Inferencja: 286 924 parametry (1,15 MB fp32), pole recepcyjne 11x11 (n_blocks=3 -> 15x15).
+- Inferencja: ok. 487 tys. parametrów, ok. 0,5 ms na decyzję w NumPy, pole recepcyjne 11x11 (n_blocks=3 -> 15x15).
+- Okno cech 7x7 wokół gracza (`local_radius`) uniezależnia decyzje od położenia na planszy.
 - Głowica pomocnicza `aux_head` (predykcja mapy zagrożenia i pilności) pracuje WYŁĄCZNIE
   w treningu i nie jest eksportowana do produkcyjnego pliku .npz.
 """
@@ -57,6 +58,7 @@ class ActorCriticResNetGRU(nn.Module):
         c_comp: int = 4,
         gru_dim: int = 128,
         spatial_hw: int = CANONICAL_H,
+        local_radius: int = 3,
     ) -> None:
         super().__init__()
         self.config: dict[str, Any] = {
@@ -69,6 +71,7 @@ class ActorCriticResNetGRU(nn.Module):
             "c_comp": c_comp,
             "gru_dim": gru_dim,
             "spatial_hw": spatial_hw,
+            "local_radius": local_radius,
         }
         self.num_actions = num_actions
         self.gru_dim = gru_dim
@@ -81,6 +84,12 @@ class ActorCriticResNetGRU(nn.Module):
         flat_dim = c_comp * spatial_hw * spatial_hw
         self.spatial_fc = _ortho_init(nn.Linear(flat_dim, 128))
         self.scalar_fc = _ortho_init(nn.Linear(in_scalars, 64))
+        # Okno cech wokół gracza: ta sama sytuacja daje te same cechy w każdym miejscu planszy.
+        # Zerowe wagi startowe: po dołożeniu do wytrenowanej sieci jej decyzje się nie zmieniają.
+        self.local_radius = local_radius
+        if local_radius > 0:
+            self.local_fc = nn.Linear(c_hid * (2 * local_radius + 1) ** 2, 128, bias=False)
+            nn.init.zeros_(self.local_fc.weight)
 
         self.gru = nn.GRUCell(128 + 64, gru_dim)
         for name, param in self.gru.named_parameters():
@@ -96,13 +105,29 @@ class ActorCriticResNetGRU(nn.Module):
     def initial_state(self, batch_size: int, device: torch.device | str = "cpu") -> torch.Tensor:
         return torch.zeros(batch_size, self.gru_dim, dtype=torch.float32, device=device)
 
+    def _local_window(self, spatial: torch.Tensor, trunk: torch.Tensor) -> torch.Tensor:
+        """Wycinek (2r+1)x(2r+1) mapy cech ze środkiem w polu gracza (kanał 2 obserwacji)."""
+        r = self.local_radius
+        n, c, hh, ww = trunk.shape
+        cell = spatial[:, 2].flatten(1).argmax(dim=1)
+        k = 2 * r + 1
+        off = torch.arange(k, device=trunk.device)
+        rows = (cell // ww).unsqueeze(1) + off             # współrzędne w mapie z marginesem r
+        cols = (cell % ww).unsqueeze(1) + off
+        flat = (rows.unsqueeze(2) * (ww + 2 * r) + cols.unsqueeze(1)).reshape(n, 1, k * k)
+        padded = F.pad(trunk, (r, r, r, r)).flatten(2)
+        return padded.gather(2, flat.expand(n, c, k * k)).flatten(1)
+
     def encode_frame(self, spatial: torch.Tensor, scalars: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = F.relu(self.stem(spatial))
         for blk in self.blocks:
             x = blk(x)
         trunk_feat = x
         c = F.relu(self.comp(x))
-        sp_f = F.relu(self.spatial_fc(torch.flatten(c, start_dim=1)))
+        sp_in = self.spatial_fc(torch.flatten(c, start_dim=1))
+        if self.local_radius > 0:
+            sp_in = sp_in + self.local_fc(self._local_window(spatial, trunk_feat))
+        sp_f = F.relu(sp_in)
         sc_f = F.relu(self.scalar_fc(scalars))
         return torch.cat([sp_f, sc_f], dim=1), trunk_feat
 
@@ -205,10 +230,20 @@ class ActorCriticResNetGRU(nn.Module):
         payload = torch.load(path, map_location=map_location, weights_only=False)
         cfg = dict(payload["config"])
         cfg.pop("arch", None)
+        cfg.setdefault("local_radius", 0)   # wagi sprzed dodania okna wokół gracza
         model = cls(**cfg)
         model.load_state_dict(payload["state_dict"])
         model.eval()
         return model, payload.get("meta", {}), payload.get("optimizer_state_dict")
+
+    def with_local_branch(self, local_radius: int = 3) -> ActorCriticResNetGRU:
+        """Kopia z dołożonym oknem wokół gracza; na starcie liczy dokładnie to samo co oryginał."""
+        cfg = {k: v for k, v in self.config.items() if k != "arch"}
+        new = ActorCriticResNetGRU(**{**cfg, "local_radius": local_radius})
+        missing, unexpected = new.load_state_dict(self.state_dict(), strict=False)
+        if unexpected or set(missing) - {"local_fc.weight"}:
+            raise ValueError(f"niezgodne wagi: brak {missing}, nadmiar {unexpected}")
+        return new
 
     def export_numpy_weights(self, path: str | Path) -> None:
         """Eksportuje WYŁĄCZNIE warstwy ścieżki inferencji (bez aux_head i bez krytyka)."""
@@ -218,6 +253,7 @@ class ActorCriticResNetGRU(nn.Module):
             "meta_n_blocks": np.array([self.n_blocks], dtype=np.int32),
             "meta_gru_dim": np.array([self.gru_dim], dtype=np.int32),
             "meta_num_actions": np.array([self.num_actions], dtype=np.int32),
+            "meta_local_radius": np.array([self.local_radius], dtype=np.int32),
         }
         for k, v in self.state_dict().items():
             if k.startswith("aux_head.") or k.startswith("critic."):

@@ -39,6 +39,8 @@ class NumpyRecurrentPolicy:
         self.n_blocks = int(data["meta_n_blocks"][0])
         self.gru_dim = int(data["meta_gru_dim"][0])
         self.num_actions = int(data["meta_num_actions"][0])
+        self.local_radius = int(data["meta_local_radius"][0]) if "meta_local_radius" in data else 0
+        self.local_w = data["local_fc.weight"].astype(np.float32) if self.local_radius > 0 else None
 
         stem_w = data["stem.weight"].astype(np.float32)
         self.stem_w = stem_w.reshape(stem_w.shape[0], -1)
@@ -106,7 +108,13 @@ class NumpyRecurrentPolicy:
 
         c_hid, hh, ww = z.shape
         comp = np.maximum(self.comp_w @ z.reshape(c_hid, hh * ww) + self.comp_b[:, None], 0.0)
-        sp_f = np.maximum(self.spatial_fc_w @ comp.ravel() + self.spatial_fc_b, 0.0)
+        sp_in = self.spatial_fc_w @ comp.ravel() + self.spatial_fc_b
+        if self.local_w is not None:
+            r = self.local_radius
+            cy, cx = divmod(int(np.argmax(spatial[2])), ww)
+            win = np.pad(z, ((0, 0), (r, r), (r, r)))[:, cy : cy + 2 * r + 1, cx : cx + 2 * r + 1]
+            sp_in = sp_in + self.local_w @ win.ravel()
+        sp_f = np.maximum(sp_in, 0.0)
         sc_f = np.maximum(self.scalar_fc_w @ scalars + self.scalar_fc_b, 0.0)
         feat = np.concatenate([sp_f, sc_f])
 

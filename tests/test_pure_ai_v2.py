@@ -476,9 +476,12 @@ def test_imitation_schedule_and_loss():
     assert imitation_weight(cfg, 15)[0] == pytest.approx(0.3)
     assert imitation_weight(cfg, 99)[0] == pytest.approx(0.1)
     logits = torch.tensor([[9.0, 0.0, 0.0], [0.0, 9.0, 0.0]])
-    ce, acc = imitation_loss(logits, torch.tensor([0, -1]))
-    assert float(ce) < 0.01 and float(acc) == 1.0
-    assert float(imitation_loss(logits, torch.tensor([-1, -1]))[0]) == 0.0
+    danger = torch.tensor([True, False])
+    ce, acc, acc_d = imitation_loss(logits, torch.tensor([0, -1]), danger, 3.0)
+    assert float(ce) < 0.01 and float(acc) == 1.0 and float(acc_d) == 1.0
+    assert float(imitation_loss(logits, torch.tensor([-1, -1]), danger, 3.0)[0]) == 0.0
+    ce, acc, acc_d = imitation_loss(logits, torch.tensor([1, 1]), danger, 3.0)   # błąd w zagrożeniu, trafienie poza nim
+    assert float(acc) == 0.5 and float(acc_d) == 0.0 and float(ce) == pytest.approx(9.0 * 3 / 4, abs=0.01)
 
 
 @pytest.mark.skipif(torch is None, reason="Brak PyTorch")
@@ -491,7 +494,7 @@ def test_training_loop_new_run_from_weights_and_resume(tmp_path, monkeypatch):
     monkeypatch.setattr(tp, "LEDGER_PATH", tmp_path / "ledger.json")
     monkeypatch.setattr(tp, "run_heldout_eval", lambda *a, **k: dict(metrics))
     src = tmp_path / "obcy" / "best.pt"
-    ActorCriticResNetGRU().save_checkpoint(src, meta={"global_steps": 999_999, "best_score": 0.9})
+    ActorCriticResNetGRU(local_radius=0).save_checkpoint(src, meta={"global_steps": 999_999, "best_score": 0.9})
     cfg = tp.PPOConfig(total_steps=192, num_workers=1, envs_per_worker=2, mirror_per_worker=1, rollout_steps=32,
                        ppo_epochs=1, imitation_only_steps=96, imitation_decay_steps=192, device="cpu",
                        run_id="nowy", resume=str(src))
@@ -500,3 +503,50 @@ def test_training_loop_new_run_from_weights_and_resume(tmp_path, monkeypatch):
     latest = tmp_path / "runs" / "nowy" / "latest.pt"
     res2 = tp.train_ppo(replace(cfg, run_id="", resume=str(latest), total_steps=288))
     assert res2["steps"] == 288 and res2["steps_this_run"] == 96
+
+
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
+def test_local_branch_upgrade_parity_and_translation(tmp_path):
+    torch.manual_seed(1)
+    old = ActorCriticResNetGRU(local_radius=0).eval()
+    new = old.with_local_branch().eval()
+    g = make_game()
+    g.state.bombs.append(RtBomb(0, 1, 3.0, 1.0, fuse=0.7, radius=2))
+    sp, sc, mask = extract_observation_v2(g, 0)
+    tsp, tsc = torch.from_numpy(sp)[None], torch.from_numpy(sc)[None]
+    h = old.initial_state(1)
+    with torch.no_grad():
+        assert torch.equal(old.forward_step(tsp, tsc, h)[0], new.forward_step(tsp, tsc, h)[0])   # te same decyzje
+        torch.nn.init.normal_(new.local_fc.weight, std=0.05)
+        # ta sama okolica w innym miejscu planszy daje to samo okno
+        moved = torch.zeros_like(tsp)
+        moved[:, 0] = 1.0
+        moved[:, :, 2:, 1:] = tsp[:, :, :-2, :-1]
+        a = new._local_window(tsp, new.encode_frame(tsp, tsc)[1])
+        b = new._local_window(moved, new.encode_frame(moved, tsc)[1])
+        diff = (a - b).abs().reshape(-1, 7, 7).amax(0)
+        # Pole recepcyjne to +-5 pól. Tam, gdzie w obu ujęciach mieści się w mapie, cechy muszą być identyczne;
+        # bliżej krawędzi sploty widzą dopełnienie zerami zamiast ścian.
+        assert float(diff[3:6, 3:7].max()) < 1e-5 and float(a.abs().max()) > 0.2
+        # zgodność PyTorch i NumPy, także przy krawędzi mapy
+        for name, model in (("old", old), ("new", new)):
+            model.export_numpy_weights(tmp_path / f"{name}.npz")
+            pol = load_any_numpy_policy(tmp_path / f"{name}.npz")
+            for cell in ((0, 0), (14, 14), (4, 9)):
+                x = sp.copy()
+                x[2] = 0.0
+                x[2][cell] = 1.0
+                ref = model.forward_step(torch.from_numpy(x)[None], tsc, h)[0][0].numpy()
+                assert np.allclose(pol.forward_step(x, sc, pol.zero_hidden())[0], ref, atol=1e-4)
+    old.save_checkpoint(tmp_path / "o.pt")
+    assert ActorCriticResNetGRU.load_checkpoint(tmp_path / "o.pt")[0].local_radius == 0
+
+
+@pytest.mark.skipif(torch is None, reason="Brak PyTorch")
+def test_in_threat_matches_player_cell():
+    from bomberman.realtime.train_ppo import in_threat
+    g = make_game()
+    sp = torch.from_numpy(extract_observation_v2(g, 0)[0])
+    assert not bool(in_threat(sp, torch.from_numpy(compute_aux_threat_targets(g))))
+    g.state.bombs.append(RtBomb(0, 0, 1.0, 1.0, fuse=1.0, radius=2))
+    assert bool(in_threat(sp, torch.from_numpy(compute_aux_threat_targets(g))))

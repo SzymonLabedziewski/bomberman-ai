@@ -72,4 +72,7 @@ Sprawdzone i odrzucone: dojazd na środek pola przy STAY nie zmniejszył samobó
 - **Bieg v4 się załamał:** po samej zmianie nagród bot w ok. 3 mln kroków przestał kłaść bomby (3,9 → 0). Dlatego v5
   uczy się z podpowiedzi Plannera: 2 mln kroków tylko z nich, potem razem z nagrodą (waga 0,5 → 0,05 do 10 mln).
   Nagrody za skrzynię i ulepszenie wróciły do 0,08 i 0,15.
+- **Bieg v5 stanął na 77% zgodności z Plannerem.** Dwóch Plannerów w zagrożeniu zgadza się w 100%, ale sieć po
+  przesunięciu tego samego obrazu o 1–2 pola myliła się dwa razy częściej (trafność 83% → 67%). Od v6 sieć ma okno cech
+  7×7 wokół gracza, a podpowiedzi w zagrożeniu ważą 3 razy więcej. `accZ` w logu to zgodność w zagrożeniu.
 - **Sprawdzone i odrzucone:** losowanie akcji w meczu zamiast argmax (360 gier na temperaturę, brak różnicy).

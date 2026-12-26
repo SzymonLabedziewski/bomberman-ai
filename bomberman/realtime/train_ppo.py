@@ -69,6 +69,7 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     n_blocks: int = 2
     gru_dim: int = 128
+    local_radius: int = 3            # okno cech wokół gracza (0 = wyłączone)
     eval_every_steps: int = 500_000
     ckpt_every_steps: int = 250_000
     eval_screen_games: int = 20
@@ -84,6 +85,7 @@ class PPOConfig:
     imitation_coef: float = 0.50             # waga podpowiedzi zaraz po tej fazie (w jej trakcie 1.0)
     imitation_coef_end: float = 0.05
     imitation_decay_steps: int = 10_000_000  # do tego kroku waga maleje liniowo
+    danger_label_weight: float = 3.0         # tyle razy ważniejsze są podpowiedzi, gdy gracz stoi w zasięgu bomby
     seed: int = 42
     device: str = "auto"
     run_id: str = ""
@@ -136,14 +138,20 @@ def imitation_weight(cfg: PPOConfig, step: int) -> tuple[float, bool]:
     return cfg.imitation_coef + (cfg.imitation_coef_end - cfg.imitation_coef) * p, True
 
 
-def imitation_loss(masked_logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Entropia krzyżowa do podpowiedzi i trafność; etykiety -1 są pomijane."""
+def in_threat(spatial: torch.Tensor, aux: torch.Tensor) -> torch.Tensor:
+    """Czy gracz stoi (choćby częściowo) w zasięgu bomby lub ognia: [..., C, H, W] -> [...]."""
+    return (spatial[..., 2, :, :] * aux[..., 0, :, :]).sum(dim=(-2, -1)) > 0.25
+
+
+def imitation_loss(masked_logits: torch.Tensor, labels: torch.Tensor, danger: torch.Tensor,
+                   danger_weight: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Entropia krzyżowa do podpowiedzi oraz trafność: ogółem i w zagrożeniu. Etykiety -1 są pomijane."""
     ok = labels >= 0
-    n = ok.sum().clamp_min(1)
+    w = ok * torch.where(danger, danger_weight, 1.0)
     logp = F.log_softmax(masked_logits, dim=-1)
-    ce = -(logp.gather(-1, labels.clamp_min(0).unsqueeze(-1)).squeeze(-1) * ok).sum() / n
-    acc = ((masked_logits.argmax(-1) == labels) & ok).sum() / n
-    return ce, acc
+    ce = -(logp.gather(-1, labels.clamp_min(0).unsqueeze(-1)).squeeze(-1) * w).sum() / w.sum().clamp_min(1.0)
+    hit = (masked_logits.argmax(-1) == labels) & ok
+    return ce, hit.sum() / ok.sum().clamp_min(1), (hit & danger).sum() / (ok & danger).sum().clamp_min(1)
 
 
 def aux_loss_fn(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -389,10 +397,13 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             # Nowy bieg z cudzych wag: liczniki, harmonogramy, optymalizator, rekord i liga od zera
             global_steps, best_score, lr_scale, pfsp, opt_state = 0, -1.0, 1.0, {}, None
             schedule_steps = cfg.schedule_steps or cfg.total_steps
+            if model.local_radius == 0 and cfg.local_radius > 0:
+                model = model.with_local_branch(cfg.local_radius).to(device)
             model.export_numpy_weights(league_dir / f"ckpt_{global_steps:010d}.npz")
         print(f"[RESUME] {cfg.resume}: krok {global_steps}, rekord {best_score:.4f}", flush=True)
     else:
-        model = ActorCriticResNetGRU(n_blocks=cfg.n_blocks, gru_dim=cfg.gru_dim).to(device)
+        model = ActorCriticResNetGRU(n_blocks=cfg.n_blocks, gru_dim=cfg.gru_dim,
+                                     local_radius=cfg.local_radius).to(device)
         if cfg.bc_steps > 0:
             imitation_warmstart(model, cfg, reward_cfg, device, run_dir)
             model.save_checkpoint(bc_path, meta={"bc_steps": cfg.bc_steps})
@@ -528,7 +539,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
             # --- aktualizacja ---
             model.train()
-            logs: dict[str, list[float]] = {k: [] for k in ("pg", "vf", "aux", "ent", "kl", "clip", "imi", "imi_acc")}
+            logs: dict[str, list[float]] = {k: [] for k in ("pg", "vf", "aux", "ent", "kl", "clip", "imi", "imi_acc", "danger_acc")}
             for _ in range(cfg.ppo_epochs):
                 perm = torch.randperm(n_chunks * n, device=device)
                 epoch_kl: list[float] = []
@@ -545,7 +556,8 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     vf = F.smooth_l1_loss(vals, b["ret"])
                     ent = dist.entropy().mean()
                     aux_l = aux_loss_fn(aux_pred, b["aux"])
-                    imi, imi_acc = imitation_loss(masked, b["lab"])
+                    imi, imi_acc, danger_acc = imitation_loss(masked, b["lab"], in_threat(b["sp"], b["aux"]),
+                                                              cfg.danger_label_weight)
                     loss = cfg.vf_coef * vf + cfg.aux_coef * aux_l + imi_coef * imi
                     if use_reward:
                         loss = loss + pg - ent_coef * ent
@@ -560,7 +572,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                         clip = float(((ratio - 1.0).abs() > cfg.clip_eps).float().mean())
                     epoch_kl.append(kl)
                     for k, v in (("pg", pg), ("vf", vf), ("aux", aux_l), ("ent", ent), ("kl", kl), ("clip", clip),
-                                 ("imi", imi), ("imi_acc", imi_acc)):
+                                 ("imi", imi), ("imi_acc", imi_acc), ("danger_acc", danger_acc)):
                         logs[k].append(float(v.detach()) if torch.is_tensor(v) else v)
                 # W fazie samych podpowiedzi duża zmiana polityki jest celem, nie błędem
                 if use_reward and float(np.mean(epoch_kl)) > cfg.target_kl:
@@ -587,7 +599,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                       f"RS {s.get('awr_randomsafe', 0):.2f} L {s.get('awr_league', 0):.2f}) "
                       f"sk={s.get('self_kill', 0):.2f} sk/b={s.get('self_kill', 0) / max(0.01, s.get('bombs', 0)):.3f} "
                       f"draw={s.get('draw', 0):.2f} b={s.get('bombs', 0):.1f} | "
-                      f"{'PPO' if use_reward else 'NAUKA'} imi={row['imi']:.2f} acc={row['imi_acc']:.2f} "
+                      f"{'PPO' if use_reward else 'NAUKA'} imi={row['imi']:.2f} acc={row['imi_acc']:.2f} accZ={row['danger_acc']:.2f} "
                       f"ent={row['ent']:.2f} kl={row['kl']:.3f} ev={explained:.2f} aux={row['aux']:.3f}", flush=True)
 
             if global_steps >= next_ckpt:
