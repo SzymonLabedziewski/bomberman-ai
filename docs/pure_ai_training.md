@@ -21,10 +21,10 @@ source .venv/bin/activate && mkdir -p logs
 python -u -m bomberman train --realtime --run-id proba --total-steps 300000 --bc-steps 100000 --workers 12
 
 # 2. Pełny trening
-python -u -m bomberman train --realtime --run-id v2 --workers 12 2>&1 | tee logs/ppo_v2.txt
+python -u -m bomberman train --realtime --run-id v2 --workers 12 2>&1 | tee -i logs/ppo_v2.txt
 
 # 3. Wznowienie (Ctrl+C zapisuje latest.pt); --total-steps może być większe
-python -u -m bomberman train --realtime --resume models/rt_pure_ai/runs/v2/latest.pt 2>&1 | tee -a logs/ppo_v2.txt
+python -u -m bomberman train --realtime --resume models/rt_pure_ai/runs/v2/latest.pt 2>&1 | tee -i -a logs/ppo_v2.txt
 
 # 4. Ewaluacja wag
 python -m bomberman.realtime.weights_gate --weights models/rt_pure_ai/runs/v2/best.npz --games 50
