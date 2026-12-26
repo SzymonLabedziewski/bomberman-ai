@@ -154,12 +154,19 @@ class ActorCriticResNetGRU(nn.Module):
         h_init: torch.Tensor,
         *,
         return_aux: bool = True,
+        amp: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Przetwarza sekwencję [T, B, ...] z resetowaniem stanu ukrytego GRU po `dones_seq`."""
+        """Przetwarza sekwencję [T, B, ...] z resetowaniem stanu ukrytego GRU po `dones_seq`.
+
+        `amp`: warstwy splotowe w bfloat16 (szybciej na GPU). GRU i głowice zostają w float32, żeby
+        prawdopodobieństwa akcji zgadzały się z policzonymi przy zbieraniu danych.
+        """
         t_len, batch_sz = spatial_seq.shape[0], spatial_seq.shape[1]
         sp_flat = spatial_seq.reshape(t_len * batch_sz, *spatial_seq.shape[2:])
         sc_flat = scalars_seq.reshape(t_len * batch_sz, scalars_seq.shape[2])
-        feat_flat, trunk_flat = self.encode_frame(sp_flat, sc_flat)
+        with torch.autocast(spatial_seq.device.type, dtype=torch.bfloat16, enabled=amp):
+            feat_flat, trunk_flat = self.encode_frame(sp_flat, sc_flat)
+        feat_flat, trunk_flat = feat_flat.float(), trunk_flat.float()
         feat_seq = feat_flat.reshape(t_len, batch_sz, -1)
 
         h = h_init

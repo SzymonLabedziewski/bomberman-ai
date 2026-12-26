@@ -48,7 +48,7 @@ PFSP_MEMORY = 200.0     # po tylu grach z checkpointem starsze wyniki tracą po�
 class PPOConfig:
     total_steps: int = 25_000_000
     schedule_steps: int = 0          # horyzont curriculum/wygaszania; 0 = total_steps (przy wznowieniu: z checkpointu)
-    num_workers: int = 12
+    num_workers: int = 16            # 18 rdzeni: 2 zostają dla procesu głównego i systemu
     envs_per_worker: int = 4
     mirror_per_worker: int = 1       # gry self-play zbierające dane z obu stron
     rollout_steps: int = 128
@@ -412,8 +412,15 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     (run_dir / "config.json").write_text(
         json.dumps({**asdict(cfg), "schedule_steps": schedule_steps}, indent=2), encoding="utf-8")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr_start, eps=1e-5, weight_decay=1e-4)
+    on_gpu = device.type == "cuda"
+
+    def new_optimizer() -> torch.optim.AdamW:
+        return torch.optim.AdamW(model.parameters(), lr=cfg.lr_start, eps=1e-5, weight_decay=1e-4, fused=on_gpu)
+
+    optimizer = new_optimizer()
     if opt_state is not None:
+        for g in opt_state["param_groups"]:
+            g["fused"], g["foreach"] = on_gpu, None     # checkpointy sprzed zmiany mają tu fused=None
         optimizer.load_state_dict(opt_state)
 
     def save(path: Path, **extra: Any) -> None:
@@ -465,7 +472,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         t0 = time.perf_counter()
         cand = run_dir / "candidate.npz"
         model.export_numpy_weights(cand)
-        ev_workers = min(12, cfg.num_workers)
+        ev_workers = min(16, cfg.num_workers)
         screen = run_heldout_eval(cand, games_per_opp=cfg.eval_screen_games, workers=ev_workers)
         print(f"  [WALIDACJA N={screen['total_games']}] {json.dumps(screen)}", flush=True)
         row = {"step": global_steps, "eval": screen}
@@ -485,7 +492,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             best, _, _ = ActorCriticResNetGRU.load_checkpoint(run_dir / "best.pt", map_location=str(device))
             model.load_state_dict(best.state_dict())
             lr_scale *= 0.7
-            optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr_start, eps=1e-5, weight_decay=1e-4)
+            optimizer = new_optimizer()
             bad_evals = 0
             print("  [ROLLBACK] powrót do best.pt, nowy AdamW, LR x0.7", flush=True)
         with open(log_path, "a", encoding="utf-8") as f:
@@ -546,7 +553,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 for i in range(0, perm.numel(), cfg.minibatch_chunks):
                     ix = perm[i : i + cfg.minibatch_chunks]
                     b = {k: v[:, ix] for k, v in data.items()}
-                    logits, vals, _, aux_pred = model.forward_sequence(b["sp"], b["sc"], b["start"], h0[ix])
+                    logits, vals, _, aux_pred = model.forward_sequence(b["sp"], b["sc"], b["start"], h0[ix], amp=on_gpu)
                     masked = model.mask_logits(logits, b["mask"])
                     dist = Categorical(logits=masked)
                     log_ratio = dist.log_prob(b["act"]) - b["logp"]
@@ -568,12 +575,14 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                     optimizer.step()
                     with torch.no_grad():
-                        kl = float(((ratio - 1.0) - log_ratio).mean())
-                        clip = float(((ratio - 1.0).abs() > cfg.clip_eps).float().mean())
-                    epoch_kl.append(kl)
-                    for k, v in (("pg", pg), ("vf", vf), ("aux", aux_l), ("ent", ent), ("kl", kl), ("clip", clip),
-                                 ("imi", imi), ("imi_acc", imi_acc), ("danger_acc", danger_acc)):
-                        logs[k].append(float(v.detach()) if torch.is_tensor(v) else v)
+                        kl = ((ratio - 1.0) - log_ratio).mean()
+                        clip = ((ratio - 1.0).abs() > cfg.clip_eps).float().mean()
+                        # Jedno pobranie z GPU na paczkę zamiast dziewięciu
+                        vals_log = torch.stack([torch.as_tensor(v, dtype=torch.float32, device=device).detach() for v in (
+                            pg, vf, aux_l, ent, kl, clip, imi, imi_acc, danger_acc)]).tolist()
+                    for k, v in zip(logs, vals_log):
+                        logs[k].append(v)
+                    epoch_kl.append(logs["kl"][-1])
                 # W fazie samych podpowiedzi duża zmiana polityki jest celem, nie błędem
                 if use_reward and float(np.mean(epoch_kl)) > cfg.target_kl:
                     break
