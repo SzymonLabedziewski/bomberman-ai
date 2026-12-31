@@ -1,16 +1,24 @@
 {
   "name": "E2",
-  "title": "Turniej każdy z każdym, fizyka włączona (kopanie, odrzut, ruchome przeszkody)",
+  "title": "Turniej 4 botów, fizyka włączona (kopanie i odrzut, bez przeszkód), limit 200 ticków",
   "kind": "matches",
   "games": 200,
-  "games_for": {"Planner vs MonteCarlo": 100},
-  "seed": 10000,
-  "physics": true,
+  "games_for": {
+    "Planner vs MonteCarlo": 100
+  },
+  "max_ticks": 200,
+  "random_seeds": true,
+  "seed": 20000,
+  "physics": {
+    "kick": true,
+    "knockback": true,
+    "moving_obstacles": false
+  },
   "variant": "z fizyką",
   "round_robin": [
     "random",
     "randomsafe",
     "planner",
-    {"name": "montecarlo", "params": {"rollouts": 30, "depth": 8}}
+    {"name": "montecarlo", "params": {"rollouts": 64, "depth": 8}}
   ]
 }

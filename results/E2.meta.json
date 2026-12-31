@@ -1,14 +1,22 @@
 {
   "config": {
     "name": "E2",
-    "title": "Turniej każdy z każdym, fizyka włączona (kopanie, odrzut, ruchome przeszkody)",
+    "title": "Turniej każdy z każdym (5 botów, 200 gier/parę), fizyka włączona (kopanie i odrzut, bez przeszkód), limit 200 ticków",
     "kind": "matches",
     "games": 200,
     "games_for": {
-      "Planner vs MonteCarlo": 100
+      "Planner vs MonteCarlo": 100,
+      "MonteCarlo vs Q-Learning (AI)": 100,
+      "Planner vs Q-Learning (AI)": 140
     },
-    "seed": 10000,
-    "physics": true,
+    "max_ticks": 200,
+    "random_seeds": true,
+    "seed": 20000,
+    "physics": {
+      "kick": true,
+      "knockback": true,
+      "moving_obstacles": false
+    },
     "variant": "z fizyką",
     "round_robin": [
       "random",
@@ -20,12 +28,13 @@
           "rollouts": 30,
           "depth": 8
         }
-      }
+      },
+      "qlearner"
     ]
   },
   "scale": 1.0,
-  "tasks": 1100,
+  "tasks": 1740,
   "workers": 4,
-  "seconds": 442.4,
+  "seconds": 573.6,
   "python": "3.12.3"
 }

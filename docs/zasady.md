@@ -1,7 +1,7 @@
 # Zasady gry i model fizyczny
 
-Ten dokument opisuje dokładnie to, co implementuje silnik (`bomberman/engine/`).
-Każda zmiana zasad wymaga zmiany tego pliku i testów w `tests/` (przez Pull Request).
+Ten dokument opisuje zasady klasycznego silnika (`bomberman/engine/`) oraz różnice silnika realtime.
+W razie rozbieżności kod silnika jest źródłem prawdy; aktualizuj dokument po zmianie reguł.
 
 Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w nawiasach).
 
@@ -12,17 +12,19 @@ Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w n
 - Na brzegach są ściany, a na polach o parzystym `x` i parzystym `y` stoją stałe filary.
 - Skrzynie są losowane z seeda z prawdopodobieństwem `box_density` (0,4), **symetrycznie względem środka planszy**
   (obrót o 180°). Żaden narożnik nie jest więc uprzywilejowany.
-- Gracz 0 startuje w `(1, 1)`, gracz 1 w `(W-2, H-2)`. Pola startowe i ich dwaj sąsiedzi są zawsze wolne.
+- Spawny w rogach (kolejność A–D): `(1, 1)`, `(W-2, H-2)`, `(W-2, 1)`, `(1, H-2)`.
+  Dla N graczy (2–4) bierze się pierwsze N pozycji. Pola startowe i ich ortogonalni sąsiedzi są zawsze wolne.
 - Gdy włączone są ruchome przeszkody, wiersze ich torów są oczyszczone ze skrzyń
   (dla 9×9 są to wiersze 3 i 5).
 
 ## 2. Ticki i akcje
 
-- Gra toczy się w tickach. W każdym ticku oba boty **jednocześnie** wybierają jedną akcję:
+- Gra toczy się w tickach. W każdym ticku wszyscy gracze **jednocześnie** wybierają jedną akcję:
   `STAY`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `BOMB`.
-- Ruch przesuwa gracza o jedno pole, jeśli na polu docelowym nie ma ściany, skrzyni, ruchomej przeszkody,
-  bomby ani drugiego gracza (liczy się pozycja z początku ticku, więc gracze nie mogą zamienić się miejscami).
-- Jeśli obaj gracze chcą wejść na to samo pole, obaj zostają w miejscu.
+- Ruch przesuwa gracza o jedno pole, jeśli pole docelowe nie zawiera ściany, skrzyni, ruchomej przeszkody
+  ani bomby, której gracz nie może kopnąć. Żywi gracze nie blokują sobie nawzajem ruchu.
+- Gracze mogą wejść na to samo pole, pozostać na nim, minąć się i zamienić miejscami w jednym ticku.
+  Każdy nadal wykonuje własną akcję; zajęcie pola przez innego gracza samo w sobie nie ogranicza ruchu ani postawienia bomby.
 - `BOMB` kładzie bombę na polu gracza, jeśli gracz ma wolną bombę (`max_bombs` = 1) i na tym polu nie ma bomby.
 - Gracz może zejść z pola z bombą, ale nie może na nie wrócić. Przy włączonym kopaniu próba wejścia
   na pole z nieruchomą bombą kopie ją (rozdział 6).
@@ -44,13 +46,14 @@ Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w n
 
 ## 4. Koniec gry
 
-- Gdy ginie jeden gracz, wygrywa drugi.
-- Jeśli obaj giną w tym samym ticku albo minie `max_ticks` (200) ticków, jest remis.
+- Tryb FFA: wygrywa ostatni żywy gracz (`winner` = jego id).
+- Gdy nie ma żywych albo minie `max_ticks` (200) ticków (w realtime: `match_seconds`), jest remis (`winner = -1`).
+- Klasyczny silnik obsługuje rozgrywki turowe; live Godot obsługuje 2–4 graczy (max 2 ludzi).
 
 ## 5. Kolejność obliczeń w `step()`
 
 1. Wygaszenie ognia z poprzednich ticków.
-2. Akcje: najpierw kładzenie bomb, potem ruchy i kopnięcia (gracz 0 przed graczem 1).
+2. Akcje: najpierw kładzenie bomb, potem ruchy i kopnięcia. Ruchy nie są anulowane przez obecność ani intencję ruchu innego gracza.
 3. Fizyka: ruchome przeszkody, bomby w ruchu (w kolejności `id`), ślizgający się gracze.
 4. Zapalniki maleją o 1 (z wyjątkiem bomb położonych w tym ticku), wybuchy z reakcjami łańcuchowymi.
 5. Odrzut od wybuchów: ciała dostają prędkość, ruch zaczyna się w następnym ticku.
@@ -68,7 +71,7 @@ Gdy wszystkie są wyłączone, gra jest dokładnie wariantem podstawowym.
 
 - Jednostka długości to jedno pole, jednostka czasu to jeden tick, prędkość to pola/tick.
 - Ciała dynamiczne: bomby (`mass_bomb` = 1) i gracze w ślizgu (`mass_player` = 2).
-  Gracz, który się nie ślizga, stoi pewnie na ziemi i dla innych ciał jest nieruchomą przeszkodą.
+  Gracze nie są przeszkodami dla siebie ani dla ruchu bomb; mogą się pokrywać z innym graczem lub bombą.
 - Ruchome przeszkody to ciała kinematyczne: mają zadany ruch, nie reagują na zderzenia
   (zachowują się jak ciało o nieskończonej masie), a jedynie zmieniają kierunek po kontakcie.
 - Pozycje i prędkości są ciągłe (liczby zmiennoprzecinkowe). Ruch odbywa się zawsze wzdłuż jednej osi
@@ -100,7 +103,7 @@ Gdy ciało dojdzie do punktu kontaktu w trakcie ticku, liczony jest dokładny cz
 rozwiązywane jest zderzenie, a pozostały czas ticku jest symulowany dalej (najwyżej 4 zderzenia na tick).
 
 - Ściana lub skrzynia: `v' = −e_w · v` (`restitution_wall` = 0,5 dla bomb; gracze się nie odbijają, `e = 0`).
-- Stojący gracz: bomba (lub ślizgający się gracz) zatrzymuje się (`v' = 0`). Gracz jest zakotwiczony w ziemi.
+- Gracz i bomba nie rozstrzygają zderzenia między sobą. Ruchome przeszkody nadal traktują gracza jako obiekt kolizyjny.
 - Dwa ciała dynamiczne o masach `m1`, `m2` i prędkościach `v1`, `v2` (`restitution_body` = 1):
   - `v1' = (m1·v1 + m2·v2 − m2·e·(v1 − v2)) / (m1 + m2)`
   - `v2' = (m1·v1 + m2·v2 + m1·e·(v1 − v2)) / (m1 + m2)`
@@ -139,3 +142,71 @@ Boty przewidują zagrożenia, przewijając kopię stanu do przodu tą samą funk
 Ślizgające się bomby, odbicia i ruchome przeszkody automatycznie trafiają więc do predykcji,
 a gra, boty i eksperymenty korzystają z jednej, deterministycznej implementacji.
 Fizyka wbudowana w Godota nie pozwala na tanie skopiowanie świata i przewinięcie go do przodu.
+
+## 7. Dwa silniki: dyskretny i czasu rzeczywistego
+
+- **Dyskretny** (`bomberman/engine`, `step()`): jedna akcja na tick. Służy do eksperymentów, testów
+  i botów kratkowych (tryb `--engine=classic` w Godocie). Gracze nie blokują sobie nawzajem pól.
+- **Czasu rzeczywistego** (`bomberman/realtime`): stały krok 60 Hz, ruch ciągły. To domyślny tryb gry na żywo.
+
+## 8. Silnik czasu rzeczywistego
+
+### 8.1. Ruch ciągły
+
+- Jednostki to pola i sekundy. Środek pola `(i, j)` ma współrzędne `(i, j)`, pole gracza to `int(x + 0.5)`.
+- Gracz ma kwadratowy hitbox 0,8 pola. Kolizje liczone są osobno na każdej osi, więc gracz ślizga się po ścianach.
+- Wsuwanie w róg: gdy gracz trzyma kierunek i mija róg o mniej niż 0,4 pola, silnik przesuwa go
+  w bok o tyle, ile trzeba, żeby wszedł w korytarz.
+- Wejście to zbiór trzymanych klawiszy (stos od najstarszego). Wygrywa najnowszy kierunek, a gdy jest zablokowany,
+  gracz idzie najnowszym możliwym. Po puszczeniu najnowszego wraca poprzedni.
+- Prośby o bombę i rzut są buforowane 0,15 s, więc naciśnięcie chwilę przed końcem ruchu nie przepada.
+- Bazowa prędkość to 4 pola/s, a zwłoka bomby 1,5 s (5 ticków logicznych po 0,3 s), ogień trwa 0,3 s
+  (jeden tick logiczny, tak jak w trybie klasycznym), a mecz kończy się remisem po 180 s.
+  Wszystko jest w `configs/realtime.json`.
+- Stan jest deterministyczny: te same wejścia i ten sam seed dają tę samą grę.
+
+### 8.2. Bomby
+
+- Właściciel może zejść z własnej świeżej bomby, ale nie może na nią wrócić.
+- Kopnięcie (nagroda `kick`) nadaje bombie 6 pól/s, a ślizg i odbicia korzystają z tej samej funkcji
+  `travel()` co w silniku dyskretnym (tarcie 6 pól/s², restytucja ściany 0,5).
+- Rzut (nagroda `throw`, klawisz E albo Shift): po pierwszym zebraniu przerzuca o 1 pole (ląduje w odległości 2 pól),
+  a po drugim i kolejnych zebraniach przerzuca o 2 pola (ląduje na 3. polu od gracza). Bomba leci 0,35 s nad ścianami
+  i skrzyniami, z odnowieniem 0,4 s. Jeśli docelowe pole jest zajęte, ląduje na pierwszym wolnym polu bliżej gracza.
+- W trybie czasu rzeczywistego nie ma odrzutu po wybuchu ani ruchomych przeszkód.
+
+### 8.3. Podłoża
+
+| Podłoże | Efekt |
+|---|---|
+| trawa | ruch natychmiastowy, bomby ślizgają się normalnie |
+| lód | gracz przyspiesza 14 pól/s² i hamuje 7 pól/s² (lekki ślizg, da się skręcać), bomby ślizgają się ok. 3 razy dłużej (tarcie ×0,3) |
+| piasek | prędkość gracza ×0,7 (rozpęd 30 pól/s², hamowanie 40 pól/s²), bomby ślizgają się 2 razy krócej, kopnięcie ×0,75 |
+
+Presety: `grass`, `ice`, `sand`, `mixed` (losowe plamy lodu i piasku, symetryczne względem środka, strefy startowe
+zostają trawą). Własne podłoże można namalować w edytorze mapy w menu. Nowe podłoże to jeden wpis w `TERRAINS`
+(`bomberman/realtime/terrain.py`).
+
+### 8.4. Nagrody
+
+Zniszczona skrzynia może zostawić nagrodę (szansa `powerup_rate`, losowanie z seeda gry). Nagroda jest chroniona
+przed ogniem, który ją odsłonił, a późniejszy ogień ją niszczy. Podniesienie następuje przez wejście na pole.
+
+| Klucz | Efekt | Limit |
+|---|---|---|
+| `bomb_up` | +1 jednoczesna bomba | 6 |
+| `fire_up` | +1 promień wybuchu | 6 |
+| `speed_up` | +0,6 pola/s | 6,4 pola/s |
+| `kick` | kopanie bomb | – |
+| `throw` | rzut bombą (poziom 1: zasięg 2; poziom 2: zasięg 3) | 2 |
+
+Nowa nagroda to wpis w `POWERUPS` (`bomberman/realtime/items.py`) i jej nazwa w `POWERUP_KEYS`.
+
+### 8.5. Boty w czasie rzeczywistym
+
+Boty (`planner`, `montecarlo`, `randomsafe`, `random`) nadal podejmują decyzje kratkowe. Adapter `BotDriver`
+robi z silnika zachowawczy snapshot dyskretny (czas do wybuchu zaokrąglony w dół, ogień w górę z zapasem 0,2 s),
+liczy decyzję w osobnym wątku i steruje ruchem do pola docelowego (`Control.stop_at`), więc nie blokuje pętli 60 Hz.
+Gdy nagrody są włączone, adapter może prowadzić bota po najbliższą bezpieczną nagrodę (BFS do 8 pól), chyba że bot obsługuje nagrody samodzielnie.
+Pure AI działa przez osobny sterownik. Sieć dostaje obserwację bez maski legalności i bez pól mówiących, czy BOMB/THROW są w tej chwili dozwolone. Każde z 11 wyjść może zostać wybrane; skutki nieudanego ruchu lub akcji rozstrzyga silnik, a trening uczy się z wyniku.
+Gracze nie blokują sobie ruchu w realtime ani w silniku klasycznym. Mogą dzielić pole, przejść przez siebie i postawić bombę na polu zajmowanym przez gracza; przeszkodami są teren, bomby i mechaniczne przeszkody właściwe dla danego trybu. Śmierć gracza nie zostawia blokującego pola.

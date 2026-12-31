@@ -1,0 +1,94 @@
+{
+  "config": {
+    "name": "E_rt_diag",
+    "title": "Testy diagnostyczne i statystyczne w czasie rzeczywistym (RandomSafe vs Planner vs MonteCarlo, 2-4 graczy, pełna siatka podłoży, ulepszeń, bomb i plansz 7x7-15x15)",
+    "kind": "realtime_grid",
+    "seed": 50000,
+    "match_seconds": 180.0,
+    "bots": [
+      "randomsafe",
+      "planner",
+      {
+        "name": "montecarlo",
+        "params": {
+          "rollouts": 30,
+          "depth": 8
+        }
+      }
+    ],
+    "floors": [
+      "grass",
+      "ice",
+      "sand",
+      "mixed"
+    ],
+    "powerup_rates": [
+      0.0,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      1.0
+    ],
+    "bomb_timers": [
+      3,
+      4,
+      5
+    ],
+    "bomb_radii": [
+      1,
+      2
+    ],
+    "box_densities": [
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7
+    ],
+    "board_sizes": [
+      7,
+      9,
+      11,
+      13,
+      15
+    ],
+    "board_size_weights": {
+      "7": 1,
+      "9": 2,
+      "11": 4,
+      "13": 2,
+      "15": 1
+    }
+  },
+  "stem": "E_rt_diag_p2_t120s_20261105_113106",
+  "signature": {
+    "kind": "realtime_grid",
+    "scale": 1.0,
+    "players_filter": [
+      2
+    ],
+    "match_seconds": 120.0,
+    "seed": 50000,
+    "total_planned_tasks": 55440
+  },
+  "scale": 1.0,
+  "players_filter": [
+    2
+  ],
+  "match_seconds": 120.0,
+  "tasks": 55440,
+  "completed_tasks": 55440,
+  "status": "completed",
+  "workers": 4,
+  "seconds": 11918.6,
+  "python": "3.12.3",
+  "updated_at": "2026-11-05 14:44:13"
+}

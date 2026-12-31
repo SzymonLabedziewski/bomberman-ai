@@ -9,6 +9,7 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "configs" / "default.json"
+_DEFAULT_CFG_CACHE: GameConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class GameConfig:
     flame_duration: int = 1
     max_bombs: int = 1
     max_ticks: int = 200
+    enforce_safe_bomb_limit: bool = True
     physics: PhysicsConfig = field(default_factory=PhysicsConfig)
 
     def __post_init__(self) -> None:
@@ -50,12 +52,49 @@ class GameConfig:
             raise ValueError("Zapalnik, promień i czas ognia muszą być dodatnie.")
         if self.physics.knock_range <= self.bomb_radius and self.physics.knockback:
             raise ValueError("Zasięg odrzutu musi być większy niż promień wybuchu.")
+        if self.enforce_safe_bomb_limit and self.bomb_radius >= self.bomb_timer:
+            raise ValueError(
+                f"bomb_radius ({self.bomb_radius}) musi być < bomb_timer ({self.bomb_timer}), "
+                f"inaczej gracz nie zdąży uciec"
+            )
+        if self.width > 15 or self.height > 15:
+            raise ValueError("Maksymalny rozmiar planszy to 15×15.")
+        if not (0.0 <= self.box_density <= 1.0):
+            raise ValueError("box_density musi być z przedziału [0.0, 1.0].")
 
     def with_physics(self, flags: bool | dict[str, bool]) -> GameConfig:
         """Kopia konfiguracji z włączonymi/wyłączonymi elementami fizyki."""
         if isinstance(flags, bool):
             flags = {"kick": flags, "knockback": flags, "moving_obstacles": flags}
-        return replace(self, physics=replace(self.physics, **flags))
+        phys = replace(self.physics, **flags)
+        if phys.knockback and phys.knock_range <= self.bomb_radius:
+            phys = replace(phys, knock_range=self.bomb_radius + 2)
+        return replace(self, physics=phys)
+
+    def with_match_overrides(self, msg: dict[str, Any]) -> GameConfig:
+        """Atomowa aktualizacja parametrów meczu (rozmiar, bomby, gęstość, fizyka) z wiadomości serwera."""
+        updates: dict[str, Any] = {}
+        if "width" in msg:
+            updates["width"] = int(msg["width"])
+        if "height" in msg:
+            updates["height"] = int(msg["height"])
+        if "box_density" in msg:
+            updates["box_density"] = float(msg["box_density"])
+        if "bomb_timer" in msg:
+            updates["bomb_timer"] = int(msg["bomb_timer"])
+        if "bomb_radius" in msg:
+            updates["bomb_radius"] = int(msg["bomb_radius"])
+        if "enforce_safe_bomb_limit" in msg:
+            updates["enforce_safe_bomb_limit"] = bool(msg["enforce_safe_bomb_limit"])
+        new_radius = updates.get("bomb_radius", self.bomb_radius)
+        phys = self.physics
+        if phys.knockback and phys.knock_range <= new_radius:
+            phys = replace(phys, knock_range=new_radius + 2)
+            updates["physics"] = phys
+        cfg = replace(self, **updates) if updates else self
+        if "physics" in msg:
+            cfg = cfg.with_physics(msg["physics"])
+        return cfg
 
     def without_physics(self) -> GameConfig:
         return self.with_physics(False)
@@ -80,6 +119,12 @@ def _reject_unknown(cls: type, data: dict[str, Any]) -> None:
 
 
 def load_config(path: str | Path | None = None) -> GameConfig:
-    path = Path(path) if path else DEFAULT_CONFIG_PATH
-    with open(path, encoding="utf-8") as f:
-        return GameConfig.from_dict(json.load(f))
+    global _DEFAULT_CFG_CACHE
+    if path is None and _DEFAULT_CFG_CACHE is not None:
+        return _DEFAULT_CFG_CACHE
+    resolved = Path(path) if path else DEFAULT_CONFIG_PATH
+    with open(resolved, encoding="utf-8") as f:
+        cfg = GameConfig.from_dict(json.load(f))
+    if path is None:
+        _DEFAULT_CFG_CACHE = cfg
+    return cfg

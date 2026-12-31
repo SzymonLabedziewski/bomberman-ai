@@ -1,0 +1,184 @@
+"""Inferencja Pure AI w czystym NumPy (bez PyTorcha przy starcie meczu / serwera)."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+# Cache: (resolved_path, mtime_ns) -> polityka. Limit, bo przy długim treningu liga ma dziesiątki wag, a procesów jest 16
+_RECURRENT_NPZ_CACHE: OrderedDict[tuple[str, int], NumpyRecurrentPolicy] = OrderedDict()
+_CACHE_LIMIT = 24
+
+
+def _conv3x3_gemm(x: np.ndarray, w_mat: np.ndarray, b: np.ndarray) -> np.ndarray:
+    c_in, h, w_in = x.shape
+    padded = np.pad(x, ((0, 0), (1, 1), (1, 1)), mode="constant")
+    win = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))
+    cols = win.transpose(0, 3, 4, 1, 2).reshape(c_in * 9, h * w_in)
+    return (w_mat @ cols + b[:, None]).reshape(w_mat.shape[0], h, w_in)
+
+
+class NumpyRecurrentPolicy:
+    """Czysta inferencja NumPy dla ActorCriticResNetGRU (<2 ms/decyzję, bez PyTorcha)."""
+
+    def __init__(self, weights_path: str | Path | None = None, *, _data: Any = None) -> None:
+        if _data is not None:
+            data = _data
+        else:
+            if weights_path is None:
+                raise ValueError("weights_path lub _data jest wymagane")
+            data = np.load(weights_path)
+        if "meta_gru_dim" not in data:
+            raise ValueError(f"{weights_path}: to nie są wagi sieci ResNet+GRU")
+        self.n_blocks = int(data["meta_n_blocks"][0])
+        self.gru_dim = int(data["meta_gru_dim"][0])
+        self.num_actions = int(data["meta_num_actions"][0])
+        self.local_radius = int(data["meta_local_radius"][0]) if "meta_local_radius" in data else 0
+        self.local_w = data["local_fc.weight"].astype(np.float32) if self.local_radius > 0 else None
+        self.enemy_local_radius = int(data["meta_enemy_local_radius"][0]) if "meta_enemy_local_radius" in data else 0
+        self.enemy_local_w = data["enemy_local_fc.weight"].astype(np.float32) if self.enemy_local_radius > 0 else None
+
+        stem_w = data["stem.weight"].astype(np.float32)
+        self.stem_w = stem_w.reshape(stem_w.shape[0], -1)
+        self.in_channels = int(stem_w.shape[1])   # starsze wagi znają tylko początek obserwacji
+        self.stem_b = data["stem.bias"].astype(np.float32)
+
+        self.blocks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for i in range(self.n_blocks):
+            w1 = data[f"blocks.{i}.conv1.weight"].astype(np.float32)
+            b1 = data[f"blocks.{i}.conv1.bias"].astype(np.float32)
+            w2 = data[f"blocks.{i}.conv2.weight"].astype(np.float32)
+            b2 = data[f"blocks.{i}.conv2.bias"].astype(np.float32)
+            self.blocks.append((w1.reshape(w1.shape[0], -1), b1, w2.reshape(w2.shape[0], -1), b2))
+
+        comp_w = data["comp.weight"].astype(np.float32)
+        self.comp_w = comp_w[:, :, 0, 0]
+        self.comp_b = data["comp.bias"].astype(np.float32)
+
+        self.spatial_fc_w = data["spatial_fc.weight"].astype(np.float32)
+        self.spatial_fc_b = data["spatial_fc.bias"].astype(np.float32)
+        self.scalar_fc_w = data["scalar_fc.weight"].astype(np.float32)
+        self.scalar_fc_b = data["scalar_fc.bias"].astype(np.float32)
+        self.in_scalars = int(self.scalar_fc_w.shape[1])
+
+        self.gru_w_ih = data["gru.weight_ih"].astype(np.float32)
+        self.gru_b_ih = data["gru.bias_ih"].astype(np.float32)
+        self.gru_w_hh = data["gru.weight_hh"].astype(np.float32)
+        self.gru_b_hh = data["gru.bias_hh"].astype(np.float32)
+
+        self.actor_w = data["actor.weight"].astype(np.float32)
+        self.actor_b = data["actor.bias"].astype(np.float32)
+
+        # Zabezpiecz tablice wag przed przypadkową mutacją we współdzielonym cache
+        for arr in (
+            self.local_w, self.enemy_local_w, self.stem_w, self.stem_b,
+            self.comp_w, self.comp_b, self.spatial_fc_w, self.spatial_fc_b,
+            self.scalar_fc_w, self.scalar_fc_b, self.gru_w_ih, self.gru_b_ih,
+            self.gru_w_hh, self.gru_b_hh, self.actor_w, self.actor_b,
+        ):
+            if arr is not None:
+                arr.flags.writeable = False
+        for b_tuple in self.blocks:
+            for arr in b_tuple:
+                arr.flags.writeable = False
+
+    @classmethod
+    def load(cls, weights_path: str | Path, *, use_cache: bool = True) -> NumpyRecurrentPolicy:
+        path = Path(weights_path)
+        key_path = str(path.resolve())
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = -1
+        cache_key = (key_path, mtime)
+        if use_cache and mtime >= 0 and cache_key in _RECURRENT_NPZ_CACHE:
+            _RECURRENT_NPZ_CACHE.move_to_end(cache_key)
+            return _RECURRENT_NPZ_CACHE[cache_key]
+        policy = cls(path)
+        if use_cache and mtime >= 0:
+            _RECURRENT_NPZ_CACHE[cache_key] = policy
+            while len(_RECURRENT_NPZ_CACHE) > _CACHE_LIMIT:
+                _RECURRENT_NPZ_CACHE.popitem(last=False)
+        return policy
+
+    def zero_hidden(self) -> np.ndarray:
+        return np.zeros(self.gru_dim, dtype=np.float32)
+
+    def forward_step(
+        self,
+        spatial: np.ndarray,
+        scalars: np.ndarray,
+        h: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        spatial, scalars = spatial[: self.in_channels], scalars[: self.in_scalars]
+        z = np.maximum(_conv3x3_gemm(spatial, self.stem_w, self.stem_b), 0.0)
+        for w1, b1, w2, b2 in self.blocks:
+            res = np.maximum(_conv3x3_gemm(z, w1, b1), 0.0)
+            res = _conv3x3_gemm(res, w2, b2)
+            z = np.maximum(z + res, 0.0)
+
+        c_hid, hh, ww = z.shape
+        comp = np.maximum(self.comp_w @ z.reshape(c_hid, hh * ww) + self.comp_b[:, None], 0.0)
+        sp_in = self.spatial_fc_w @ comp.ravel() + self.spatial_fc_b
+        if self.local_w is not None:
+            r = self.local_radius
+            cy, cx = divmod(int(np.argmax(spatial[2])), ww)
+            win = np.pad(z, ((0, 0), (r, r), (r, r)))[:, cy : cy + 2 * r + 1, cx : cx + 2 * r + 1]
+            sp_in = sp_in + self.local_w @ win.ravel()
+        if self.enemy_local_w is not None:
+            er = self.enemy_local_radius
+            my, mx = divmod(int(np.argmax(spatial[2])), ww)
+            z_pad = None
+            pooled_ewin = None
+            for slot in range(3):
+                base = 18 + slot * 10
+                if base + 9 >= scalars.shape[0] or scalars[base] <= 0.5:
+                    continue
+                if z_pad is None:
+                    z_pad = np.pad(z, ((0, 0), (er, er), (er, er)))
+                ey = max(0, min(hh - 1, my + int(np.floor(float(scalars[base + 9]) * hh + 0.5))))
+                ex = max(0, min(ww - 1, mx + int(np.floor(float(scalars[base + 8]) * ww + 0.5))))
+                ewin = z_pad[:, ey : ey + 2 * er + 1, ex : ex + 2 * er + 1]
+                pooled_ewin = ewin if pooled_ewin is None else np.maximum(pooled_ewin, ewin)
+            if pooled_ewin is not None:
+                sp_in = sp_in + self.enemy_local_w @ pooled_ewin.ravel()
+        sp_f = np.maximum(sp_in, 0.0)
+        sc_f = np.maximum(self.scalar_fc_w @ scalars + self.scalar_fc_b, 0.0)
+        feat = np.concatenate([sp_f, sc_f])
+
+        g_dim = self.gru_dim
+        gi = self.gru_w_ih @ feat + self.gru_b_ih
+        gh = self.gru_w_hh @ h + self.gru_b_hh
+        i_r, i_z, i_n = gi[:g_dim], gi[g_dim : 2 * g_dim], gi[2 * g_dim :]
+        h_r, h_z, h_n = gh[:g_dim], gh[g_dim : 2 * g_dim], gh[2 * g_dim :]
+        r = 1.0 / (1.0 + np.exp(-np.clip(i_r + h_r, -30.0, 30.0)))
+        zg = 1.0 / (1.0 + np.exp(-np.clip(i_z + h_z, -30.0, 30.0)))
+        n = np.tanh(i_n + r * h_n)
+        h_next = ((1.0 - zg) * n + zg * h).astype(np.float32)
+
+        logits = (self.actor_w @ h_next + self.actor_b).astype(np.float32)
+        return logits, h_next
+
+    def act(
+        self,
+        spatial: np.ndarray,
+        scalars: np.ndarray,
+        h: np.ndarray,
+        *,
+        deterministic: bool = True,
+        rng: np.random.Generator | None = None,
+    ) -> tuple[int, np.ndarray, np.ndarray]:
+        logits, h_next = self.forward_step(spatial, scalars, h)
+        if deterministic:
+            act_idx = int(np.argmax(logits))
+        else:
+            shifted = logits - float(np.max(logits))
+            probs = np.exp(shifted)
+            probs_sum = float(np.sum(probs))
+            probs = probs / probs_sum if probs_sum > 0.0 else np.ones_like(probs) / len(probs)
+            gen = rng if rng is not None else np.random.default_rng()
+            act_idx = int(gen.choice(self.num_actions, p=probs))
+        return act_idx, h_next, logits

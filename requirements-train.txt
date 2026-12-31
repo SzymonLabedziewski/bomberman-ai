@@ -1,0 +1,3 @@
+# Zależności treningu Pure AI (Deep RL). Rdzeń gry / mecze używają NumPy (requirements.txt).
+-r requirements.txt
+torch==2.16.0

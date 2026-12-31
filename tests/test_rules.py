@@ -163,3 +163,54 @@ def test_serialize_round_trip(cfg):
 def test_ascii_render_shows_players(cfg):
     text = render(new_game(cfg, 1))
     assert "A" in text and "B" in text and "tick 0" in text
+
+
+def test_ffa_last_alive_wins_with_three_players(cfg):
+    rows = [
+        "#########",
+        "#A......#",
+        "#.#.#.#.#",
+        "#.......#",
+        "#.#.#.#.#",
+        "#.......#",
+        "#.#.#.#.#",
+        "#C.....B#",
+        "#########",
+    ]
+    s = from_layout(rows, n_players=3)
+    assert len(s.players) == 3
+    s.players[0].alive = False
+    s.players[1].alive = False
+    step(s, [S, S, S], cfg)
+    assert s.done and s.winner == 2
+
+
+def test_ffa_all_dead_is_draw(cfg):
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s.players[0].alive = False
+    s.players[1].alive = False
+    step(s, [S, S], cfg)
+    assert s.done and s.winner == -1
+
+
+def test_death_by_enemy_not_hardcoded_to_1v1(cfg):
+    rows = [
+        "#########",
+        "#A.C....#",
+        "#.#.#.#.#",
+        "#.......#",
+        "#.#.#.#.#",
+        "#.......#",
+        "#.#.#.#.#",
+        "#......B#",
+        "#########",
+    ]
+    s = from_layout(rows, n_players=3)
+    # C stawia bombę przy A; po wybuchu śmierć A ma by_enemy od właściciela ≠ 1-pid
+    step(s, [S, S, B], cfg)
+    for _ in range(cfg.bomb_timer):
+        events = step(s, [S, S, S], cfg)
+    assert not s.players[0].alive
+    death = next(e for e in events if e["type"] == "death" and e["player"] == 0)
+    assert death["by_enemy"] is True
+    assert death["by_self"] is False

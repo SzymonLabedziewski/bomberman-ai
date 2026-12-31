@@ -101,3 +101,113 @@ def test_human_input_semantics():
     assert h.take() == Action.UP and h.take() == Action.UP, "trzymany ruch trwa"
     h.press("BOMB")
     assert h.take() == Action.BOMB and h.take() == Action.UP
+
+
+def test_server_preview_board(tmp_path):
+    async def script(ws):
+        await _recv(ws, "hello")
+        await ws.send(json.dumps({"type": "preview_board", "seed": 42, "width": 11, "height": 11}))
+        return await _recv(ws, "preview_board")
+
+    msg = asyncio.run(_session(tmp_path, script))
+    assert msg["width"] == 11
+    assert msg["height"] == 11
+    assert msg["seed"] == 42
+    assert len(msg["grid"]) == 11
+    assert "box_count" in msg
+
+
+def test_server_start_with_custom_size_and_timer(tmp_path):
+    async def script(ws):
+        await _recv(ws, "hello")
+        await ws.send(json.dumps({
+            "type": "start",
+            "p1": "randomsafe",
+            "p2": "random",
+            "seed": 5,
+            "tps": 60,
+            "width": 11,
+            "height": 11,
+            "bomb_timer": 6,
+            "bomb_radius": 3,
+        }))
+        first = await _recv(ws, "state")
+        return first
+
+    first = asyncio.run(_session(tmp_path, script))
+    assert first["width"] == 11
+    assert first["height"] == 11
+
+
+def test_server_rejects_three_humans(tmp_path):
+    async def script(ws):
+        await _recv(ws, "hello")
+        await ws.send(json.dumps({
+            "type": "start",
+            "players": ["human", "human", "human"],
+            "seed": 1,
+            "tps": 30,
+        }))
+        return await _recv(ws, "error")
+
+    err = asyncio.run(_session(tmp_path, script))
+    assert "2" in err["message"] or "ludzi" in err["message"]
+
+
+def test_server_three_bots_classic_ffa(tmp_path):
+    async def script(ws):
+        await _recv(ws, "hello")
+        await ws.send(json.dumps({
+            "type": "start",
+            "players": ["randomsafe", "random", "random"],
+            "seed": 2,
+            "tps": 60,
+        }))
+        first = await _recv(ws, "state")
+        over = await _recv(ws, "game_over")
+        return first, over
+
+    first, over = asyncio.run(_session(tmp_path, script))
+    assert len(first["players"]) == 3
+    assert over["winner"] in (-1, 0, 1, 2)
+
+
+def test_server_four_bots_realtime_ffa(tmp_path):
+    async def script(ws):
+        await _recv(ws, "hello")
+        await ws.send(json.dumps({
+            "type": "start",
+            "engine": "realtime",
+            "players": ["random", "random", "random", "random"],
+            "seed": 4,
+            "match_seconds": 8,
+            "floor": "grass",
+        }))
+        await _recv(ws, "map")
+        snap = await _recv(ws, "snapshot")
+        # czekamy dłużej: match ma 0.4 s start delay + do 8 s gry
+        over = None
+        for _ in range(8000):
+            msg = json.loads(await asyncio.wait_for(ws.recv(), 15))
+            if msg["type"] == "game_over":
+                over = msg
+                break
+        return snap, over
+
+    snap, over = asyncio.run(_session(tmp_path, script))
+    assert len(snap["players"]) == 4
+    assert over is not None
+    assert over["winner"] in (-1, 0, 1, 2, 3)
+
+
+def test_server_preview_n_players(tmp_path):
+    async def script(ws):
+        await _recv(ws, "hello")
+        await ws.send(json.dumps({
+            "type": "preview_board", "seed": 1, "width": 9, "height": 9, "n_players": 4,
+        }))
+        return await _recv(ws, "preview_board")
+
+    msg = asyncio.run(_session(tmp_path, script))
+    flat = "".join(msg["grid"])
+    assert all(ch in flat for ch in "ABCD")
