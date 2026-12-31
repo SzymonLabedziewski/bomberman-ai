@@ -1,0 +1,408 @@
+{
+  "models/rt_pure_ai/runs/v10a/best.npz": {
+    "protocol": "heldout_v3",
+    "total_games": 2000,
+    "win_rate": 0.261,
+    "loss_rate": 0.1875,
+    "draw_rate": 0.5515,
+    "self_kill_rate": 0.1125,
+    "active_wr_total": 0.255,
+    "active_wr_ci95": [
+      0.2364,
+      0.2746
+    ],
+    "active_wr_planner": 0.222,
+    "loss_planner": 0.234,
+    "active_wr_montecarlo": 0.162,
+    "loss_montecarlo": 0.2,
+    "active_wr_randomsafe": 0.262,
+    "loss_randomsafe": 0.186,
+    "active_wr_ref": 0.374,
+    "loss_ref": 0.13,
+    "bombs_per_game": 12.77,
+    "avg_survival_s": 55.26,
+    "avg_decision_ms": 1.572,
+    "val_score": 0.0617,
+    "val_se": 0.013,
+    "slices": {
+      "gracze": {
+        "2": {
+          "n": 1000,
+          "win": 0.331,
+          "loss": 0.126,
+          "draw": 0.543,
+          "self_kill": 0.09
+        },
+        "3": {
+          "n": 500,
+          "win": 0.246,
+          "loss": 0.208,
+          "draw": 0.546,
+          "self_kill": 0.124
+        },
+        "4": {
+          "n": 500,
+          "win": 0.136,
+          "loss": 0.29,
+          "draw": 0.574,
+          "self_kill": 0.146
+        }
+      },
+      "plansza": {
+        "duża": {
+          "n": 568,
+          "win": 0.2077,
+          "loss": 0.1761,
+          "draw": 0.6162,
+          "self_kill": 0.0951
+        },
+        "mała": {
+          "n": 576,
+          "win": 0.3229,
+          "loss": 0.2135,
+          "draw": 0.4635,
+          "self_kill": 0.1302
+        },
+        "średnia": {
+          "n": 856,
+          "win": 0.2547,
+          "loss": 0.1776,
+          "draw": 0.5678,
+          "self_kill": 0.1121
+        }
+      },
+      "kształt": {
+        "kwadrat": {
+          "n": 1432,
+          "win": 0.273,
+          "loss": 0.1927,
+          "draw": 0.5342,
+          "self_kill": 0.1159
+        },
+        "prostokąt": {
+          "n": 568,
+          "win": 0.2306,
+          "loss": 0.1743,
+          "draw": 0.5951,
+          "self_kill": 0.1039
+        }
+      },
+      "skrzynie": {
+        "0.10": {
+          "n": 400,
+          "win": 0.24,
+          "loss": 0.125,
+          "draw": 0.635,
+          "self_kill": 0.065
+        },
+        "0.25": {
+          "n": 400,
+          "win": 0.2725,
+          "loss": 0.1725,
+          "draw": 0.555,
+          "self_kill": 0.1125
+        },
+        "0.40": {
+          "n": 400,
+          "win": 0.27,
+          "loss": 0.22,
+          "draw": 0.51,
+          "self_kill": 0.14
+        },
+        "0.55": {
+          "n": 400,
+          "win": 0.28,
+          "loss": 0.22,
+          "draw": 0.5,
+          "self_kill": 0.135
+        },
+        "0.70": {
+          "n": 400,
+          "win": 0.2425,
+          "loss": 0.2,
+          "draw": 0.5575,
+          "self_kill": 0.11
+        }
+      },
+      "nagrody": {
+        "brak": {
+          "n": 224,
+          "win": 0.2902,
+          "loss": 0.192,
+          "draw": 0.5179,
+          "self_kill": 0.1429
+        },
+        "część puli": {
+          "n": 664,
+          "win": 0.2259,
+          "loss": 0.2169,
+          "draw": 0.5572,
+          "self_kill": 0.134
+        },
+        "pełna pula": {
+          "n": 1112,
+          "win": 0.2761,
+          "loss": 0.1691,
+          "draw": 0.5549,
+          "self_kill": 0.0935
+        }
+      },
+      "zapalnik": {
+        "3 ticków": {
+          "n": 400,
+          "win": 0.3075,
+          "loss": 0.2275,
+          "draw": 0.465,
+          "self_kill": 0.2225
+        },
+        "5 ticków": {
+          "n": 1200,
+          "win": 0.2533,
+          "loss": 0.1767,
+          "draw": 0.57,
+          "self_kill": 0.0867
+        },
+        "8 ticków": {
+          "n": 400,
+          "win": 0.2375,
+          "loss": 0.18,
+          "draw": 0.5825,
+          "self_kill": 0.08
+        }
+      },
+      "podłoże": {
+        "grass": {
+          "n": 512,
+          "win": 0.3066,
+          "loss": 0.2188,
+          "draw": 0.4746,
+          "self_kill": 0.0898
+        },
+        "ice": {
+          "n": 496,
+          "win": 0.246,
+          "loss": 0.1815,
+          "draw": 0.5726,
+          "self_kill": 0.1109
+        },
+        "mixed": {
+          "n": 496,
+          "win": 0.2863,
+          "loss": 0.2278,
+          "draw": 0.4859,
+          "self_kill": 0.1472
+        },
+        "sand": {
+          "n": 496,
+          "win": 0.2036,
+          "loss": 0.121,
+          "draw": 0.6754,
+          "self_kill": 0.1028
+        }
+      }
+    }
+  },
+  "models/rt_pure_ai/runs/v10a/latest.npz": {
+    "protocol": "heldout_v3",
+    "total_games": 2000,
+    "win_rate": 0.281,
+    "loss_rate": 0.2175,
+    "draw_rate": 0.5015,
+    "self_kill_rate": 0.1105,
+    "active_wr_total": 0.278,
+    "active_wr_ci95": [
+      0.2588,
+      0.298
+    ],
+    "active_wr_planner": 0.26,
+    "loss_planner": 0.286,
+    "active_wr_montecarlo": 0.172,
+    "loss_montecarlo": 0.2,
+    "active_wr_randomsafe": 0.332,
+    "loss_randomsafe": 0.206,
+    "active_wr_ref": 0.348,
+    "loss_ref": 0.178,
+    "bombs_per_game": 12.01,
+    "avg_survival_s": 54.11,
+    "avg_decision_ms": 1.613,
+    "val_score": 0.0844,
+    "val_se": 0.0132,
+    "slices": {
+      "gracze": {
+        "2": {
+          "n": 1000,
+          "win": 0.386,
+          "loss": 0.142,
+          "draw": 0.472,
+          "self_kill": 0.088
+        },
+        "3": {
+          "n": 500,
+          "win": 0.204,
+          "loss": 0.25,
+          "draw": 0.546,
+          "self_kill": 0.12
+        },
+        "4": {
+          "n": 500,
+          "win": 0.148,
+          "loss": 0.336,
+          "draw": 0.516,
+          "self_kill": 0.146
+        }
+      },
+      "plansza": {
+        "duża": {
+          "n": 568,
+          "win": 0.2658,
+          "loss": 0.2007,
+          "draw": 0.5335,
+          "self_kill": 0.0863
+        },
+        "mała": {
+          "n": 576,
+          "win": 0.2882,
+          "loss": 0.2413,
+          "draw": 0.4705,
+          "self_kill": 0.1389
+        },
+        "średnia": {
+          "n": 856,
+          "win": 0.2862,
+          "loss": 0.2126,
+          "draw": 0.5012,
+          "self_kill": 0.1075
+        }
+      },
+      "kształt": {
+        "kwadrat": {
+          "n": 1432,
+          "win": 0.2814,
+          "loss": 0.2228,
+          "draw": 0.4958,
+          "self_kill": 0.1117
+        },
+        "prostokąt": {
+          "n": 568,
+          "win": 0.2799,
+          "loss": 0.2042,
+          "draw": 0.5158,
+          "self_kill": 0.1074
+        }
+      },
+      "skrzynie": {
+        "0.10": {
+          "n": 400,
+          "win": 0.28,
+          "loss": 0.17,
+          "draw": 0.55,
+          "self_kill": 0.1125
+        },
+        "0.25": {
+          "n": 400,
+          "win": 0.2975,
+          "loss": 0.2225,
+          "draw": 0.48,
+          "self_kill": 0.1175
+        },
+        "0.40": {
+          "n": 400,
+          "win": 0.2725,
+          "loss": 0.24,
+          "draw": 0.4875,
+          "self_kill": 0.1125
+        },
+        "0.55": {
+          "n": 400,
+          "win": 0.2925,
+          "loss": 0.2225,
+          "draw": 0.485,
+          "self_kill": 0.1075
+        },
+        "0.70": {
+          "n": 400,
+          "win": 0.2625,
+          "loss": 0.2325,
+          "draw": 0.505,
+          "self_kill": 0.1025
+        }
+      },
+      "nagrody": {
+        "brak": {
+          "n": 224,
+          "win": 0.308,
+          "loss": 0.2188,
+          "draw": 0.4732,
+          "self_kill": 0.1652
+        },
+        "część puli": {
+          "n": 664,
+          "win": 0.262,
+          "loss": 0.2666,
+          "draw": 0.4714,
+          "self_kill": 0.1446
+        },
+        "pełna pula": {
+          "n": 1112,
+          "win": 0.2869,
+          "loss": 0.1879,
+          "draw": 0.5252,
+          "self_kill": 0.0791
+        }
+      },
+      "zapalnik": {
+        "3 ticków": {
+          "n": 400,
+          "win": 0.3075,
+          "loss": 0.2075,
+          "draw": 0.485,
+          "self_kill": 0.175
+        },
+        "5 ticków": {
+          "n": 1200,
+          "win": 0.29,
+          "loss": 0.215,
+          "draw": 0.495,
+          "self_kill": 0.0833
+        },
+        "8 ticków": {
+          "n": 400,
+          "win": 0.2275,
+          "loss": 0.235,
+          "draw": 0.5375,
+          "self_kill": 0.1275
+        }
+      },
+      "podłoże": {
+        "grass": {
+          "n": 512,
+          "win": 0.3223,
+          "loss": 0.2305,
+          "draw": 0.4473,
+          "self_kill": 0.1016
+        },
+        "ice": {
+          "n": 496,
+          "win": 0.25,
+          "loss": 0.254,
+          "draw": 0.496,
+          "self_kill": 0.1169
+        },
+        "mixed": {
+          "n": 496,
+          "win": 0.3185,
+          "loss": 0.248,
+          "draw": 0.4335,
+          "self_kill": 0.1371
+        },
+        "sand": {
+          "n": 496,
+          "win": 0.2319,
+          "loss": 0.1371,
+          "draw": 0.631,
+          "self_kill": 0.0867
+        }
+      }
+    }
+  }
+}

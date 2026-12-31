@@ -141,6 +141,7 @@ class RtGame:
         return None
 
     def _blocker(self, p: RtPlayer, cx: int, cy: int) -> tuple[str, RtBomb | None] | None:
+        # Gracze celowo nie są blockerami: mogą współdzielić pole i poruszać się przez siebie.
         if not self._free_cell(cx, cy):
             return ("wall", None)
         for b in self.state.bombs:
@@ -182,37 +183,6 @@ class RtGame:
         if kind == "bomb" and p.stats.can_kick and bomb is not None and not bomb.moving:
             return True
         return self._lane_open(p, axis, li, p.y if axis == 0 else p.x)
-
-    def legal_action_mask(self, pid: int) -> list[bool]:
-        """Czysta maska legalnych akcji wg reguł silnika (7 akcji: STAY, U, D, L, R, BOMB, THROW).
-
-        Zero heurystyk strategicznych: blokuje wyłącznie akcje fizycznie niemożliwe w tym kroku.
-        """
-        if pid < 0 or pid >= len(self.state.players):
-            return [True, False, False, False, False, False, False]
-        p = self.state.players[pid]
-        if not p.alive:
-            return [True, False, False, False, False, False, False]
-        mask = [True, False, False, False, False, False, False]
-        for idx, d in enumerate(DIR4, start=1):
-            # Napieranie na ścianę nie przesuwa gracza, ale obraca go (p.face), a rzut leci w stronę
-            # p.face i może przelecieć nad ścianą lub skrzynią. Z rzutem taki ruch ma więc skutek.
-            mask[idx] = self._can_advance(p, d) or (bool(p.stats.can_throw) and p.face != d)
-        cx, cy = p.cell
-        mask[5] = (
-            p.bombs_used < p.stats.max_bombs
-            and self._free_cell(cx, cy)
-            and self._bomb_in_cell(cx, cy) is None
-        )
-        b_here = self._bomb_in_cell(cx, cy)
-        mask[6] = (
-            bool(p.stats.can_throw)
-            and p.throw_cd <= TIME_EPS
-            and b_here is not None
-            and not b_here.moving
-            and self._find_landing(cx, cy, p.face[0], p.face[1], self._throw_reach(p), b_here) is not None
-        )
-        return mask
 
     # --- ruch gracza ---
 

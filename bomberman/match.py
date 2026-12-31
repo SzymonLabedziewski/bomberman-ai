@@ -88,6 +88,8 @@ def record_game(cfg: GameConfig, names: Sequence[str], seed: int) -> dict[str, A
         raise ValueError("powtórkę można nagrać tylko dla botów")
     labels = labels_for(names)
     state = new_game(cfg, seed, n_players=len(names))
+    for player, name in zip(state.players, names):
+        player.kind = name
     frames = []
     events: list[dict[str, Any]] = []
     while not state.done:

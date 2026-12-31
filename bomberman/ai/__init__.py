@@ -1,1 +1,1 @@
-"""Boty: predykcja zagrożeń, Planner, Monte Carlo, Q-learning (AI) i boty bazowe."""
+"""Boty losowe, algorytmiczne i wyuczona polityka Pure AI."""

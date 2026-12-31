@@ -40,6 +40,8 @@ class RtPlayer:
     face: tuple[int, int] = (0, 1)
     bombs_used: int = 0
     throw_cd: float = 0.0
+    # Public seat category; opponents' internal decision logic is never exposed.
+    kind: str = "human"
 
     @property
     def cell(self) -> tuple[int, int]:

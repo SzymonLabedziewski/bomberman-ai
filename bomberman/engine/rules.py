@@ -16,6 +16,7 @@ from bomberman.engine.state import (
     WALL,
     Action,
     Bomb,
+    BOMB_MOVE_DIRECTIONS,
     Cell,
     Event,
     GameState,
@@ -39,19 +40,23 @@ def obstacle_at(state: GameState, cell: Cell) -> bool:
 
 
 def legal_actions(state: GameState, pid: int, cfg: GameConfig) -> list[Action]:
+    """Legalne akcje mechaniczne. Żywi przeciwnicy nie blokują pola ani ruchu."""
     p = state.players[pid]
     if not p.alive or p.vx or p.vy:
         return [Action.STAY]
     w = state.width
     here = int(p.y + 0.5) * w + int(p.x + 0.5)
-    occupied = {state.player_cell(q.id) for q in state.players if q.id != pid and q.alive}
     kick = p.has_kick(cfg)
     max_bombs = p.effective_max_bombs(cfg)
     result = [Action.STAY]
+    x, y = state.xy(here)
     for a in MOVES:
         dx, dy = DIRECTIONS[a]
-        t = here + dy * w + dx
-        if state.grid[t] != EMPTY or t in occupied:
+        tx, ty = x + dx, y + dy
+        if not (0 <= tx < state.width and 0 <= ty < state.height):
+            continue
+        t = ty * w + tx
+        if state.grid[t] != EMPTY:
             continue
         if state.obstacles and obstacle_at(state, t):
             continue
@@ -90,7 +95,7 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
 
     placed: set[int] = set()
     for p in players:
-        if intents[p.id] != Action.BOMB:
+        if intents[p.id] != Action.BOMB and intents[p.id] not in BOMB_MOVE_DIRECTIONS:
             continue
         cx, cy = int(p.x + 0.5), int(p.y + 0.5)
         max_bombs = p.effective_max_bombs(cfg)
@@ -108,16 +113,19 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
     targets: list[tuple[int, int] | None] = [None] * len(players)
     for p in players:
         a = intents[p.id]
-        if a == Action.STAY or a == Action.BOMB:
+        if a in (Action.STAY, Action.BOMB, Action.THROW):
             continue
-        dx, dy = DIRECTIONS[a]
+        direction = DIRECTIONS.get(a) or BOMB_MOVE_DIRECTIONS.get(a)
+        if direction is None:
+            continue
+        dx, dy = direction
         tx, ty = int(p.x + 0.5) + dx, int(p.y + 0.5) + dy
+        if not (0 <= tx < state.width and 0 <= ty < state.height):
+            continue
         t = ty * w + tx
         if grid[t] != EMPTY:
             continue
         if state.obstacles and obstacle_at(state, t):
-            continue
-        if any(q.alive and q.id != p.id and state.player_cell(q.id) == t for q in players):
             continue
         b = bomb_at(state, t)
         if b is not None:
@@ -128,15 +136,6 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
                     events.append({"type": "kick", "x": tx, "y": ty, "player": p.id, "bomb": b.id})
             continue
         targets[p.id] = (tx, ty)
-    claimed: dict[tuple[int, int], int] = {}
-    for pid, t2 in enumerate(targets):
-        if t2 is None:
-            continue
-        if t2 in claimed:
-            targets[claimed[t2]] = None
-            targets[pid] = None
-        else:
-            claimed[t2] = pid
     for p in players:
         t2 = targets[p.id]
         if t2 is not None:
@@ -228,7 +227,11 @@ def _explode(state: GameState, cfg: GameConfig, events: list[Event] | None) -> s
             cell = center
             full = True
             for _ in range(b.radius):
-                cell += delta
+                nx, ny = cell % w + dx, cell // w + dy
+                if not (0 <= nx < w and 0 <= ny < len(grid) // w):
+                    full = False
+                    break
+                cell = ny * w + nx
                 v = grid[cell]
                 if v == WALL or cell in blocking:
                     full = False

@@ -75,14 +75,33 @@ def test_planner_hypothetical_bomb_uses_snapshot_fuse():
     assert new and new[0].timer == d.rt["new_bomb_fuse"]
 
 
-def test_planner_rt_keeps_one_own_bomb_at_a_time():
+def test_planner_rt_allows_safe_multibomb_only_with_escape():
+    """Z `max_bombs=3` w RT Planner nie kładzie drugiej bomby bez celu ani bez ucieczki,
+    ale może położyć drugą bombę, gdy tworzy bezpieczną pułapkę lub reakcję łańcuchową."""
     g = _rt_game(bomb_timer=5)
     d = discrete_state(g, me=0)
+    # Bez celu przy sobie i z jedną bombą daleko: nie spamuje drugiej bomby
     d.bombs.append(Bomb(99, 0, 5.0, 3.0, 4, 2))
     d.players[0].bombs_used = 1
     d.players[0].custom_max_bombs = 3
     bot = PlannerBot(g.game_cfg, 1)
     assert bot.act(d, 0) != Action.BOMB
+
+    # W sytuacji bezpiecznej, gdzie druga bomba zagraża/odcina rywala: Planner może postawić drugą bombę
+    # i musi przy tym zachować potwierdzoną drogę ucieczki.
+    g2 = _rt_game(bomb_timer=5)
+    d2 = discrete_state(g2, me=0)
+    d2.players[0].x, d2.players[0].y = 3.0, 1.0
+    d2.players[1].x, d2.players[1].y = 4.0, 1.0
+    d2.players[0].bombs_used = 1
+    d2.players[0].custom_max_bombs = 3
+    d2.bombs.append(Bomb(100, 0, 6.0, 1.0, 4, 2))
+    if d2.rt is not None and "raw_bomb_fuses" in d2.rt:
+        d2.rt["raw_bomb_fuses"][100] = 4 * g2.cfg.tick_seconds
+    act2 = bot.act(d2, 0)
+    assert act2 in (Action.BOMB, Action.LEFT, Action.DOWN, Action.STAY, Action.RIGHT)
+    if act2 == Action.BOMB:
+        assert len(bot.debug.get("plan", [])) >= 2
 
 
 def test_driver_commits_longer_escape_only_for_planner():

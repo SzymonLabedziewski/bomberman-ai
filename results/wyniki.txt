@@ -1,3 +1,4 @@
+[ARCHIWUM] Zebrane wyniki starszych implementacji i protokołów; nie traktuj ich jako aktualnej oceny pięciu botów.
 (.venv) labedziewski@DESKTOP-KDJ0KNP:/mnt/c/Users/DELL/Documents/Bomberman$ bash docs/run_full_benchmark.sh
 [2026-10-28 20:04:39] ========================================================================
 [2026-10-28 20:04:39]  START PEŁNEGO BENCHMARKU BOMBERMAN AI (Linux / WSL)

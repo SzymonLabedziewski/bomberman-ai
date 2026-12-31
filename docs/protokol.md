@@ -3,6 +3,8 @@
 Serwer (`python -m bomberman serve`) nasłuchuje na `ws://127.0.0.1:8765`.
 Każda wiadomość to jeden obiekt JSON wysłany jako ramka tekstowa WebSocket.
 Godot nie liczy logiki gry: wysyła polecenia i wejście gracza, a rysuje stany przysłane przez Pythona.
+W obu silnikach pozycja innego gracza nie jest przeszkodą dla ruchu; dwóch graczy może zajmować to samo pole.
+Przeszkodami pozostają elementy danego silnika, w tym bomby i geometria planszy.
 
 ## Godot → Python
 
@@ -53,6 +55,7 @@ Godot nie liczy logiki gry: wysyła polecenia i wejście gracza, a rysuje stany 
 ```
 
 - `grid`: `#` ściana, `+` skrzynia, `.` wolne pole.
+- Gracze mogą mieć takie same `x`, `y` lub pole w `players`; współdzielenie pola nie jest błędem protokołu.
 - `danger`: pole `"x,y"` → za ile ticków będzie w nim ogień (predykcja `predict()`).
 - `plans`: zaplanowana ścieżka Bota A (kolejne pola, jedno na tick).
 - `values`: średnie oceny akcji Bota B z symulacji Monte Carlo.
@@ -87,3 +90,6 @@ W `snapshot` gracz ma `x`, `y` (ułamkowe), `vx`, `vy`, `face`, `stats` (`bombs`
 bomba ma `fuse` (sekundy) i `fly` (lot), a `items` to `{id, kind, x, y}`. Dodatkowe zdarzenia: `pickup`, `item_spawn`,
 `item_burn`, `throw`, `land`. Klient interpoluje pozycje między dwoma ostatnimi snapshotami, a wejście wysyła
 z zdarzeń klawiatury, nie z pętli ticków.
+
+Pozycje graczy w realtime mogą się pokrywać. Pole zajęte przez gracza nie blokuje ruchu drugiego gracza ani
+postawienia przez niego bomby; bomba nadal blokuje ruch zgodnie z jej stanem ghost i regułami silnika.

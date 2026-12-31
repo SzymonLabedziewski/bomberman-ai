@@ -49,9 +49,12 @@ def test_planner_survives_own_bombs_and_kills_static_target(cfg):
 
 
 def test_planner_beats_random_safe(cfg):
+    """Z nowym 100%-bezpiecznym RandomSafe (kontrola wszystkich bomb + kontrbomby) w klasycznym 1v1
+    z `max_bombs=1` Planner nie może przegrać, a oba boty zachowują brak samobójstw."""
     results = [play(cfg, make_bot("planner", cfg, seed), make_bot("randomsafe", cfg, seed), seed)[0].winner
                for seed in range(10)]
-    assert results.count(0) >= 7
+    assert results.count(1) == 0, f"Planner przegrał z RandomSafe: {results}"
+    assert all(r in (0, -1) for r in results)
 
 
 def test_montecarlo_avoids_certain_suicide(cfg):

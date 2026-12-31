@@ -1,8 +1,7 @@
-"""Równoległe środowiska realtime dla treningu PPO oraz zbieranie demonstracji do Behavior Cloning.
+"""Równoległe środowiska do samodzielnego treningu PPO.
 
-Moduł celowo nie importuje PyTorcha: procesy potomne startują szybko i zajmują mało RAM.
-Obserwacje wracają do procesu głównego przez pamięć współdzieloną. Dostęp jest naprzemienny
-(polecenie przez Pipe -> zapis workera -> potwierdzenie), więc nie ma wyścigów.
+Sieć dostaje wyłącznie obserwację gry i nagrodę za wynik. Nie zbieramy demonstracji,
+nie pytamy Plannera o etykiety i nie przekazujemy do sieci map zagrożeń.
 """
 
 from __future__ import annotations
@@ -20,93 +19,99 @@ from bomberman.ai.baselines import RandomSafeBot
 from bomberman.ai.montecarlo_bot import MonteCarloBot
 from bomberman.ai.planner_bot import PlannerBot
 from bomberman.realtime.bots import BotDriver
-from bomberman.realtime.config import RealtimeConfig, load_realtime_config
-from bomberman.realtime.engine import DIR4, RtGame
+from bomberman.realtime.config import POWERUP_KEYS, RealtimeConfig, load_realtime_config
+from bomberman.realtime.engine import RtGame
 from bomberman.realtime.nn_model import NumpyRecurrentPolicy
 from bomberman.realtime.obs_rt import (
     CANONICAL_H,
     CANONICAL_W,
-    NUM_ACTIONS,
     OBS_SCALAR_DIM,
     OBS_SPATIAL_CH,
     apply_action,
-    compute_aux_threat_targets,
     extract_observation_v2,
 )
-from bomberman.realtime.rewards_rt import RewardConfig, RewardShaper
+from bomberman.realtime.rewards_rt import OutcomeReward, RewardConfig
 
 FLOORS = ("grass", "ice", "sand", "mixed")
-TRAIN_SEED_MIN = 10_000_000      # ewaluacja używa ziaren < 10 mln, więc mapy testowe nie trafiają do treningu
+TRAIN_SEED_MIN = 10_000_000
 TRAIN_SEED_MAX = 2_000_000_000
-SELF_KILL_CUT_S = 2.5            # tyle sekund przed samobójstwem nauczyciela nie naśladujemy
+BOARD_SIDES = (7, 9, 11, 13, 15)
+PLAYER_WEIGHTS = (0.40, 0.30, 0.30)
+SPARRING_WEIGHTS = (0.30, 0.30, 0.40)
+ARGMAX_OPPONENT_PROB = 0.5
 
-# nazwa -> (kształt jednego agenta, typ)
 _FIELDS: dict[str, tuple[tuple[int, ...], Any]] = {
     "sp": ((OBS_SPATIAL_CH, CANONICAL_H, CANONICAL_W), np.float32),
     "sc": ((OBS_SCALAR_DIM,), np.float32),
-    "mask": ((NUM_ACTIONS,), np.bool_),
-    "aux": ((2, CANONICAL_H, CANONICAL_W), np.float32),
     "act": ((), np.int64),
     "rew": ((), np.float32),
     "done": ((), np.bool_),
-    "lab": ((), np.int64),       # akcja nauczyciela dla tej obserwacji; -1 = brak
 }
 
 
 @dataclass
 class EnvContext:
-    """Stan treningu widoczny dla środowisk; odświeżany raz na rollout."""
+    """Parametry przeciwników i próbkowania warunków odświeżane raz na rollout."""
 
     progress: float = 0.0
-    pfsp: dict[str, tuple[float, float]] = field(default_factory=dict)   # checkpoint -> (gry, nasze niewygrane)
-    imitate: bool = False   # czy liczyć podpowiedzi Plannera
+    pfsp: dict[str, tuple[float, float]] = field(default_factory=dict)
+    league_prob: float = 0.60
+    combat_drill_prob: float = 0.0
 
 
 def pfsp_weight(games: float, losses: float) -> float:
-    """PFSP: częściej gramy z tymi, z którymi przegrywamy. Prior 1/2 dla jeszcze niesprawdzonych."""
+    """Częściej losuj checkpointy, z którymi aktualny bot częściej przegrywa."""
     loss_rate = (losses + 1.0) / (games + 2.0)
-    return loss_rate ** 2 + 0.05
+    return loss_rate**2 + 0.05
 
 
-def sample_match_config(rng: random.Random, progress: float) -> RealtimeConfig:
-    """Losowanie warunków gry. Z postępem rosną tylko czas meczu i udział dużych plansz.
-
-    Wszystkie rozmiary i podłoża są od początku: w biegu v3, który zaczynał od 7x7 i 9x9, bot ginął na 13x13
-    pięć razy częściej (na bombę) niż na małych planszach.
-    """
+def sample_match_config(rng: random.Random) -> RealtimeConfig:
+    """Losuje rozmiar, kształt, podłoże i ustawienia z zakresu dostępnego w menu."""
     base = load_realtime_config()
-    floor = rng.choice(FLOORS)
-    if progress < 0.50:
-        board = rng.choices((7, 9, 11, 13, 15), weights=(0.15, 0.30, 0.27, 0.18, 0.10), k=1)[0]
-        match_s = rng.uniform(45.0, 75.0)
-    else:
-        board = rng.choices((7, 9, 11, 13, 15), weights=(0.12, 0.26, 0.26, 0.20, 0.16), k=1)[0]
-        match_s = rng.uniform(60.0, 120.0)
+    width, height = rng.choices(BOARD_SIDES, weights=(0.12, 0.20, 0.26, 0.22, 0.20), k=2)
+    kinds = POWERUP_KEYS
+    if rng.random() < 0.40:
+        chosen = rng.sample(POWERUP_KEYS, rng.randint(1, len(POWERUP_KEYS) - 1))
+        kinds = tuple(k for k in POWERUP_KEYS if k in chosen)
+    fuse = rng.choices((3, 4, 5, 6, 7, 8), weights=(0.22, 0.10, 0.40, 0.08, 0.08, 0.12), k=1)[0]
+    match_s = rng.uniform(45.0, 90.0) if rng.random() < 0.75 else rng.uniform(90.0, 180.0)
+    powerups = rng.random() < 0.72
+    radius = rng.choice((1, 2)) if powerups else (2 if rng.random() < 0.75 else 1)
     return replace(
         base,
-        floor=floor,
-        powerups=rng.random() < 0.85,
-        powerup_rate=round(rng.uniform(0.25, 0.70), 2),
+        floor=rng.choice(FLOORS),
+        powerups=powerups,
+        powerup_rate=round(rng.uniform(0.10, 1.00), 2),
+        powerup_kinds=kinds,
         match_seconds=match_s,
-        game=replace(base.game, box_density=round(rng.uniform(0.15, 0.52), 2), width=board, height=board),
+        game=replace(base.game, box_density=round(rng.uniform(0.10, 0.70), 2), width=width,
+                     height=height, bomb_timer=fuse, bomb_radius=radius),
     )
 
 
+def sample_combat_drill_config(rng: random.Random) -> RealtimeConfig:
+    """Krótsze, otwarte mecze zwiększają liczbę późnych faz gry w próbce treningowej."""
+    cfg = sample_match_config(rng)
+    return replace(cfg, powerups=rng.random() < 0.92, match_seconds=rng.uniform(25.0, 45.0),
+                   game=replace(cfg.game, box_density=round(rng.uniform(0.05, 0.28), 2)))
+
+
 def random_loadout(rng: random.Random, game: RtGame) -> None:
-    """Losowe ulepszenia startowe: sieć widzi późną fazę gry bez czekania na nagrody."""
+    """Losowe legalne ulepszenia startowe, żeby sieć widziała też późne konfiguracje."""
     cfg = game.cfg
-    for p in game.state.players:
-        st = p.stats
-        if rng.random() < 0.6:
-            st.max_bombs = min(cfg.max_bombs_cap, st.max_bombs + rng.randint(1, 3))
-        if rng.random() < 0.6:
-            st.radius = min(cfg.max_radius_cap, st.radius + rng.randint(1, 3))
-        if rng.random() < 0.5:
-            st.speed = min(cfg.max_speed, st.speed + cfg.speed_step * rng.randint(1, 3))
-        if rng.random() < 0.5:
-            st.can_kick = True
-        if rng.random() < 0.5:
-            st.can_throw = max(int(st.can_throw), rng.randint(1, 2))
+    pool = set(cfg.powerup_kinds)
+    for player in game.state.players:
+        stats = player.stats
+        if "bomb_up" in pool and rng.random() < 0.6:
+            stats.max_bombs = min(cfg.max_bombs_cap, stats.max_bombs + rng.randint(1, 3))
+        if "fire_up" in pool and rng.random() < 0.6:
+            stats.radius = min(cfg.max_radius_cap, stats.radius + rng.randint(1, 3))
+        if "speed_up" in pool and rng.random() < 0.5:
+            stats.speed = min(cfg.max_speed, stats.speed + cfg.speed_step * rng.randint(1, 3))
+        if "kick" in pool and rng.random() < 0.5:
+            stats.can_kick = True
+        if "throw" in pool and rng.random() < 0.5:
+            stats.can_throw = max(int(stats.can_throw), rng.randint(1, 2))
 
 
 def make_sparring_bot(kind: str, cfg: RealtimeConfig, seed: int) -> Any:
@@ -114,15 +119,13 @@ def make_sparring_bot(kind: str, cfg: RealtimeConfig, seed: int) -> Any:
         return PlannerBot(cfg.game, seed=seed)
     if kind == "montecarlo":
         return MonteCarloBot(cfg.game, seed=seed, realtime=True)
-    return RandomSafeBot(cfg.game, seed=seed)
+    if kind == "randomsafe":
+        return RandomSafeBot(cfg.game, seed=seed)
+    raise ValueError(f"nieznany przeciwnik sparingowy: {kind}")
 
 
 class EnvSlot:
-    """Jedna gra z automatycznym resetem.
-
-    `mirror=True`: bieżąca sieć steruje obiema stronami i z obu zbieramy dane (świeży self-play, dwa razy
-    więcej próbek z tej samej symulacji). W 1v1 obie strony kończą epizod w tym samym kroku.
-    """
+    """Jedna gra. Sieć steruje jednym miejscem lub obiema stronami w lustrzanym self-play."""
 
     def __init__(self, seed: int, frame_skip: int, league_dir: Path, reward_cfg: RewardConfig, mirror: bool) -> None:
         self.rng = random.Random(seed)
@@ -131,34 +134,32 @@ class EnvSlot:
         self.league_dir = league_dir
         self.mirror = mirror
         self.n_agents = 2 if mirror else 1
-        self.shaper = RewardShaper(reward_cfg)
+        self.outcome_reward = OutcomeReward(reward_cfg)
         self.game: RtGame | None = None
         self.seats: list[int] = []
         self.drivers: list[BotDriver] = []
-        self.policies: dict[int, tuple[NumpyRecurrentPolicy, np.ndarray]] = {}
-        self.teachers: dict[int, BotDriver] = {}
+        self.policies: dict[int, tuple[NumpyRecurrentPolicy, np.ndarray, bool]] = {}
         self.opp_kind = ""
         self.opp_ckpt = ""
         self.ep_len = 0
         self.ep_return = 0.0
 
     def _load_league_policy(self, ctx: EnvContext) -> tuple[NumpyRecurrentPolicy, str] | None:
-        ckpts = sorted(self.league_dir.glob("ckpt_*.npz"))
-        if not ckpts:
+        checkpoints = sorted(self.league_dir.glob("ckpt_*.npz"))
+        if not checkpoints:
             return None
-        weights = [pfsp_weight(*ctx.pfsp.get(c.name, (0.0, 0.0))) for c in ckpts]
-        chosen = self.rng.choices(ckpts, weights=weights, k=1)[0]
+        weights = [pfsp_weight(*ctx.pfsp.get(path.name, (0.0, 0.0))) for path in checkpoints]
+        chosen = self.rng.choices(checkpoints, weights=weights, k=1)[0]
         return NumpyRecurrentPolicy.load(chosen), chosen.name
 
     def reset(self, ctx: EnvContext) -> None:
         rng = self.rng
         seed = rng.randint(TRAIN_SEED_MIN, TRAIN_SEED_MAX)
-        cfg = sample_match_config(rng, ctx.progress)
-        n_pl = 2
-        if not self.mirror and ctx.progress >= 0.50:
-            n_pl = rng.choices((2, 3, 4), weights=(0.65, 0.20, 0.15), k=1)[0]
-        self.game = game = RtGame(cfg, seed=seed, n_players=n_pl)
-        if cfg.powerups and ctx.progress >= 0.10 and rng.random() < 0.25:
+        drill = ctx.combat_drill_prob > 0.0 and rng.random() < ctx.combat_drill_prob
+        cfg = sample_combat_drill_config(rng) if drill else sample_match_config(rng)
+        n_players = 2 if self.mirror else rng.choices((2, 3, 4), weights=PLAYER_WEIGHTS, k=1)[0]
+        self.game = game = RtGame(cfg, seed=seed, n_players=n_players)
+        if cfg.powerups and (drill or ctx.progress >= 0.10) and rng.random() < (0.75 if drill else 0.25):
             random_loadout(rng, game)
 
         self.drivers = []
@@ -167,86 +168,70 @@ class EnvSlot:
         if self.mirror:
             self.seats = [0, 1]
             self.opp_kind = "self"
+            for player in game.state.players:
+                player.kind = "pure_ai"
         else:
-            seat = rng.randrange(n_pl)
+            seat = rng.randrange(n_players)
             self.seats = [seat]
-            early = ctx.progress < 0.15
-            league_prob = 0.35 if early else 0.60
-            bot_weights = (0.35, 0.30, 0.35) if early else (0.45, 0.45, 0.10)
-            for pid in range(n_pl):
+            for player in game.state.players:
+                player.kind = "pure_ai" if player.id == seat else "human"
+            self.opp_kind = ""
+            for pid in range(n_players):
                 if pid == seat:
                     continue
-                league = self._load_league_policy(ctx) if rng.random() < league_prob else None
+                league = self._load_league_policy(ctx) if rng.random() < ctx.league_prob else None
                 if league is not None:
                     policy, name = league
-                    self.policies[pid] = (policy, policy.zero_hidden())
+                    self.policies[pid] = (policy, policy.zero_hidden(), rng.random() < ARGMAX_OPPONENT_PROB)
+                    game.state.players[pid].kind = "pure_ai"
                     self.opp_kind = "league"
-                    self.opp_ckpt = name if n_pl == 2 else ""
-                else:
-                    kind = rng.choices(("planner", "montecarlo", "randomsafe"), weights=bot_weights, k=1)[0]
-                    self.drivers.append(BotDriver(make_sparring_bot(kind, cfg, seed + pid + 1), pid, game,
-                                                  seek_items=cfg.powerups, sync=True))
-                    self.opp_kind = kind
-            if n_pl > 2:
+                    if n_players == 2:
+                        self.opp_ckpt = name
+                    continue
+                kind = rng.choices(("planner", "montecarlo", "randomsafe"),
+                                   weights=SPARRING_WEIGHTS, k=1)[0]
+                game.state.players[pid].kind = kind
+                self.drivers.append(BotDriver(make_sparring_bot(kind, cfg, seed + pid + 1), pid, game,
+                                              seek_items=cfg.powerups, sync=True))
+                self.opp_kind = kind
+            if n_players > 2:
                 self.opp_kind = "ffa"
 
-        self.teachers = {}
-        if ctx.imitate:
-            for s in self.seats:
-                self.teachers[s] = BotDriver(make_sparring_bot("planner", cfg, seed + 100 + s), s, game,
-                                             seek_items=cfg.powerups, sync=True)
-        self.shaper.reset(game, progress=ctx.progress)
+        self.outcome_reward.reset(game)
         self.ep_len = 0
         self.ep_return = 0.0
 
-    def labels(self, ctx: EnvContext) -> list[int]:
-        """Co w bieżącym stanie zrobiłby Planner na każdym z naszych miejsc (-1 = brak podpowiedzi)."""
-        assert self.game is not None
-        if not ctx.imitate:
-            return [-1] * len(self.seats)
-        out = []
-        for s in self.seats:
-            drv = self.teachers.get(s)
-            a = teacher_label(drv, self.game, s) if drv is not None else -1
-            out.append(a if a >= 0 and self.game.legal_action_mask(s)[a] else -1)
-        return out
-
-    def step(self, actions: np.ndarray, ctx: EnvContext) -> tuple[list[float], bool, dict[str, Any] | None, np.ndarray]:
-        """Jedna decyzja (frame_skip kroków 60 Hz). Zwraca nagrody agentów, koniec, statystyki i mapę zagrożeń."""
+    def step(self, actions: np.ndarray) -> tuple[list[float], bool, dict[str, Any] | None]:
         game = self.game
         assert game is not None
-        taken: dict[int, int] = {}
-        for seat, act in zip(self.seats, actions):
-            taken[seat] = int(act)
-        for pid, (policy, hidden) in list(self.policies.items()):
+        taken = {seat: int(act) for seat, act in zip(self.seats, actions)}
+        for pid, (policy, hidden, argmax) in list(self.policies.items()):
             if not game.state.players[pid].alive:
                 continue
-            sp, sc, mask = extract_observation_v2(game, pid)
-            act, hidden, _ = policy.act(sp, sc, hidden, mask, deterministic=False, rng=self.np_rng)
-            self.policies[pid] = (policy, hidden)
-            taken[pid] = act
-        for pid, act in taken.items():
-            apply_action(game, pid, act)
+            sp, sc = extract_observation_v2(game, pid)
+            action, hidden, _ = policy.act(sp, sc, hidden, deterministic=argmax, rng=self.np_rng)
+            self.policies[pid] = (policy, hidden, argmax)
+            taken[pid] = action
+        for pid, action in taken.items():
+            apply_action(game, pid, action)
 
         events: list[dict[str, Any]] = []
         for _ in range(self.frame_skip):
             if game.done:
                 break
-            for drv in self.drivers:
-                drv.update(game)
+            for driver in self.drivers:
+                driver.update(game)
             events.extend(game.step())
 
-        rewards, diag = self.shaper.compute(game, taken, events, progress=ctx.progress)
-        out = [float(rewards[s]) for s in self.seats]
+        rewards = self.outcome_reward.compute(game, events)
+        out = [float(rewards[seat]) for seat in self.seats]
         self.ep_len += 1
         self.ep_return += out[0]
-
-        # Koniec czasu też jest prawdziwą terminacją: ma własną nagrodę, a sieć widzi pozostały czas.
         done = bool(game.done or not game.state.players[self.seats[0]].alive)
         info = None
         if done:
             me = self.seats[0]
-            tr = self.shaper.trackers[me]
+            tracker = self.outcome_reward.trackers[me]
             won = game.winner == me
             info = {
                 "kind": self.opp_kind,
@@ -254,18 +239,14 @@ class EnvSlot:
                 "ret": self.ep_return,
                 "len": self.ep_len,
                 "won": int(won),
-                "active_win": int(won and (tr.real_bombs + tr.real_kicks + tr.real_throws) > 0),
+                "active_win": int(won and (tracker.real_bombs + tracker.real_kicks + tracker.real_throws) > 0),
                 "draw": int(game.winner == -1),
-                "self_kill": int(tr.self_killed),
-                "bombs": tr.real_bombs,
-                "kicks_throws": tr.real_kicks + tr.real_throws,
-                "uniq_cells": len(tr.unique_cells),
-                "shaping_share": float(diag["shaping_share"][me]),
+                "self_kill": int(tracker.self_killed),
+                "bombs": tracker.real_bombs,
+                "kicks_throws": tracker.real_kicks + tracker.real_throws,
+                "uniq_cells": len(tracker.unique_cells),
             }
-        return out, done, info, diag["threat_map"]
-
-
-# --- procesy środowisk ---
+        return out, done, info
 
 
 def _view(raw: Any, name: str, n_agents: int) -> np.ndarray:
@@ -276,19 +257,15 @@ def _view(raw: Any, name: str, n_agents: int) -> np.ndarray:
 def _worker_main(conn: Any, raws: dict[str, Any], n_total: int, first_row: int, slot_args: list[tuple]) -> None:
     try:
         views = {name: _view(raw, name, n_total) for name, raw in raws.items()}
-        slots = [EnvSlot(*a) for a in slot_args]
+        slots = [EnvSlot(*args) for args in slot_args]
         ctx = EnvContext()
 
-        def write_obs(slot: EnvSlot, row: int, threat: np.ndarray | None) -> None:
+        def write_obs(slot: EnvSlot, row: int) -> None:
             assert slot.game is not None
-            aux = threat if threat is not None else compute_aux_threat_targets(slot.game)
-            for k, seat in enumerate(slot.seats):
-                sp, sc, mask = extract_observation_v2(slot.game, seat)
-                views["sp"][row + k] = sp
-                views["sc"][row + k] = sc
-                views["mask"][row + k] = mask
-                views["aux"][row + k] = aux
-            views["lab"][row : row + slot.n_agents] = slot.labels(ctx)
+            for offset, seat in enumerate(slot.seats):
+                sp, sc = extract_observation_v2(slot.game, seat)
+                views["sp"][row + offset] = sp
+                views["sc"][row + offset] = sc
 
         while True:
             cmd, payload = conn.recv()
@@ -300,20 +277,18 @@ def _worker_main(conn: Any, raws: dict[str, Any], n_total: int, first_row: int, 
             infos: list[dict[str, Any]] = []
             row = first_row
             for slot in slots:
-                threat = None
                 if cmd == "reset":
                     slot.reset(ctx)
                     done = False
                 else:
-                    rews, done, info, threat = slot.step(views["act"][row : row + slot.n_agents], ctx)
-                    views["rew"][row : row + slot.n_agents] = rews
+                    rewards, done, info = slot.step(views["act"][row : row + slot.n_agents])
+                    views["rew"][row : row + slot.n_agents] = rewards
                     if done:
                         assert info is not None
                         infos.append(info)
                         slot.reset(ctx)
-                        threat = None
                 views["done"][row : row + slot.n_agents] = done
-                write_obs(slot, row, threat)
+                write_obs(slot, row)
                 row += slot.n_agents
             conn.send(("ok", infos))
     except (KeyboardInterrupt, EOFError, BrokenPipeError):
@@ -323,7 +298,7 @@ def _worker_main(conn: Any, raws: dict[str, Any], n_total: int, first_row: int, 
 
 
 class VecRealtimeEnv:
-    """W procesów x E gier. `mirror_per_worker` gier w każdym procesie to self-play zbierający obie strony."""
+    """Wieloprocesowe środowisko realtime PPO z pamięcią współdzieloną."""
 
     def __init__(self, workers: int, envs_per_worker: int, mirror_per_worker: int, frame_skip: int, seed: int,
                  league_dir: Path, reward_cfg: RewardConfig) -> None:
@@ -339,32 +314,33 @@ class VecRealtimeEnv:
         self.views = {name: _view(raw, name, self.n_agents) for name, raw in raws.items()}
         self.conns: list[Any] = []
         self.procs: list[Any] = []
-        for w in range(workers):
+        for worker in range(workers):
             slot_args = [
-                (seed * 1_000_003 + w * 1009 + e * 37, frame_skip, league_dir, reward_cfg, e < mirror_per_worker)
-                for e in range(envs_per_worker)
+                (seed * 1_000_003 + worker * 1009 + env_idx * 37, frame_skip, league_dir, reward_cfg,
+                 env_idx < mirror_per_worker)
+                for env_idx in range(envs_per_worker)
             ]
             parent, child = ctx.Pipe()
-            proc = ctx.Process(target=_worker_main, args=(child, raws, self.n_agents, w * per_worker, slot_args),
-                               daemon=True)
+            proc = ctx.Process(target=_worker_main,
+                               args=(child, raws, self.n_agents, worker * per_worker, slot_args), daemon=True)
             proc.start()
             child.close()
             self.conns.append(parent)
             self.procs.append(proc)
 
     def _broadcast(self, cmd: str, payload: Any = None) -> None:
-        for c in self.conns:
-            c.send((cmd, payload))
+        for conn in self.conns:
+            conn.send((cmd, payload))
 
     def _gather(self) -> list[dict[str, Any]]:
         infos: list[dict[str, Any]] = []
-        for w, c in enumerate(self.conns):
+        for worker, conn in enumerate(self.conns):
             try:
-                status, payload = c.recv()
-            except EOFError as e:
-                raise RuntimeError(f"worker {w} zakończył się nieoczekiwanie (brak RAM?)") from e
+                status, payload = conn.recv()
+            except EOFError as exc:
+                raise RuntimeError(f"worker {worker} zakończył się nieoczekiwanie (brak RAM?)") from exc
             if status != "ok":
-                raise RuntimeError(f"błąd w workerze {w}:\n{payload}")
+                raise RuntimeError(f"błąd w workerze {worker}:\n{payload}")
             infos.extend(payload)
         return infos
 
@@ -376,177 +352,18 @@ class VecRealtimeEnv:
         self._gather()
 
     def step(self, actions: np.ndarray) -> list[dict[str, Any]]:
-        """Po powrocie `views` zawierają nowe obserwacje, nagrody i flagi końca (ważne do następnego kroku)."""
         self.views["act"][:] = actions
         self._broadcast("step")
         return self._gather()
 
     def close(self) -> None:
-        for c in self.conns:
+        for conn in self.conns:
             try:
-                c.send(("close", None))
-                c.close()
+                conn.send(("close", None))
+                conn.close()
             except (OSError, BrokenPipeError):
                 pass
-        for p in self.procs:
-            p.join(timeout=2.0)
-            if p.is_alive():
-                p.terminate()
-
-
-# --- demonstracje (Behavior Cloning) ---
-
-
-def _window_label(dir_votes: dict[int, int], bomb: bool, throw: bool) -> int:
-    """Etykieta decyzji 15 Hz z kilku kroków sterownika 60 Hz (ruch = najczęstszy kierunek w oknie)."""
-    if throw:
-        return 6
-    if bomb:
-        return 5
-    return max(dir_votes, key=lambda k: dir_votes[k]) if dir_votes else 0
-
-
-def _pack_episode(r: dict[str, list], gamma: float) -> dict[str, np.ndarray]:
-    ret = np.zeros(len(r["act"]), dtype=np.float32)
-    acc = 0.0
-    for t in range(len(ret) - 1, -1, -1):
-        acc = float(r["rew"][t]) + gamma * acc
-        ret[t] = acc
-    # Akcję spoza maski zastępuje STAY; jej waga wynosi 0, więc nie wpływa na politykę
-    act = np.asarray([a if m[a] else 0 for a, m in zip(r["act"], r["mask"])], dtype=np.int64)
-    return {"sp": np.stack(r["sp"]), "sc": np.stack(r["sc"]), "mask": np.stack(r["mask"]), "aux": np.stack(r["aux"]),
-            "act": act, "w": np.asarray(r["w"], dtype=np.float32), "ret": ret}
-
-
-def _append_row(r: dict[str, list], obs: tuple[np.ndarray, np.ndarray, np.ndarray], threat: np.ndarray, label: int,
-                reward: float) -> None:
-    sp, sc, mask = obs
-    r["sp"].append(sp.astype(np.float16))
-    r["sc"].append(sc)
-    r["mask"].append(mask)
-    r["aux"].append(threat.astype(np.float16))
-    r["act"].append(label)
-    r["w"].append(1.0 if mask[label] else 0.0)
-    r["rew"].append(reward)
-
-
-def teacher_label(drv: BotDriver, game: RtGame, pid: int) -> int:
-    """Co zrobiłby nauczyciel w tym stanie. Sterowanie gracza zostaje nietknięte (steruje nim ktoś inny).
-
-    Ten sam sterownik jest pytany przez całą grę: zachowany plan daje etykiety równie bezpieczne jak decyzje
-    od zera, a zawraca trzy razy rzadziej (pomiar na 240 grach).
-    """
-    ctl = game.controls[pid]
-    saved = (list(ctl.dirs), list(ctl.bombs), list(ctl.throws), ctl.stop_at)
-    ctl.bombs, ctl.throws = [], []
-    drv.update(game)
-    label = _window_label({(DIR4.index(ctl.dirs[-1]) + 1 if ctl.dirs else 0): 1}, bool(ctl.bombs), bool(ctl.throws))
-    ctl.dirs, ctl.bombs, ctl.throws, ctl.stop_at = saved
-    return label
-
-
-def collect_dagger_game(payload: tuple[int, int, RewardConfig, str, float]) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    """DAgger: gra uczeń, a nauczyciel podpisuje odwiedzone stany (także te po błędach ucznia).
-
-    `beta` to udział sekundowych odcinków, w których steruje nauczyciel; beta=0 mierzy samego ucznia.
-    """
-    seed, frame_skip, reward_cfg, student_path, beta = payload
-    rng = random.Random(seed)
-    np_rng = np.random.default_rng(seed)
-    cfg = sample_match_config(rng, rng.choice((0.0, 0.3, 0.8)))
-    game = RtGame(cfg, seed=TRAIN_SEED_MIN + seed, n_players=2)
-    if cfg.powerups and rng.random() < 0.35:
-        random_loadout(rng, game)
-    me = rng.randrange(2)
-    kind = "planner" if rng.random() < 0.6 else "montecarlo"
-    rival = BotDriver(make_sparring_bot(kind, cfg, seed), 1 - me, game, seek_items=cfg.powerups, sync=True)
-    teacher = BotDriver(make_sparring_bot("planner", cfg, seed + 1), me, game, seek_items=cfg.powerups, sync=True)
-    student = NumpyRecurrentPolicy.load(student_path)
-    hidden = student.zero_hidden()
-    shaper = RewardShaper(reward_cfg)
-    shaper.reset(game, progress=0.0)
-    threat = compute_aux_threat_targets(game)
-    row: dict[str, list] = {k: [] for k in ("sp", "sc", "mask", "aux", "act", "w", "rew")}
-    segment = max(1, round(cfg.hz / frame_skip))
-    step = 0
-    teacher_drives = False
-    while not game.done:
-        if step % segment == 0:
-            teacher_drives = rng.random() < beta
-        obs = extract_observation_v2(game, me)
-        act, hidden, _ = student.act(*obs[:2], hidden, obs[2], deterministic=False, rng=np_rng)
-        label = teacher_label(teacher, game, me)
-        if teacher_drives:
-            act = label
-        apply_action(game, me, act)
-        events: list[dict[str, Any]] = []
-        for _ in range(frame_skip):
-            if game.done:
-                break
-            rival.update(game)
-            events.extend(game.step())
-        rewards, diag = shaper.compute(game, {me: act}, events, progress=0.0)
-        _append_row(row, obs, threat, label, rewards[me])
-        threat = diag["threat_map"]
-        step += 1
-    tr = shaper.trackers[me]
-    info = {"beta": beta, "self_kill": int(tr.self_killed), "bombs": tr.real_bombs, "seconds": game.state.time}
-    return _pack_episode(row, reward_cfg.gamma), info
-
-
-def collect_demo_game(payload: tuple[int, int, RewardConfig]) -> list[dict[str, np.ndarray]]:
-    """Jedna gra botów. Zwraca epizod dla każdego miejsca: obserwacje, akcje, zwroty i wagi naśladowania.
-
-    Krytyk uczy się na wszystkich krokach. Polityka pomija kroki tuż przed samobójstwem nauczyciela
-    (Planner i MonteCarlo w realtime też wysadzają same siebie) i akcje spoza maski.
-    """
-    seed, frame_skip, reward_cfg = payload
-    rng = random.Random(seed)
-    cfg = sample_match_config(rng, rng.choice((0.0, 0.3, 0.8)))
-    n_pl = rng.choices((2, 3, 4), weights=(0.80, 0.12, 0.08), k=1)[0]
-    game = RtGame(cfg, seed=TRAIN_SEED_MIN + seed, n_players=n_pl)
-    if cfg.powerups and rng.random() < 0.35:
-        random_loadout(rng, game)
-    drivers = []
-    for pid in range(n_pl):
-        kind = "planner" if rng.random() < 0.6 else "montecarlo"
-        drivers.append(BotDriver(make_sparring_bot(kind, cfg, seed + pid), pid, game,
-                                 seek_items=cfg.powerups, sync=True))
-    shaper = RewardShaper(reward_cfg)
-    shaper.reset(game, progress=0.0)
-    threat = compute_aux_threat_targets(game)
-    rows: list[dict[str, list]] = [{k: [] for k in ("sp", "sc", "mask", "aux", "act", "w", "rew")} for _ in range(n_pl)]
-
-    while not game.done:
-        alive = [p.id for p in game.state.players if p.alive]
-        obs = {pid: extract_observation_v2(game, pid) for pid in alive}
-        votes: dict[int, dict[int, int]] = {pid: {} for pid in alive}
-        bombs = dict.fromkeys(alive, False)
-        throws = dict.fromkeys(alive, False)
-        events: list[dict[str, Any]] = []
-        for _ in range(frame_skip):
-            if game.done:
-                break
-            for drv in drivers:
-                drv.update(game)
-            for pid in alive:
-                ctl = game.controls[pid]
-                bombs[pid] |= bool(ctl.bombs)
-                throws[pid] |= bool(ctl.throws)
-                a = DIR4.index(ctl.dirs[-1]) + 1 if ctl.dirs else 0
-                votes[pid][a] = votes[pid].get(a, 0) + 1
-            events.extend(game.step())
-        labels = {pid: _window_label(votes[pid], bombs[pid], throws[pid]) for pid in alive}
-        rewards, diag = shaper.compute(game, labels, events, progress=0.0)
-        for pid in alive:
-            _append_row(rows[pid], obs[pid], threat, labels[pid], rewards[pid])
-        threat = diag["threat_map"]
-
-    cut = int(round(SELF_KILL_CUT_S * cfg.hz / frame_skip))
-    episodes = []
-    for pid, r in enumerate(rows):
-        ep = _pack_episode(r, reward_cfg.gamma)
-        if shaper.trackers[pid].self_killed:
-            ep["w"][-cut:] = 0.0
-        episodes.append(ep)
-    return episodes
+        for proc in self.procs:
+            proc.join(timeout=2.0)
+            if proc.is_alive():
+                proc.terminate()

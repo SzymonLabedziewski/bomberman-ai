@@ -696,8 +696,8 @@ def _cost(task: dict[str, Any]) -> float:
     for s in specs:
         if s["name"] == "montecarlo":
             p = s["params"]
-            cost += p.get("rollouts", 30) * p.get("depth", 8)
-        elif s["name"] in ("planner", "qlearner"):
+            cost += p.get("rollouts", 64) * p.get("depth", 8)
+        elif s["name"] == "planner":
             cost += 15.0
     if task.get("physics"):
         cost *= 1.8

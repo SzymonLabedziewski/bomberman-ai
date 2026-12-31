@@ -82,31 +82,42 @@ class RealtimeMatch:
     # --- debug (nakładki i panel) ---
 
     def _light_debug(self, drivers: list[Any]) -> dict[str, Any]:
-        payload: dict[str, Any] = {"danger": dict(self._last_danger) if self.overlays["danger"] else {},
-                                   "plans": {}, "values": {}, "modes": {}, "families": {},
-                                   "compute": {}, "rationales": {}}
+        show_plans = bool(self.overlays["plans"])
+        payload: dict[str, Any] = {
+            "danger": dict(self._last_danger) if self.overlays["danger"] else {},
+            "plans": {}, "values": {}, "modes": {}, "families": {},
+            "actions": {}, "compute": {}, "rationales": {},
+        }
         for pid, drv in enumerate(drivers):
             if drv is None:
                 continue
             info = drv.debug
             key = str(pid)
-            for src, target in (("plan", "plans"), ("values", "values"), ("mode", "modes"),
+            for src, target in (("values", "values"), ("mode", "modes"),
                                 ("family", "families"), ("compute", "compute"), ("rationale", "rationales")):
                 if src in info:
                     payload[target][key] = info[src]
+            if show_plans and "plan" in info:
+                payload["plans"][key] = info["plan"]
+            if "action_name" in info:
+                payload["actions"][key] = str(info["action_name"])
+            elif "action" in info:
+                payload["actions"][key] = str(info["action"])
+            elif hasattr(drv, "last_action"):
+                payload["actions"][key] = drv.last_action.name
         return payload
 
-    def _compute_danger(self, game: RtGame) -> dict[str, int]:
-        state = discrete_state(game)
+    @staticmethod
+    def _compute_danger_from_state(state: Any, game_cfg: Any) -> dict[str, int]:
         if not (state.bombs or state.flames):
             return {}
         w = state.width
-        timeline = predict(state, default_horizon(game.game_cfg), game.game_cfg)
+        timeline = predict(state, default_horizon(game_cfg), game_cfg)
         return {f"{c % w},{c // w}": t for c, t in sorted(danger_ticks(timeline).items())}
 
-    async def _danger_job(self, game: RtGame) -> None:
+    async def _danger_job(self, snap_state: Any, game_cfg: Any) -> None:
         try:
-            self._last_danger = await asyncio.to_thread(self._compute_danger, game)
+            self._last_danger = await asyncio.to_thread(self._compute_danger_from_state, snap_state, game_cfg)
             self.debug_dirty = True
         except Exception:
             pass
@@ -125,6 +136,8 @@ class RealtimeMatch:
                 if error:
                     raise ValueError(error)
             game = RtGame(cfg, seed, custom_grid, msg.get("custom_floor") or None, n_players=n)
+            for player, kind in zip(game.state.players, self.names):
+                player.kind = kind
         except ValueError as e:
             await self.send({"type": "error", "message": str(e)})
             return
@@ -180,12 +193,14 @@ class RealtimeMatch:
                 if stepped >= MAX_CATCHUP:
                     t_next = time.perf_counter()
                 since_debug += stepped
-                if since_debug >= 12 and any(drivers):
+                if since_debug >= 6:
                     since_debug = 0
                     self.debug = self._light_debug(drivers)
                     self.debug_dirty = True
                     if self.overlays["danger"] and (self._danger_task is None or self._danger_task.done()):
-                        self._danger_task = asyncio.create_task(self._danger_job(game))
+                        # Migawka w głównym wątku (usuwa data race z mutacją game.state w pętli 60 Hz)
+                        snap_state = discrete_state(game)
+                        self._danger_task = asyncio.create_task(self._danger_job(snap_state, game.game_cfg))
                 if stepped and (since_send >= send_every or game.done):
                     boxes = [[e["x"], e["y"], "."] for e in events_acc if e["type"] == "box"]
                     if boxes:

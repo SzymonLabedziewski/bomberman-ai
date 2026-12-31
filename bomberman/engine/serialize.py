@@ -30,6 +30,7 @@ def state_to_dict(state: GameState, events: list[Event] | None = None,
         "players": [
             {"id": p.id, "x": _r(p.x), "y": _r(p.y), "vx": _r(p.vx), "vy": _r(p.vy),
              "alive": p.alive, "stunned": p.stunned,
+             "kind": p.kind,
              "name": names[p.id] if names else f"Gracz {p.id + 1}"}
             for p in state.players
         ],
@@ -55,7 +56,8 @@ def state_from_dict(d: dict[str, Any]) -> GameState:
     """Odtwarza stan z wiadomości `state` (bez historii przyczyn ognia)."""
     w, h = d["width"], d["height"]
     grid = [_CODES[ch] for row in d["grid"] for ch in row]
-    players = [Player(p["id"], p["x"], p["y"], p["vx"], p["vy"], p["alive"]) for p in d["players"]]
+    players = [Player(p["id"], p["x"], p["y"], p["vx"], p["vy"], p["alive"],
+                      kind=str(p.get("kind", "human"))) for p in d["players"]]
     bombs = [Bomb(b["id"], b["owner"], b["x"], b["y"], b["timer"], b["radius"], b["vx"], b["vy"])
              for b in d["bombs"]]
     for b in bombs:

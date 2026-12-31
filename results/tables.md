@@ -1,3 +1,5 @@
+> **Archiwum benchmarków.** Tabele niżej zawierają starsze wersje, w tym Q-Learning, które nie należą do aktualnego zestawu pięciu botów. Porównuj je wyłącznie jako wyniki historyczne.
+
 # Wyniki eksperymentów i analiza zasobów
 
 ## E1 (bez fizyki (bez przeszkód)): wyniki par (z perspektywy pierwszego bota w nazwie pary)

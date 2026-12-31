@@ -220,6 +220,8 @@ class Session:
             state = from_layout(custom_grid, cfg=cfg, seed=seed, populate_boxes=True, n_players=n)
         else:
             state = new_game(cfg, seed, n_players=n)
+        for player, name in zip(state.players, names):
+            player.kind = name
 
         # Natychmiast wyślij klatkę 0 z planszą, aby UI w Godocie pokazało grę w 0 ms bez czekania na AI
         initial_debug = {
@@ -259,8 +261,7 @@ class Session:
                 actions, debug = await asyncio.to_thread(decide)
                 frame = state_to_dict(state, events, debug, labels)
                 frames.append(frame)
-                if state.tick > 0:
-                    await self.send(frame)
+                await self.send(frame)
                 await self.wait_tick(t0)
                 final = [a if a is not None else self.inputs[pid].take() for pid, a in enumerate(actions)]
                 events = step(state, final, cfg)
@@ -369,12 +370,12 @@ def _warmup_sync() -> None:
         st = new_game(cfg, 1)
         from pathlib import Path
         npz = Path("models/rt_pure_ai/pure_ai_rt.npz")
-        names = ["planner", "randomsafe", "montecarlo", "qlearner"] + (["pure_ai"] if npz.exists() else [])
+        names = ["random", "randomsafe", "planner", "montecarlo"] + (["pure_ai"] if npz.exists() else [])
         for name in names:
             b = make_bots(["human", name], cfg, 1)[1]
             if b is not None:
                 b.act(st, 1)
-        b_phys = make_bots(["human", "qlearner"], cfg_phys, 1)[1]
+        b_phys = make_bots(["human", "planner"], cfg_phys, 1)[1]
         if b_phys is not None:
             b_phys.act(st, 1)
         from bomberman.realtime.bots import discrete_state

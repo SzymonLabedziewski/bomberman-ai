@@ -1,671 +1,322 @@
-"""Bot B: wybór akcji na podstawie symulacji dalszej gry (Monte Carlo).
+"""Bot Monte Carlo oparty wyłącznie na losowych przebiegach silnika.
 
-Dla każdej dozwolonej akcji bot rozgrywa K symulacji o głębokości D ticków tą samą funkcją
-`step()`, której używa gra. W pierwszym ticku wykonuje badaną akcję, a potem gracze grają
-zorientowaną na cele polityką symulacji: omijają strefy zagrożeń (_hot_cells), kontekstowo stawiają
-bomby przy skrzyniach i wrogach, wykorzystują kopanie (has_kick) oraz kierują się w stronę celów
-i nagród (state.items).
+Każda legalna akcja jest oceniana przez losowe kontynuacje gry. Próby używają
+tych samych reguł `step()` co zwykły mecz. Bot nie wyznacza ścieżek, nie
+przewiduje zagrożeń osobnym modułem i nie korzysta z Plannera.
 
-Stan końcowy i trajektoria rolloutu są oceniane wielokryterialną funkcją uwzględniającą przeżywalność,
-aktywne zagrożenie przeciwnika w linii wzroku (trajectory threat bonus), zniszczenie przeszkód,
-postęp w stronę rywala oraz adaptację do podłoży (lód, piasek).
-Akcje są oceniane na tych samych ziarnach losowych (common random numbers).
+Stały budżet symulacji ogranicza zużycie CPU i energii. Wartość `rollouts`
+oznacza łączną liczbę przebiegów na decyzję, dzieloną adaptacyjnie między
+akcje korzenia metodą UCB1.
 """
 
 from __future__ import annotations
 
-from collections import deque
-import random
+import math
+from typing import Any
 
 from bomberman.ai.base import BaseBot
-from bomberman.ai.danger import default_horizon, has_escape, in_danger, predict
-from bomberman.ai.features import attack_cells, box_neighbours
-from bomberman.ai.opponents import alive_opponents, primary_opponent
 from bomberman.ai.telemetry import set_debug
 from bomberman.config import GameConfig
-from bomberman.engine.rules import bomb_at, legal_actions, step
-from bomberman.engine.state import BOX, DIRECTIONS, EMPTY, MOVES, WALL, Action, Cell, GameState
+from bomberman.engine.rules import legal_actions, step
+from bomberman.engine.state import Action, BOX, GameState
 
-POLICY_LOOKAHEAD = 2
-
-
-def _mc_terrain(state: GameState, cell: Cell) -> str:
-    floor = getattr(state, "floor", None)
-    if floor is not None and 0 <= cell < len(floor):
-        return floor[cell]
-    return "g"
-
-
-def _root_distance_map(state: GameState, targets: set[Cell]) -> dict[Cell, int]:
-    """Wielozródłowy BFS po polach EMPTY z deterministyczną kolejką."""
-    w = state.width
-    dist: dict[Cell, int] = {}
-    queue = deque()
-    for t in sorted(targets):
-        if 0 <= t < len(state.grid) and state.grid[t] == EMPTY:
-            dist[t] = 0
-            queue.append(t)
-    while queue:
-        c = queue.popleft()
-        d = dist[c]
-        for delta in (-w, w, -1, 1):
-            n = c + delta
-            if 0 <= n < len(state.grid) and n not in dist:
-                if state.grid[n] == EMPTY:
-                    dist[n] = d + 1
-                    queue.append(n)
-    return dist
-
-
-def is_bomb_tactical(state: GameState, me: int, cfg: GameConfig) -> bool:
-    """Sprawdza, czy postawienie bomby w tym miejscu ma sens taktyczny:
-    - zniszczy co najmniej jedną skrzynię w zasięgu ognia,
-    - obejmie żywego przeciwnika w linii ognia (niezasłoniętego ścianą/skrzynią) lub przeciwnik jest tuż obok,
-    - lub gracz ma kick i może kopnąć bombę w stronę przeciwnika.
-    """
-    p = state.players[me]
-    here = state.player_cell(me)
-    w = state.width
-    rad = p.effective_bomb_radius(cfg)
-    grid = state.grid
-    opps = [o for o in state.players if o.id != me and o.alive]
-    opp_cells = {state.player_cell(o.id) for o in opps}
-
-    # Bezpośrednia bliskość przeciwnika (Manhattan <= 1)
-    hx, hy = here % w, here // w
-    for oc in sorted(opp_cells):
-        if abs(oc % w - hx) + abs(oc // w - hy) <= 1:
-            return True
-
-    # Sprawdzenie 4 kierunków kardynalnych dla rażenia skrzyń lub przeciwników
-    for delta in (-w, w, -1, 1):
-        c = here
-        for _ in range(rad):
-            c += delta
-            if not (0 <= c < len(grid)):
-                break
-            cell_val = grid[c]
-            if cell_val == WALL:
-                break
-            if cell_val == BOX:
-                return True
-            if c in opp_cells:
-                return True
-
-    # Jeśli gracz ma kopanie, sprawdzamy czy w wolnym korytarzu w linii prostej jest przeciwnik
-    if p.has_kick(cfg):
-        for delta in (-w, w, -1, 1):
-            c = here + delta
-            while 0 <= c < len(grid):
-                cell_val = grid[c]
-                if cell_val != EMPTY:
-                    break
-                if c in opp_cells:
-                    return True
-                c += delta
-
-    return False
-
-
-def compute_mc_targets(state: GameState, me: int, cfg: GameConfig) -> tuple[set[Cell], dict[Cell, int]]:
-    """Wyznacza cele osiągalne i graniczne dla gracza:
-    - Jeśli korytarz do wroga jest otwarty: komórki ataku wokół rywala i jego bezpośrednie sąsiedztwo.
-    - Jeśli droga jest zablokowana skrzyniami: skrzynie graniczne na styku z obszarem gracza,
-      posortowane tak, by przebijać się w kierunku rywala.
-    - Osiągalne power-upy ze state.items.
-    """
-    p = state.players[me]
-    here = state.player_cell(me)
-    w = state.width
-    grid = state.grid
-
-    # Wyznacz osiągalne pola przez EMPTY z aktualnej pozycji (flood-fill)
-    reachable: set[Cell] = set()
-    q = deque([here])
-    reachable.add(here)
-    while q:
-        curr = q.popleft()
-        for delta in (-w, w, -1, 1):
-            n = curr + delta
-            if 0 <= n < len(grid) and n not in reachable and grid[n] == EMPTY:
-                reachable.add(n)
-                q.append(n)
-
-    targets: set[Cell] = set()
-    opp = primary_opponent(state, me)
-    rad = p.effective_bomb_radius(cfg)
-
-    # 1. Sprawdź, czy którykolwiek żywy przeciwnik lub jego strefa ataku jest w zasięgu korytarzy gracza
-    opps = alive_opponents(state, me)
-    for o in opps:
-        opp_c = state.player_cell(o.id)
-        atk = attack_cells(state, opp_c, rad)
-        opp_reachable = opp_c in reachable or any(c in reachable for c in atk)
-        if opp_reachable:
-            for c in atk:
-                if c in reachable:
-                    targets.add(c)
-            for delta in (-w, w, -1, 1):
-                adj = opp_c + delta
-                if adj in reachable:
-                    targets.add(adj)
-
-    # 2. Jeśli przeciwnicy zablokowani lub brak celów ataku, szukaj skrzyń na granicy reachable
-    if not targets:
-        boxes = [i for i, v in enumerate(grid) if v == BOX]
-        frontier_boxes = [b for b in boxes if any(b + delta in reachable for delta in (-w, w, -1, 1))]
-        if frontier_boxes:
-            if opps:
-                def _min_dist_to_opps(b_cell: Cell) -> int:
-                    bx, by = b_cell % w, b_cell // w
-                    return min(abs(bx - state.player_cell(o.id) % w) + abs(by - state.player_cell(o.id) // w) for o in opps)
-                frontier_boxes.sort(key=_min_dist_to_opps)
-            for b in frontier_boxes[:4]:
-                for delta in (-w, w, -1, 1):
-                    adj = b + delta
-                    if adj in reachable:
-                        targets.add(adj)
-
-    # 3. Dodaj osiągalne, bezpieczne itemy
-    items = getattr(state, "items", None)
-    if items:
-        for it in items:
-            it_c = getattr(it, "y", 0) * w + getattr(it, "x", 0) if hasattr(it, "x") else int(it)
-            if it_c in reachable and it_c not in state.flames:
-                targets.add(it_c)
-
-    if not targets:
-        targets.add(here)
-
-    target_dist = _root_distance_map(state, targets)
-    return targets, target_dist
-
-
-_ACTION_PRIORITY = {
-    Action.BOMB: 0,
-    Action.UP: 1,
-    Action.DOWN: 2,
-    Action.LEFT: 3,
-    Action.RIGHT: 4,
-    Action.STAY: 5,
-}
+MAX_ROLLOUTS = 128
+MAX_DEPTH = 12
+RT_MAX_STEP_BUDGET = 192
+RT_MIN_STEP_BUDGET = 64
 
 
 class MonteCarloBot(BaseBot):
+    """Losowe rollouty z ograniczoną adaptacyjną alokacją próbek."""
+
     name = "montecarlo"
+    handles_items = True
 
-    def __init__(self, cfg: GameConfig, seed: int = 0, rollouts: int = 30, depth: int = 8,
-                 bomb_prob: float = 0.1, *, realtime: bool = False) -> None:
+    def __init__(self, cfg: GameConfig, seed: int = 0, rollouts: int = 64, depth: int = 8,
+                 *, realtime: bool = False) -> None:
         super().__init__(cfg, seed)
-        if rollouts < 1 or depth < 1:
-            raise ValueError("rollouts i depth muszą być dodatnie")
-        self.rollouts = rollouts
-        self.depth = depth
-        self.bomb_prob = bomb_prob
-        self.realtime = realtime
-        self._default_budget = (rollouts == 30 and depth == 8)
-        self._history: deque[Cell] = deque(maxlen=8)
-        self._wait_count: int = 0
-        self._last_action: Action = Action.STAY
-        self._last_cell: Cell | None = None
-        self._same_cell_count: int = 0
+        if not 1 <= rollouts <= MAX_ROLLOUTS or not 1 <= depth <= MAX_DEPTH:
+            raise ValueError(f"rollouts musi być 1–{MAX_ROLLOUTS}, depth 1–{MAX_DEPTH}")
+        self.rollouts = int(rollouts)
+        self.depth = int(depth)
+        self.realtime = bool(realtime)
+        self._throw_eval_cache_key: tuple | None = None
+        self._throw_eval_cache_time = -math.inf
+        self._throw_eval_cache_result = False
 
-    def _effective_budget(self, state: GameState, n_legal: int) -> tuple[int, int]:
-        """Dobiera (rollouts, depth) do trybu gry i rozmiaru mapy, by nie przeciążać CPU/RAM."""
-        is_rt = self.realtime or (getattr(state, "floor", None) is not None)
-        area = state.width * state.height
-        if is_rt:
-            eff_depth = min(self.depth, 4 if area >= 140 else 5)
-            max_ops = max(48, int(13500 / max(49, area)))
-            eff_rollouts = max(3, min(self.rollouts, max_ops // max(1, n_legal * eff_depth)))
-            return eff_rollouts, eff_depth
-        if self._default_budget and area >= 140:
-            eff_depth = min(self.depth, 6)
-            max_ops = max(120, int(27000 / max(81, area)))
-            eff_rollouts = max(4, min(self.rollouts, max_ops // max(1, n_legal * eff_depth)))
-            return eff_rollouts, eff_depth
-        return self.rollouts, self.depth
+    def _step(self, state: GameState, me: int, actions: list[Action]) -> None:
+        cfg = self.cfg
+        if state.rt is not None:
+            from bomberman.ai.danger import rt_effective_cfg
+            floor = state.floor
+            cell = state.player_cell(me)
+            terrain = floor[cell] if floor is not None and 0 <= cell < len(floor) else "g"
+            cfg = rt_effective_cfg(cfg, state, terrain)
+        old_ids = {b.id for b in state.bombs}
+        boxes_before = (
+            {cell for cell, value in enumerate(state.grid) if value == BOX}
+            if state.rt and state.rt.get("powerups_enabled") else set()
+        )
+        step(state, actions, cfg, record=False)
+        if state.rt:
+            fuse = int(state.rt.get("new_bomb_fuse", 0))
+            if fuse > 0:
+                for bomb in state.bombs:
+                    if bomb.id not in old_ids:
+                        bomb.timer = min(bomb.timer, fuse)
+        if state.rt and state.rt.get("powerups_enabled"):
+            self._spawn_sampled_items(state, boxes_before)
+        self._advance_items(state)
+
+    def _spawn_sampled_items(self, state: GameState, boxes_before: set[int]) -> None:
+        """Losuje ulepszenia dopiero po zniszczeniu skrzyni, według jawnych ustawień meczu."""
+        rt = state.rt or {}
+        kinds = tuple(str(kind) for kind in (rt.get("powerup_kinds") or ()))
+        rate = float(rt.get("powerup_rate", 0.0))
+        if not kinds or rate <= 0.0:
+            return
+        broken = sorted(cell for cell in boxes_before if state.grid[cell] != BOX)
+        if not broken:
+            return
+        from bomberman.realtime.state import RtItem
+
+        weights = {"bomb_up": 3.0, "fire_up": 3.0, "speed_up": 3.0, "kick": 1.5, "throw": 1.5}
+        next_id = max(
+            int(rt.get("next_item_id", 0)),
+            max((int(getattr(item, "id", -1)) for item in (state.items or [])), default=-1) + 1,
+        )
+        protect = float(rt.get("flame_seconds", 1.0)) + 0.05
+        for cell in broken:
+            if self.rng.random() >= rate:
+                continue
+            kind = self.rng.choices(kinds, weights=[weights.get(kind, 1.0) for kind in kinds], k=1)[0]
+            state.items = list(state.items or [])
+            state.items.append(RtItem(next_id, kind, cell % state.width, cell // state.width, protect=protect))
+            next_id += 1
+        rt["next_item_id"] = next_id
+
+    def _advance_items(self, state: GameState) -> None:
+        """Simuluje jawne ulepszenia realtime i ich przejęcie przez pierwszego gracza."""
+        if not state.items:
+            return
+        rt = state.rt or {}
+        tick_s = float(rt.get("tick_seconds", 0.3))
+        max_bombs = int(rt.get("max_bombs_cap", 6))
+        max_radius = int(rt.get("max_radius_cap", 6))
+        max_speed = float(rt.get("max_speed", 6.4))
+        speed_step = float(rt.get("speed_step", 0.6))
+        speeds = rt.get("player_speeds")
+        items = list(state.items)
+        for item in items:
+            item.protect = max(0.0, float(getattr(item, "protect", 0.0)) - tick_s)
+        burning = set(state.flames)
+        items = [item for item in items
+                 if item.protect > 0.0 or int(item.y) * state.width + int(item.x) not in burning]
+
+        # Realtime obraca kolejność przy równoczesnym wejściu na ten sam kafel.
+        n_players = len(state.players)
+        first = state.tick % max(1, n_players)
+        for offset in range(n_players):
+            p = state.players[(first + offset) % n_players]
+            if not p.alive:
+                continue
+            cell = state.player_cell(p.id)
+            for item in list(items):
+                if int(item.y) * state.width + int(item.x) != cell:
+                    continue
+                kind = str(item.kind)
+                if kind == "bomb_up":
+                    value = p.effective_max_bombs(self.cfg)
+                    if value < max_bombs:
+                        p.custom_max_bombs = value + 1
+                elif kind == "fire_up":
+                    value = p.effective_bomb_radius(self.cfg)
+                    if value < max_radius:
+                        p.custom_bomb_radius = value + 1
+                elif kind == "kick":
+                    p.can_kick = True
+                elif kind == "throw":
+                    p.can_throw = min(2, int(p.can_throw or 0) + 1)
+                elif kind == "speed_up" and isinstance(speeds, list) and p.id < len(speeds):
+                    speeds[p.id] = min(max_speed, float(speeds[p.id]) + speed_step)
+                items.remove(item)
+        state.items = items
+
+    def _power_value(self, state: GameState, pid: int) -> float:
+        """Wartość umiejętności w rolloutach; przewaga pozycyjna nadal rozstrzyga przez wynik gry."""
+        p = state.players[pid]
+        value = 0.22 * (p.effective_max_bombs(self.cfg) - 1)
+        value += 0.22 * (p.effective_bomb_radius(self.cfg) - 1)
+        value += 0.16 if p.has_kick(self.cfg) else 0.0
+        value += 0.16 if p.has_throw(self.cfg) else 0.0
+        rt = state.rt or {}
+        speeds = rt.get("player_speeds") or []
+        if pid < len(speeds):
+            base = float(rt.get("base_speed", 4.0))
+            value += 0.12 * max(0.0, (float(speeds[pid]) - base) / max(0.1, float(rt.get("speed_step", 0.6))))
+        return min(1.0, value)
+
+    def _budget(self, state: GameState) -> tuple[int, int]:
+        """Dobiera szerokość i horyzont do mapy, FFA, bomb i jawnych umiejętności."""
+        area = max(1, state.width * state.height)
+        alive = max(2, sum(player.alive for player in state.players))
+        skill_count = sum(
+            int(player.has_kick(self.cfg)) + int(player.has_throw(self.cfg))
+            + max(0, player.effective_max_bombs(self.cfg) - 1)
+            + max(0, player.effective_bomb_radius(self.cfg) - 1)
+            for player in state.players if player.alive
+        )
+        complexity = math.sqrt(area / 225.0)
+        complexity *= 1.0 + 0.30 * max(0, alive - 2)
+        complexity *= 1.0 + 0.025 * skill_count + 0.02 * len(state.bombs)
+        base_budget = self.rollouts * self.depth
+        if self.realtime:
+            low_budget = min(base_budget, RT_MIN_STEP_BUDGET)
+            high_budget = min(RT_MAX_STEP_BUDGET, max(base_budget, 24))
+        else:
+            low_budget = max(1, min(base_budget, max(24, base_budget // 3)))
+            high_budget = min(MAX_ROLLOUTS * MAX_DEPTH, max(base_budget, base_budget * 2))
+        budget = int(max(low_budget, min(high_budget, base_budget / max(0.35, complexity))))
+        horizon_scale = math.sqrt(225.0 / area) / math.sqrt(max(1.0, alive / 2.0))
+        depth = max(4, min(MAX_DEPTH, int(round(self.depth * horizon_scale))))
+        depth = min(depth, budget // 6)
+        rollouts = max(6, min(MAX_ROLLOUTS, budget // max(1, depth)))
+        return rollouts, depth
+
+    def _rollout(self, root: GameState, me: int, first: Action, depth_limit: int | None = None) -> float:
+        sim = root.clone()
+        depth_limit = self.depth if depth_limit is None else depth_limit
+        total = 0.0
+        discount = 1.0
+        for depth in range(depth_limit):
+            actions = [Action.STAY] * len(sim.players)
+            for pid, player in enumerate(sim.players):
+                if not player.alive:
+                    continue
+                legal = legal_actions(sim, pid, self.cfg)
+                if pid == me and depth == 0:
+                    actions[pid] = first
+                elif legal:
+                    actions[pid] = self.rng.choice(legal)
+
+            before_boxes = sum(v == BOX for v in sim.grid)
+            self._step(sim, me, actions)
+            after_boxes = sum(v == BOX for v in sim.grid)
+            total += discount * min(0.03, max(0, before_boxes - after_boxes) * 0.006)
+            discount *= 0.985
+
+            if sim.done:
+                if sim.winner == me:
+                    return total + discount
+                if sim.winner == -1:
+                    return total + discount * 0.05
+                return total - discount
+
+            if not sim.players[me].alive:
+                return total - discount
+
+        # Ocenę nieukończonego przebiegu wyznaczają stan gry i zdarzenia.
+        living_opponents = sum(p.alive for p in sim.players if p.id != me)
+        initial_opponents = max(1, len(sim.players) - 1)
+        survival = 0.20 + 0.12 * (initial_opponents - living_opponents) / initial_opponents
+        enemies = [p.id for p in sim.players if p.id != me and p.alive]
+        strongest_enemy = max((self._power_value(sim, pid) for pid in enemies), default=0.0)
+        power_edge = self._power_value(sim, me) - strongest_enemy
+        return total + discount * (survival + max(-0.15, min(0.15, 0.12 * power_edge)))
+
+    def decide_throw(self, game: Any, pid: int) -> bool:
+        """W RT porównuje rzut z pozostawieniem bomby przez losowe rollouty silnika."""
+        if not self.realtime:
+            return False
+        from bomberman.realtime.bots import discrete_state
+
+        player = game.state.players[pid]
+        if not player.stats.can_throw or player.throw_cd > 0.0:
+            return False
+        cx, cy = player.cell
+        bomb = game._bomb_in_cell(cx, cy)
+        if bomb is None or bomb.moving or bomb.flight is not None:
+            return False
+        dx, dy = player.face
+        target = game._find_landing(cx, cy, dx, dy, game._throw_reach(player), bomb)
+        if target is None:
+            return False
+
+        key = (
+            bomb.id,
+            player.cell,
+            player.face,
+            hash(bytes(game.state.grid)),
+            tuple((other.id, other.cell, other.alive) for other in game.state.players),
+        )
+        now = float(game.state.time)
+        if key == self._throw_eval_cache_key and now - self._throw_eval_cache_time < 0.15:
+            return self._throw_eval_cache_result
+
+        state = discrete_state(game, me=pid)
+        thrown = state.clone()
+        sim_bomb = next((item for item in thrown.bombs if item.id == bomb.id), None)
+        if sim_bomb is None:
+            return False
+        sim_bomb.x, sim_bomb.y = float(target[0]), float(target[1])
+        sim_bomb.vx = sim_bomb.vy = 0.0
+        sim_bomb.moved = True
+        tick_seconds = max(1e-6, float((state.rt or {}).get("tick_seconds", 0.3)))
+        flight_seconds = float((state.rt or {}).get("throw_seconds", 0.35))
+        sim_bomb.timer -= max(1, math.ceil(flight_seconds / tick_seconds))
+
+        samples, depth = self._budget(state)
+        samples = min(8, max(2, samples // 8))
+        keep_value = sum(self._rollout(state, pid, Action.STAY, depth) for _ in range(samples)) / samples
+        throw_value = sum(self._rollout(thrown, pid, Action.STAY, depth) for _ in range(samples)) / samples
+        result = throw_value > keep_value
+        self._throw_eval_cache_key = key
+        self._throw_eval_cache_time = now
+        self._throw_eval_cache_result = result
+        return result
 
     def act(self, state: GameState, me: int) -> Action:
-        p = state.players[me]
-        if not p.alive or p.stunned:
+        player = state.players[me]
+        if not player.alive or player.stunned:
             set_debug(self, family="search", ops=0, detail="stunned", mode="stunned",
-                      rationale="ogłuszony / martwy")
-            self._last_action = Action.STAY
+                      rationale="martwy albo w trakcie odrzutu")
             return Action.STAY
+
         legal = legal_actions(state, me, self.cfg)
-        w = state.width
-        here = state.player_cell(me)
-        if self._last_cell == here:
-            self._same_cell_count += 1
-        else:
-            self._same_cell_count = 0
-        self._last_cell = here
+        if len(legal) == 1:
+            action = legal[0]
+            set_debug(self, family="search", ops=0, detail="one_legal_action", mode="montecarlo",
+                      values={action.name: 0.0}, rationale=f"jedyna legalna akcja → {action.name}")
+            return action
 
-        eff_rollouts, eff_depth = self._effective_budget(state, len(legal))
-        seeds = [self.rng.getrandbits(32) for _ in range(eff_rollouts)]
-        values: dict[Action, float] = {}
+        rollout_count, depth = self._budget(state)
+        values = {action: 0.0 for action in legal}
+        visits = {action: 0 for action in legal}
+        ordered = list(legal)
+        self.rng.shuffle(ordered)
 
-        board_has_hazards = bool(state.bombs or state.flames)
-        root_escape_step: Cell | None = None
-        root_escape_plan: list[Cell] | None = None
-        root_in_danger = False
-        if board_has_hazards:
-            from bomberman.ai.danger import escape_path
-            h_root = default_horizon(self.cfg, state)
-            tl_root = predict(state, h_root, self.cfg, absent=me)
-            root_in_danger = in_danger(tl_root, here)
-            if root_in_danger:
-                root_escape_plan = escape_path(state, me, tl_root, self.cfg)
-                if root_escape_plan is None:
-                    root_escape_plan = escape_path(state, me, tl_root, self.cfg, best_effort=True)
-                if root_escape_plan and len(root_escape_plan) >= 2:
-                    root_escape_step = root_escape_plan[1]
-
-        # Szybki filtr wstępny dla Action.BOMB:
-        # 1. Sprawdzenie taktycznego sensu (bliskość wroga, skrzyni lub opcja kick)
-        # 2. Filtr has_escape dla Action.BOMB w korzeniu (z uwzględnieniem piasku i lodu)
-        bomb_suicide = False
-        bomb_escape_path: list[Cell] | None = None
-        if Action.BOMB in legal:
-            if root_in_danger or not is_bomb_tactical(state, me, self.cfg):
-                bomb_suicide = True
-                values[Action.BOMB] = -1.0
+        # Najpierw jedna próbka na akcję, potem UCB1 przydziela pozostały budżet.
+        for i in range(rollout_count):
+            if i < len(ordered):
+                action = ordered[i]
             else:
-                sim_b = state.clone()
-                acts = [Action.STAY] * len(sim_b.players)
-                acts[me] = Action.BOMB
-                step(sim_b, acts, self.cfg, record=False)
-                my_terrain = _mc_terrain(state, here)
-                eff_timer = p.effective_bomb_timer(self.cfg)
-                eff_rad = p.effective_bomb_radius(self.cfg)
-                sand_safe = True
-                if my_terrain == "s" and eff_timer < eff_rad + 2:
-                    sand_safe = False
-
-                if not sim_b.players[me].alive or not sand_safe:
-                    bomb_suicide = True
-                    values[Action.BOMB] = -1.0
-                else:
-                    from bomberman.ai.danger import escape_path
-                    h_b = default_horizon(self.cfg, sim_b)
-                    tl_b = predict(sim_b, h_b, self.cfg, absent=me)
-                    bomb_escape_path = escape_path(sim_b, me, tl_b, self.cfg)
-                    if bomb_escape_path is None:
-                        bomb_suicide = True
-                        values[Action.BOMB] = -1.0
-                    elif my_terrain in ("s", "i") and len(bomb_escape_path) - 1 > max(2, eff_timer - 1):
-                        bomb_suicide = True
-                        values[Action.BOMB] = -1.0
-
-        initial_opps = len(alive_opponents(state, me))
-        initial_boxes = state.grid.count(BOX)
-        initial_items = len(getattr(state, "items", []) or [])
-
-        # Wyznaczenie osiągalnych celów
-        targets, target_dist = compute_mc_targets(state, me, self.cfg)
-        here_d = target_dist.get(here)
-
-        for a in legal:
-            if a == Action.BOMB and bomb_suicide:
-                continue
-            total = 0.0
-            for s in seeds:
-                total += self._rollout(state, me, a, random.Random(s), initial_opps, initial_boxes,
-                                       initial_items, target_dist, eff_depth)
-            v = total / eff_rollouts
-            # Gdy na planszy są bomby/płomienie, zweryfikuj 1-krokowe bezpieczeństwo w korzeniu
-            # (chroni szybki profil realtime o krótkim eff_depth przed wejściem w pułapkę za horyzontem)
-            if board_has_hazards and a != Action.BOMB:
-                sim_step = state.clone()
-                step_acts = [Action.STAY] * len(sim_step.players)
-                step_acts[me] = a
-                step(sim_step, step_acts, self.cfg, record=False)
-                if not sim_step.players[me].alive:
-                    v = -1.0
-                elif not has_escape(sim_step, me, self.cfg):
-                    v -= 0.75
-                elif root_escape_step is not None and sim_step.player_cell(me) == root_escape_step:
-                    v += 0.22
-
-            # Kara za pasywny STAY na planszy bez tykających bomb i płomieni
-            if a == Action.STAY and not board_has_hazards:
-                v -= 0.22
-            elif a == Action.BOMB and not bomb_suicide:
-                # Bonus za taktyczne postawienie bomby z potwierdzoną ucieczką
-                # (kompensuje krótki horyzont depth < bomb_timer)
-                v += 0.14
-            elif a in DIRECTIONS:
-                dx, dy = DIRECTIONS[a]
-                dest = here + dy * w + dx
-                if here_d is not None and dest in target_dist:
-                    v += 0.055 * (here_d - target_dist[dest])
-                if not board_has_hazards:
-                    hist_count = self._history.count(dest)
-                    v -= hist_count * 0.06
-                    if self._history and dest == self._history[-1]:
-                        v -= 0.07
-                    if self._same_cell_count >= 2 and a == self._last_action:
-                        v -= 0.25
-                    elif self._same_cell_count == 0 and a == self._last_action:
-                        v += 0.025
-            values[a] = v
-
-        best = max(values.values())
-        candidates = [a for a in legal if values[a] >= best - 0.02]
-        if len(candidates) == 1:
-            action = candidates[0]
-        else:
-            # Deterministyczny tie-breaking z aktywnym dążeniem do celu i anty-oscylacją
-            def score_candidate(a: Action) -> tuple[float, int, int, int, int]:
-                val = values[a]
-                if a == Action.STAY:
-                    if self._wait_count >= 1 or not board_has_hazards:
-                        val -= 0.06
-                    return (round(val, 6), 999, 99, 0, -_ACTION_PRIORITY[a])
-                if a == Action.BOMB:
-                    return (round(val, 6), 0, 0, 1, -_ACTION_PRIORITY[a])
-                dx, dy = DIRECTIONS[a]
-                dest = here + dy * w + dx
-                hist_count = self._history.count(dest)
-                val -= hist_count * 0.04
-                d_dest = target_dist.get(dest, 999)
-                if here_d is not None and d_dest < 999:
-                    if d_dest < here_d:
-                        val += 0.04
-                    elif d_dest > here_d:
-                        val -= 0.03
-                keep_dir = 1 if (self._same_cell_count == 0 and a == self._last_action) else 0
-                return (round(val, 6), -d_dest, -hist_count, keep_dir, -_ACTION_PRIORITY[a])
-
-            action = max(candidates, key=score_candidate)
-
-        if action == Action.STAY:
-            self._wait_count += 1
-        else:
-            self._wait_count = 0
-        self._history.append(here)
-        self._last_action = action
-
-        plan = [[here % w, here // w]]
-        if action == Action.BOMB and bomb_escape_path:
-            plan = [[c % w, c // w] for c in bomb_escape_path[:4]]
-        elif root_in_danger and root_escape_plan and len(root_escape_plan) >= 2:
-            plan = [[c % w, c // w] for c in root_escape_plan[:4]]
-        elif action in DIRECTIONS:
-            dx, dy = DIRECTIONS[action]
-            nxt = here + dy * w + dx
-            plan.append([nxt % w, nxt // w])
-            # Dopisz kolejny krok po mapie target_dist dla płynnego prowadzenia przez BotDriver
-            if nxt in target_dist and target_dist[nxt] > 0:
-                best_n2 = min(
-                    (n2 for n2 in (nxt - w, nxt + w, nxt - 1, nxt + 1) if n2 in target_dist),
-                    key=lambda n2: target_dist[n2],
-                    default=None,
+                log_total = math.log(i + 1.0)
+                action = max(
+                    legal,
+                    key=lambda a: values[a] / visits[a]
+                    + math.sqrt(2.0 * log_total / visits[a]),
                 )
-                if best_n2 is not None and target_dist[best_n2] < target_dist[nxt]:
-                    plan.append([best_n2 % w, best_n2 // w])
+            outcome = self._rollout(state, me, action, depth)
+            visits[action] += 1
+            values[action] += outcome
 
-        ops = len(legal) * eff_rollouts * eff_depth
-        mode_str = "escape" if root_in_danger else ("attack" if action == Action.BOMB else "montecarlo")
-        set_debug(self, family="search", ops=ops,
-                  detail=f"rollouts={eff_rollouts} depth={eff_depth} legal={len(legal)}",
-                  mode=mode_str, plan=plan,
-                  values={a.name: round(v, 3) for a, v in values.items()},
-                  rationale=f"MC best={action.name} ({best:+.3f})")
+        means = {action: values[action] / max(1, visits[action]) for action in legal}
+        best = max(means.values())
+        tied = [action for action in legal if abs(means[action] - best) <= 1e-12]
+        action = self.rng.choice(tied)
+        shown = {a.name: round(means[a], 4) for a in legal}
+        set_debug(self, family="search", ops=rollout_count * depth,
+                  detail=f"random_rollouts={rollout_count},depth={depth}",
+                  mode="montecarlo", values=shown,
+                  rationale=f"najlepsza średnia z losowych przebiegów → {action.name}")
         return action
-
-    def _rollout(self, state: GameState, me: int, first: Action, rng: random.Random,
-                 initial_opps: int, initial_boxes: int, initial_items: int,
-                 target_dist: dict[Cell, int], depth: int | None = None) -> float:
-        cfg = self.cfg
-        eff_depth = depth if depth is not None else self.depth
-        sim = state.clone()
-        n = len(sim.players)
-        actions = [Action.STAY] * n
-        actions[me] = first
-        hot0 = _hot_cells(sim, cfg)
-        for pid in range(n):
-            if pid != me:
-                actions[pid] = self._policy(sim, pid, rng, hot0, None)
-        step(sim, actions, cfg, record=False)
-        max_threat = self._compute_threat(sim, me)
-
-        for _ in range(eff_depth - 1):
-            if sim.done:
-                break
-            hot = _hot_cells(sim, cfg)
-            for pid in range(n):
-                actions[pid] = self._policy(sim, pid, rng, hot, target_dist if pid == me else None)
-            step(sim, actions, cfg, record=False)
-            t = self._compute_threat(sim, me)
-            if t > max_threat:
-                max_threat = t
-        return self._evaluate(sim, me, initial_opps, initial_boxes, initial_items, target_dist, max_threat)
-
-    def _compute_threat(self, sim: GameState, me: int) -> float:
-        """Sprawdza, czy gracz wywiera bezpośrednie zagrożenie na żywego przeciwnika."""
-        if not sim.players[me].alive or not sim.bombs:
-            return 0.0
-        w = sim.width
-        opps = [o for o in sim.players if o.id != me and o.alive]
-        if not opps:
-            return 0.0
-        opp_cells = {sim.player_cell(o.id) for o in opps}
-        for b in sim.bombs:
-            if b.owner != me:
-                continue
-            bx, by = int(b.x + 0.5), int(b.y + 0.5)
-            b_cell = by * w + bx
-            for delta in (-w, w, -1, 1):
-                c = b_cell
-                for _ in range(b.radius):
-                    c += delta
-                    if not (0 <= c < len(sim.grid)):
-                        break
-                    v = sim.grid[c]
-                    if v == WALL or v == BOX:
-                        break
-                    if c in opp_cells:
-                        return 0.35
-        return 0.0
-
-    def _policy(self, sim: GameState, pid: int, rng: random.Random, hot: set[Cell],
-                target_dist: dict[Cell, int] | None) -> Action:
-        """Celowa i bezpieczna polityka symulacji z taktycznym stawianiem bomb."""
-        p = sim.players[pid]
-        if not p.alive or p.vx or p.vy:
-            return Action.STAY
-        legal = legal_actions(sim, pid, self.cfg)
-        w = sim.width
-        here = int(p.y + 0.5) * w + int(p.x + 0.5)
-
-        # Taktyczne stawianie bomb w symulacji
-        if Action.BOMB in legal and is_bomb_tactical(sim, pid, self.cfg):
-            if rng.random() < (0.45 if target_dist is not None else 0.30):
-                sim_test = sim.clone()
-                acts = [Action.STAY] * len(sim_test.players)
-                acts[pid] = Action.BOMB
-                step(sim_test, acts, self.cfg, record=False)
-                if sim_test.players[pid].alive and has_escape(sim_test, pid, self.cfg):
-                    return Action.BOMB
-
-        safe: list[Action] = []
-        weights: list[float] = []
-        here_d = target_dist.get(here, 999) if target_dist is not None else 999
-
-        for a in legal:
-            if a == Action.BOMB:
-                continue
-            n = here
-            if a != Action.STAY:
-                dx, dy = DIRECTIONS[a]
-                n = here + dy * w + dx
-                b_adj = bomb_at(sim, n) if sim.bombs else None
-                if b_adj is not None:
-                    in_flight = getattr(b_adj, "flight", None) is not None
-                    if not (p.has_kick(self.cfg) and not b_adj.moving and not in_flight):
-                        n = here
-            if n not in hot:
-                safe.append(a)
-                if target_dist is None:
-                    weights.append(0.5 if a == Action.STAY else 1.5)
-                else:
-                    n_d = target_dist.get(n, 999)
-                    if a == Action.STAY:
-                        weights.append(0.15 if not hot else 2.0)
-                    elif n_d < here_d:
-                        weights.append(8.0)
-                    elif n_d == here_d:
-                        weights.append(1.2)
-                    else:
-                        weights.append(0.15)
-
-        if safe:
-            return rng.choices(safe, weights=weights, k=1)[0]
-        return rng.choice(legal)
-
-    def _evaluate(self, sim: GameState, me: int, initial_opps: int, initial_boxes: int,
-                  initial_items: int, target_dist: dict[Cell, int], max_threat: float) -> float:
-        mine = sim.players[me].alive
-        opps = alive_opponents(sim, me)
-        if not mine:
-            return 0.0 if not opps else -1.0
-        if not opps or sim.winner == me:
-            return 1.0
-
-        w = sim.width
-        my_cell = sim.player_cell(me)
-
-        # 1. Sprawdzenie zagrożenia gracza na liściu rolloutu (+ pułapka bez ucieczki przy małym depth)
-        danger_penalty = 0.0
-        in_threat_zone = my_cell in sim.flames
-        if not in_threat_zone and sim.bombs:
-            mx, my = my_cell % w, my_cell // w
-            for b in sim.bombs:
-                bx, by = int(b.x + 0.5), int(b.y + 0.5)
-                if (bx == mx and abs(by - my) <= b.radius) or (by == my and abs(bx - mx) <= b.radius):
-                    in_threat_zone = True
-                    break
-
-        if sim.bombs or in_threat_zone:
-            h = default_horizon(self.cfg, sim)
-            tl = predict(sim, h, self.cfg, absent=me)
-            trapped = not has_escape(sim, me, self.cfg, horizon=h, timeline=tl)
-            if trapped and (in_threat_zone or in_danger(tl, my_cell) or any(b.owner == me for b in sim.bombs)):
-                danger_penalty = 0.85
-            elif in_threat_zone and in_danger(tl, my_cell):
-                danger_penalty = 0.20
-
-        # Dodatkowa kara na piasku i lodzie, jeśli gracz jest w strefie zagrożenia
-        terr = _mc_terrain(sim, my_cell)
-        if terr in ("s", "i") and danger_penalty > 0:
-            danger_penalty += 0.10
-
-        # 2. Sygnał eliminacji rywali
-        new_dead_opps = max(0, initial_opps - len(opps))
-        kills_signal = new_dead_opps / max(1, initial_opps)
-
-        # 3. Zniszczone skrzynie + skrzynie objęte tykającymi bombami gracza (gdy ma ucieczkę)
-        destroyed_boxes = max(0, initial_boxes - sim.grid.count(BOX))
-        pending_boxes = 0
-        has_own_bomb = False
-        if danger_penalty < 0.5 and sim.bombs:
-            hit_boxes: set[Cell] = set()
-            for b in sim.bombs:
-                if b.owner != me:
-                    continue
-                has_own_bomb = True
-                b_cell = int(b.y + 0.5) * w + int(b.x + 0.5)
-                for delta in (-w, w, -1, 1):
-                    c = b_cell
-                    for _ in range(b.radius):
-                        c += delta
-                        if not (0 <= c < len(sim.grid)):
-                            break
-                        v = sim.grid[c]
-                        if v == WALL:
-                            break
-                        if v == BOX:
-                            hit_boxes.add(c)
-                            break
-            pending_boxes = len(hit_boxes)
-        box_score = 0.06 * min(4, destroyed_boxes) + 0.04 * min(3, pending_boxes)
-
-        # 4. Zdobyte nagrody ze state.items
-        current_items = len(getattr(sim, "items", []) or [])
-        collected_items = max(0, initial_items - current_items)
-        item_score = 0.15 * min(3, collected_items)
-
-        # 5. Dystans do celów i przeciwnika
-        d_target = target_dist.get(my_cell)
-        if d_target is not None:
-            # Jeśli czekamy na wybuch własnej bezpiecznej bomby, nie karz za bezpieczny dystans 1-2 pól
-            eff_d = max(0, d_target - 2) if (has_own_bomb and danger_penalty == 0.0) else d_target
-            norm_dist = min(1.0, eff_d / (sim.width + sim.height))
-        else:
-            min_opp_dist = min(
-                abs(my_cell % w - sim.player_cell(e.id) % w) + abs(my_cell // w - sim.player_cell(e.id) // w)
-                for e in opps
-            )
-            norm_dist = min(1.0, min_opp_dist / (sim.width + sim.height))
-
-        # Waga dystansu: aktywna presja zarówno w 1v1 jak i FFA
-        w_dist = 0.32 if sim.tick > 90 or len(opps) == 1 else 0.28
-
-        score = (
-            0.50
-            + 0.42 * kills_signal
-            + max_threat
-            + box_score
-            + item_score
-            - 1.0 * danger_penalty
-            - w_dist * norm_dist
-        )
-        return score
-
-
-def _hot_cells(sim: GameState, cfg: GameConfig) -> set[Cell]:
-    """Pola, w które polityka symulacji nie wchodzi: zasięg bomb bliskich wybuchu i trwający ogień."""
-    floor = getattr(sim, "floor", None)
-    lookahead = POLICY_LOOKAHEAD + (1 if floor is not None else 0)
-    cells = _blast_cells(sim, lookahead)
-    if cfg.flame_duration > 1:
-        cells.update(c for c, left in sim.flames.items() if left > 1)
-    w = sim.width
-    for b in sim.bombs:
-        if b.moving or getattr(b, "moved", False):
-            bx, by = int(b.x + 0.5), int(b.y + 0.5)
-            cells.add(by * w + bx)
-    return cells
-
-
-def _blast_cells(sim: GameState, max_timer: int | None) -> set[Cell]:
-    """Krzyże wybuchów bomb (bez reakcji łańcuchowych), opcjonalnie tylko z zapalnikiem <= max_timer."""
-    w = sim.width
-    grid = sim.grid
-    cells: set[Cell] = set()
-    for b in sim.bombs:
-        if max_timer is not None and b.timer > max_timer:
-            continue
-        center = int(b.y + 0.5) * w + int(b.x + 0.5)
-        cells.add(center)
-        for delta in (-w, w, -1, 1):
-            c = center
-            for _ in range(b.radius):
-                c += delta
-                if c < 0 or c >= len(grid):
-                    break
-                v = grid[c]
-                if v == WALL:
-                    break
-                cells.add(c)
-                if v == BOX:
-                    break
-    return cells
-
-
-def _mobility(sim: GameState, cell: Cell) -> int:
-    w = sim.width
-    return sum(1 for n in (cell - w, cell + w, cell - 1, cell + 1)
-               if sim.grid[n] == EMPTY and (not sim.bombs or bomb_at(sim, n) is None))

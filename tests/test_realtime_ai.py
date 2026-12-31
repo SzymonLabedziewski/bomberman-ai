@@ -65,7 +65,7 @@ def test_botdriver_passes_training_observation(policy, monkeypatch):
     seen = []
     real = NumpyRecurrentPolicy.act
     monkeypatch.setattr(NumpyRecurrentPolicy, "act",
-                        lambda self, sp, sc, h, m=None, **k: seen.append((sp, sc, m)) or real(self, sp, sc, h, m, **k))
+                        lambda self, sp, sc, h, **k: seen.append((sp, sc)) or real(self, sp, sc, h, **k))
     BotDriver(PureAiBot(game.game_cfg, seed=7, model=policy), 0, game, seek_items=False, sync=True)._launch(game)
     for got, want in zip(seen[0], extract_observation_v2(game, 0)):
         assert np.array_equal(got, want)

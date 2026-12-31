@@ -16,7 +16,6 @@ DEMO_REPLAYS = [
     ("montecarlo", "randomsafe", 8, True),
     ("planner", "randomsafe", 14, True),
     ("planner", "randomsafe", 25, False),
-    ("qlearner", "randomsafe", 11, False),
 ]
 
 
@@ -57,6 +56,8 @@ def cmd_play(args: argparse.Namespace) -> None:
 
     bots = make_bots(names, cfg, args.seed)
     state = new_game(cfg, args.seed)
+    for player, name in zip(state.players, names):
+        player.kind = name
     frames, events = [], []
     while True:
         if not args.quiet:
@@ -89,53 +90,11 @@ def cmd_play(args: argparse.Namespace) -> None:
 
 
 def cmd_train(args: argparse.Namespace) -> None:
-    if getattr(args, "realtime", False):
-        from bomberman.realtime.train_ppo import config_from_args, train_ppo
-        if args.workers <= 1:      # 1 = wartość domyślna dla Q-learningu; PPO bierze ją z pliku JSON
-            args.workers = None
-        res = train_ppo(config_from_args(args))
-        print(f"Koniec: {res['status']}, krok {res['steps']}, rekord {res['best_val_score']}, {res['run_dir']}")
-        return
+    from bomberman.realtime.train_ppo import config_from_args, train_ppo
 
-    from bomberman.ai.q_table import DEFAULT_PHYSICS_TABLE_PATH, DEFAULT_TABLE_PATH
-    from bomberman.ai.train import train_q
-
-    phys_flags = _physics_flags(args)
-    phys_enabled = any(phys_flags.values())
-    default_out = DEFAULT_PHYSICS_TABLE_PATH if phys_enabled else DEFAULT_TABLE_PATH
-    out = Path(args.out) if args.out else default_out
-    print(f"Trening Q-learning: {args.episodes} epizodów, workers={args.workers}, "
-          f"opponent={args.opponent}, physics={phys_flags if phys_enabled else False}, out={out}")
-    meta = train_q(
-        episodes=args.episodes, seed=args.seed,
-        physics=phys_flags if phys_enabled else False,
-        out_path=out, eval_games=args.eval_games, workers=args.workers,
-        opponent=args.opponent, resume=args.resume,
-        max_ticks=args.max_ticks,
-    )
-    ev = meta.get("final_eval") or {}
-    print(f"Gotowe: stany={meta['n_states']}, czas={meta['wall_seconds']} s, "
-          f"peak RSS={meta['peak_rss_mb']} MB, bomby={meta.get('train_bombs', '?')}, "
-          f"kopnięcia={meta.get('train_kicks', 0)}")
-    print(f"  koszt: cpu≈{meta.get('cpu_seconds_est')} s-rdzeni, "
-          f"energia≈{meta.get('energy_wh_est')} Wh (P={meta.get('assumed_cpu_watts')} W), "
-          f"pure_policy={meta.get('pure_policy')}")
-    rs = ev.get("vs_randomsafe", {})
-    pl = ev.get("vs_planner", {})
-    mc = ev.get("vs_montecarlo", {})
-    if rs:
-        print(f"  eval vs RandomSafe: WR={rs.get('win_rate')} draw={rs.get('draw_rate')} "
-              f"bomb_rate={rs.get('bomb_rate')} kicks/g={rs.get('kicks_per_game', 0)} self-kill={rs.get('self_kill_rate')}")
-    if pl:
-        print(f"  eval vs Planner:    WR={pl.get('win_rate')} draw={pl.get('draw_rate')} "
-              f"loss={pl.get('loss_rate')} bomb_rate={pl.get('bomb_rate')} kicks/g={pl.get('kicks_per_game', 0)} self-kill={pl.get('self_kill_rate')}")
-    if mc:
-        print(f"  eval vs MonteCarlo: WR={mc.get('win_rate')} draw={mc.get('draw_rate')} "
-              f"loss={mc.get('loss_rate')} bomb_rate={mc.get('bomb_rate')} kicks/g={mc.get('kicks_per_game', 0)} self-kill={mc.get('self_kill_rate')}")
-    print("  (eval = czysta Q, bez BFS; WR vs RandomSafe myli przy bomb_rate≈0 — docs/qlearning.md)")
-    print(f"Tablica: {meta['table_path']}")
-    print(f"Meta treningu: {meta['meta_path']}")
-    print("Ledger kosztów: results/ai_cost_ledger.json")
+    result = train_ppo(config_from_args(args))
+    print(f"Koniec: {result['status']}, krok {result['steps']}, rekord {result['best_val_score']}, "
+          f"{result['run_dir']}")
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
@@ -226,32 +185,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default=None, help="plik konfiguracji gry (domyślnie configs/default.json)")
     p.set_defaults(func=cmd_play)
 
-    p = sub.add_parser("train", help="trening bota Q-learning (zapis tablicy + kosztów)")
-    p.add_argument("--realtime", action="store_true", help="trening Pure AI (Recurrent PPO, czas rzeczywisty)")
-    p.add_argument("--ppo", action="store_true", help="domyślne dla --realtime; zostaje dla zgodności komend")
-    p.add_argument("--config-json", default="configs/train_ppo_rt.json", help="PPO: plik konfiguracji JSON")
-    p.add_argument("--total-steps", type=int, default=None, help="PPO: łączna liczba kroków (decyzji)")
-    p.add_argument("--envs-per-worker", type=int, default=None, help="PPO: gry na proces")
-    p.add_argument("--bc-steps", type=int, default=None, help="PPO: kroki demonstracji BC (0 = bez warm-startu)")
-    p.add_argument("--run-id", default=None, help="PPO: nazwa katalogu w models/rt_pure_ai/runs/")
-    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"], help="PPO: urządzenie sieci")
-    p.add_argument("--episodes", type=int, default=3000)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--physics", action="store_true", help="włącza fizykę (domyślnie wszystko lub z --no-obstacles)")
-    p.add_argument("--kick", action="store_true", help="włącza kopanie bomb")
-    p.add_argument("--knockback", action="store_true", help="włącza odrzut po wybuchu")
-    p.add_argument("--obstacles", action="store_true", help="włącza ruchome przeszkody")
-    p.add_argument("--no-obstacles", action="store_true", help="wyłącza ruchome przeszkody przy --physics")
-    p.add_argument("--max-ticks", type=int, default=None, help="limit ticków w epizodzie treningowym")
-    p.add_argument("--eval-games", type=int, default=80)
-    p.add_argument("--workers", type=int, default=1,
-                   help="liczba procesów treningu (scalanie tablic Q)")
-    p.add_argument("--opponent", default="montecarlo",
-                   choices=["montecarlo", "aggressive", "curriculum", "randomsafe", "random", "planner", "self"],
-                   help="montecarlo = trening vs MonteCarlo + self-play (bez random/planner; domyślne)")
-    p.add_argument("--resume", default=None,
-                   help="kontynuuj od istniejącej tablicy JSON (Q-learning) albo latest.pt (PPO)")
-    p.add_argument("--out", default=None, help="ścieżka tablicy JSON (domyślnie ai/models/q_pure*.json)")
+    p = sub.add_parser("train", help="trening wyuczonego bota Pure AI")
+    p.add_argument("--realtime", action="store_true", help="trenuj dla silnika realtime")
+    p.add_argument("--config-json", default="configs/train_ppo_rt.json", help="plik konfiguracji PPO")
+    p.add_argument("--total-steps", type=int, default=None)
+    p.add_argument("--envs-per-worker", type=int, default=None)
+    p.add_argument("--run-id", default=None)
+    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--resume", default=None, help="wznów checkpoint z tego samego katalogu biegu")
     p.set_defaults(func=cmd_train)
 
     p = sub.add_parser("serve", help="serwer WebSocket dla Godota")

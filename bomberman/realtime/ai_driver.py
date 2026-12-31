@@ -1,10 +1,4 @@
-"""Adapter i klasa bota Pure AI (Deep RL) — decyzja w 100% z sieci, bez search/heurystyk.
-
-Zasada (jak `qlearner` z `safe_play=False` w docs/qlearning.md):
-- Runtime: wyłącznie argmax sieci wśród akcji legalnych (reguły silnika, nie strategia).
-- BEZ: escape_path, predict, bomb_is_useful, anty-oscylacji, seek_item.
-- Shaping nagród i curriculum działają TYLKO w treningu (`rewards_rt` / `train_ppo`).
-"""
+"""Adapter Pure AI: obserwacja realtime → wyuczona polityka NumPy → jedna akcja."""
 
 from __future__ import annotations
 
@@ -15,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from bomberman.ai.base import BaseBot
+from bomberman.ai.telemetry import rss_kb
 from bomberman.config import GameConfig
 from bomberman.engine.state import Action, GameState
 from bomberman.realtime.engine import RtGame
@@ -23,7 +18,8 @@ from bomberman.realtime.obs_rt import apply_action, extract_observation_v2, extr
 
 DEFAULT_WEIGHTS_PATH = Path("models/rt_pure_ai/pure_ai_rt.npz")
 DEFAULT_CHECKPOINT_PATH = Path("models/rt_pure_ai/pure_ai_rt.pt")
-ACTION_NAMES = ("STAY", "UP", "DOWN", "LEFT", "RIGHT", "BOMB", "THROW")
+ACTION_NAMES = ("STAY", "UP", "DOWN", "LEFT", "RIGHT", "BOMB", "THROW",
+                "BOMB_UP", "BOMB_DOWN", "BOMB_LEFT", "BOMB_RIGHT")
 
 
 def load_pure_ai_policy(weights_path: str | Path | None = None) -> NumpyRecurrentPolicy:
@@ -67,17 +63,16 @@ class PureAiBot(BaseBot):
         """Wyłącznie argmax sieci. Pamięć GRU jest trzymana per gracz i zerowana w nowej grze."""
         rt = getattr(state, "rt", None) or {}
         obs = rt.get("raw_obs_v2")
-        spatial, scalars, mask = obs if obs is not None else extract_observation_v2_discrete(state, me, self.cfg)
+        spatial, scalars = obs if obs is not None else extract_observation_v2_discrete(state, me, self.cfg)
         if me not in self._hidden or state.tick < self._last_tick.get(me, 0) or state.tick == 0:
             self._hidden[me] = self.policy.zero_hidden()
         self._last_tick[me] = state.tick
-        idx, self._hidden[me], logits = self.policy.act(spatial, scalars, self._hidden[me], mask)
-        # Silnik dyskretny nie zna akcji THROW
-        action = Action(idx) if idx <= int(Action.BOMB) else Action.STAY
+        idx, self._hidden[me], logits = self.policy.act(spatial, scalars, self._hidden[me])
+        action = Action(idx)
         self.debug = {
             "mode": "pure_ai",
             "family": "rl",
-            "values": {n: round(float(logits[i]), 3) for i, n in enumerate(ACTION_NAMES) if mask[i]},
+            "values": {n: round(float(logits[i]), 3) for i, n in enumerate(ACTION_NAMES[: len(logits)])},
             "action": ACTION_NAMES[idx],
             "compute": {"ops": 1, "detail": "resnet_gru_v2"},
             "rationale": "argmax polityki PPO (100% sieć, bez search)",
@@ -86,7 +81,7 @@ class PureAiBot(BaseBot):
 
 
 class RtPureAiDriver:
-    """Sterownik 60 Hz: 100% czysta sieć (argmax + wyłącznie maska reguł silnika, bez BotDrivera)."""
+    """Sterownik 60 Hz: czysta sieć wybiera bez maski akcji ani ograniczeń strategicznych."""
 
     def __init__(
         self,
@@ -113,19 +108,20 @@ class RtPureAiDriver:
 
         if self.step_counter % self.frame_skip == 0:
             t0 = time.perf_counter()
-            sp, sc, mask = extract_observation_v2(game, self.pid)
-            act_idx, self._h, masked_logits = self.policy.act(sp, sc, self._h, mask, deterministic=True)
-            vals = {name: round(float(masked_logits[i]), 3) for i, name in enumerate(ACTION_NAMES) if mask[i]}
+            sp, sc = extract_observation_v2(game, self.pid)
+            act_idx, self._h, logits = self.policy.act(sp, sc, self._h, deterministic=True)
+            vals = {name: round(float(logits[i]), 3) for i, name in enumerate(ACTION_NAMES[: len(logits)])}
             wall_ms = (time.perf_counter() - t0) * 1000.0
 
             apply_action(game, self.pid, act_idx)   # ta sama funkcja co w treningu
 
-            compute = {"ops": 1, "wall_ms": round(wall_ms, 4), "cpu_ms": round(wall_ms, 4), "rss_kb": 0.0}
+            compute = {"ops": 1, "wall_ms": round(wall_ms, 4), "cpu_ms": round(wall_ms, 4), "rss_kb": round(rss_kb(), 1)}
             self.traces.append(compute)
             self.debug = {
                 "mode": "pure_ai",
                 "family": "rl",
                 "action": int(act_idx),
+                "action_name": ACTION_NAMES[act_idx] if 0 <= act_idx < len(ACTION_NAMES) else "STAY",
                 "values": vals,
                 "rationale": "argmax PPO (ResNet+GRU, 100% AI)",
                 "compute": compute,

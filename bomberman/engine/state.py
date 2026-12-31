@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -23,6 +24,11 @@ class Action(IntEnum):
     LEFT = 3
     RIGHT = 4
     BOMB = 5
+    THROW = 6
+    BOMB_UP = 7
+    BOMB_DOWN = 8
+    BOMB_LEFT = 9
+    BOMB_RIGHT = 10
 
 
 DIRECTIONS: dict[Action, tuple[int, int]] = {
@@ -30,6 +36,12 @@ DIRECTIONS: dict[Action, tuple[int, int]] = {
     Action.DOWN: (0, 1),
     Action.LEFT: (-1, 0),
     Action.RIGHT: (1, 0),
+}
+BOMB_MOVE_DIRECTIONS: dict[Action, tuple[int, int]] = {
+    Action.BOMB_UP: (0, -1),
+    Action.BOMB_DOWN: (0, 1),
+    Action.BOMB_LEFT: (-1, 0),
+    Action.BOMB_RIGHT: (1, 0),
 }
 MOVES = (Action.UP, Action.DOWN, Action.LEFT, Action.RIGHT)
 DIR4 = ((0, -1), (0, 1), (-1, 0), (1, 0))
@@ -52,6 +64,8 @@ class Player:
     can_kick: bool | None = None
     knockback_vulnerability: bool | None = None
     can_throw: bool | None = None
+    # Public role label for observations; it describes the seat occupant, not its policy internals.
+    kind: str = "human"
 
     def effective_max_bombs(self, cfg: Any) -> int:
         return self.custom_max_bombs or cfg.max_bombs
@@ -81,7 +95,7 @@ class Player:
             self.id, self.x, self.y, self.vx, self.vy, self.alive,
             self.bombs_used, self.knocked_tick,
             self.custom_max_bombs, self.custom_bomb_timer, self.custom_bomb_radius,
-            self.can_kick, self.knockback_vulnerability, self.can_throw,
+            self.can_kick, self.knockback_vulnerability, self.can_throw, self.kind,
         )
 
 
@@ -160,6 +174,6 @@ class GameState:
             dict(self.flames), dict(self.flame_info),
             self.tick, self.next_bomb_id, self.done, self.winner,
             self.floor[:] if self.floor is not None else None,
-            list(self.items) if self.items is not None else None,
-            self.rt,
+            copy.deepcopy(self.items) if self.items is not None else None,
+            copy.deepcopy(self.rt) if self.rt is not None else None,
         )

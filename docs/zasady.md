@@ -1,7 +1,7 @@
 # Zasady gry i model fizyczny
 
-Ten dokument opisuje dokładnie to, co implementuje silnik (`bomberman/engine/`).
-Każda zmiana zasad wymaga zmiany tego pliku i testów w `tests/` (przez Pull Request).
+Ten dokument opisuje zasady klasycznego silnika (`bomberman/engine/`) oraz różnice silnika realtime.
+W razie rozbieżności kod silnika jest źródłem prawdy; aktualizuj dokument po zmianie reguł.
 
 Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w nawiasach).
 
@@ -21,9 +21,10 @@ Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w n
 
 - Gra toczy się w tickach. W każdym ticku wszyscy gracze **jednocześnie** wybierają jedną akcję:
   `STAY`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `BOMB`.
-- Ruch przesuwa gracza o jedno pole, jeśli na polu docelowym nie ma ściany, skrzyni, ruchomej przeszkody,
-  bomby ani innego gracza (liczy się pozycja z początku ticku, więc gracze nie mogą zamienić się miejscami).
-- Jeśli kilku graczy chce wejść na to samo pole, wszyscy zostają w miejscu.
+- Ruch przesuwa gracza o jedno pole, jeśli pole docelowe nie zawiera ściany, skrzyni, ruchomej przeszkody
+  ani bomby, której gracz nie może kopnąć. Żywi gracze nie blokują sobie nawzajem ruchu.
+- Gracze mogą wejść na to samo pole, pozostać na nim, minąć się i zamienić miejscami w jednym ticku.
+  Każdy nadal wykonuje własną akcję; zajęcie pola przez innego gracza samo w sobie nie ogranicza ruchu ani postawienia bomby.
 - `BOMB` kładzie bombę na polu gracza, jeśli gracz ma wolną bombę (`max_bombs` = 1) i na tym polu nie ma bomby.
 - Gracz może zejść z pola z bombą, ale nie może na nie wrócić. Przy włączonym kopaniu próba wejścia
   na pole z nieruchomą bombą kopie ją (rozdział 6).
@@ -47,12 +48,12 @@ Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w n
 
 - Tryb FFA: wygrywa ostatni żywy gracz (`winner` = jego id).
 - Gdy nie ma żywych albo minie `max_ticks` (200) ticków (w realtime: `match_seconds`), jest remis (`winner = -1`).
-- Klasyczne eksperymenty CLI / Q-learning pozostają 1v1; live Godot obsługuje 2–4 graczy (max 2 ludzi).
+- Klasyczny silnik obsługuje rozgrywki turowe; live Godot obsługuje 2–4 graczy (max 2 ludzi).
 
 ## 5. Kolejność obliczeń w `step()`
 
 1. Wygaszenie ognia z poprzednich ticków.
-2. Akcje: najpierw kładzenie bomb, potem ruchy i kopnięcia (gracz 0 przed graczem 1).
+2. Akcje: najpierw kładzenie bomb, potem ruchy i kopnięcia. Ruchy nie są anulowane przez obecność ani intencję ruchu innego gracza.
 3. Fizyka: ruchome przeszkody, bomby w ruchu (w kolejności `id`), ślizgający się gracze.
 4. Zapalniki maleją o 1 (z wyjątkiem bomb położonych w tym ticku), wybuchy z reakcjami łańcuchowymi.
 5. Odrzut od wybuchów: ciała dostają prędkość, ruch zaczyna się w następnym ticku.
@@ -70,7 +71,7 @@ Gdy wszystkie są wyłączone, gra jest dokładnie wariantem podstawowym.
 
 - Jednostka długości to jedno pole, jednostka czasu to jeden tick, prędkość to pola/tick.
 - Ciała dynamiczne: bomby (`mass_bomb` = 1) i gracze w ślizgu (`mass_player` = 2).
-  Gracz, który się nie ślizga, stoi pewnie na ziemi i dla innych ciał jest nieruchomą przeszkodą.
+  Gracze nie są przeszkodami dla siebie ani dla ruchu bomb; mogą się pokrywać z innym graczem lub bombą.
 - Ruchome przeszkody to ciała kinematyczne: mają zadany ruch, nie reagują na zderzenia
   (zachowują się jak ciało o nieskończonej masie), a jedynie zmieniają kierunek po kontakcie.
 - Pozycje i prędkości są ciągłe (liczby zmiennoprzecinkowe). Ruch odbywa się zawsze wzdłuż jednej osi
@@ -102,7 +103,7 @@ Gdy ciało dojdzie do punktu kontaktu w trakcie ticku, liczony jest dokładny cz
 rozwiązywane jest zderzenie, a pozostały czas ticku jest symulowany dalej (najwyżej 4 zderzenia na tick).
 
 - Ściana lub skrzynia: `v' = −e_w · v` (`restitution_wall` = 0,5 dla bomb; gracze się nie odbijają, `e = 0`).
-- Stojący gracz: bomba (lub ślizgający się gracz) zatrzymuje się (`v' = 0`). Gracz jest zakotwiczony w ziemi.
+- Gracz i bomba nie rozstrzygają zderzenia między sobą. Ruchome przeszkody nadal traktują gracza jako obiekt kolizyjny.
 - Dwa ciała dynamiczne o masach `m1`, `m2` i prędkościach `v1`, `v2` (`restitution_body` = 1):
   - `v1' = (m1·v1 + m2·v2 − m2·e·(v1 − v2)) / (m1 + m2)`
   - `v2' = (m1·v1 + m2·v2 + m1·e·(v1 − v2)) / (m1 + m2)`
@@ -145,7 +146,7 @@ Fizyka wbudowana w Godota nie pozwala na tanie skopiowanie świata i przewinięc
 ## 7. Dwa silniki: dyskretny i czasu rzeczywistego
 
 - **Dyskretny** (`bomberman/engine`, `step()`): jedna akcja na tick. Służy do eksperymentów, testów
-  i Q-learningu, więc zostaje bez zmian (tryb `--engine=classic` w Godocie).
+  i botów kratkowych (tryb `--engine=classic` w Godocie). Gracze nie blokują sobie nawzajem pól.
 - **Czasu rzeczywistego** (`bomberman/realtime`): stały krok 60 Hz, ruch ciągły. To domyślny tryb gry na żywo.
 
 ## 8. Silnik czasu rzeczywistego
@@ -203,7 +204,9 @@ Nowa nagroda to wpis w `POWERUPS` (`bomberman/realtime/items.py`) i jej nazwa w 
 
 ### 8.5. Boty w czasie rzeczywistym
 
-Boty (`planner`, `montecarlo`, `randomsafe`, `random`, `qlearner`) nadal myślą w ticki logiczne. Adapter `BotDriver`
+Boty (`planner`, `montecarlo`, `randomsafe`, `random`) nadal podejmują decyzje kratkowe. Adapter `BotDriver`
 robi z silnika zachowawczy snapshot dyskretny (czas do wybuchu zaokrąglony w dół, ogień w górę z zapasem 0,2 s),
 liczy decyzję w osobnym wątku i steruje ruchem do pola docelowego (`Control.stop_at`), więc nie blokuje pętli 60 Hz.
-Gdy nagrody są włączone, bot bez ważniejszego zajęcia idzie po najbliższą bezpieczną nagrodę (BFS do 8 pól).
+Gdy nagrody są włączone, adapter może prowadzić bota po najbliższą bezpieczną nagrodę (BFS do 8 pól), chyba że bot obsługuje nagrody samodzielnie.
+Pure AI działa przez osobny sterownik. Sieć dostaje obserwację bez maski legalności i bez pól mówiących, czy BOMB/THROW są w tej chwili dozwolone. Każde z 11 wyjść może zostać wybrane; skutki nieudanego ruchu lub akcji rozstrzyga silnik, a trening uczy się z wyniku.
+Gracze nie blokują sobie ruchu w realtime ani w silniku klasycznym. Mogą dzielić pole, przejść przez siebie i postawić bombę na polu zajmowanym przez gracza; przeszkodami są teren, bomby i mechaniczne przeszkody właściwe dla danego trybu. Śmierć gracza nie zostawia blokującego pola.

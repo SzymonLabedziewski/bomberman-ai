@@ -109,6 +109,8 @@ def play_measured(cfg: GameConfig, bots: Sequence[Bot], seed: int,
                   state: GameState | None = None) -> tuple[GameState, list[PlayerStats]]:
     """Rozgrywa jedną grę do końca i zwraca stan końcowy oraz metryki obu graczy."""
     state = state if state is not None else new_game(cfg, seed)
+    for player, bot in zip(state.players, bots):
+        player.kind = str(getattr(bot, "name", "human"))
     horizon = default_horizon(cfg)
     stats = [PlayerStats(), PlayerStats()]
     while not state.done:
@@ -237,6 +239,8 @@ def play_realtime_measured(
 
     n_players = len(bots)
     game = RtGame(rt_cfg, seed, n_players=n_players)
+    for player, bot in zip(game.state.players, bots):
+        player.kind = str(getattr(bot, "name", "human"))
     drivers = []
     for pid, b in enumerate(bots):
         if getattr(b, "name", "") == "pure_ai":

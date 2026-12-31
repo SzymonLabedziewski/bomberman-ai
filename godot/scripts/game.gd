@@ -9,8 +9,9 @@ const SPEEDS := [1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0]
 const PLAYER_HEX := ["4ea8ff", "ff5d73", "3dcc8a", "e8a838"]
 const MODE_NAMES := {
 	"escape": "ucieczka", "survive": "ratunek (brak ucieczki)", "attack": "atak", "approach": "podchodzenie",
+	"flank": "flankowanie", "kick": "kopnięcie",
 	"yield": "ustępowanie pola", "wait": "czekanie", "stunned": "ogłuszony", "montecarlo": "symulacje",
-	"exploit": "Q exploit", "explore": "Q explore", "random": "losowy", "randomsafe": "losowy bezpieczny",
+	"random": "losowy", "randomsafe": "losowy bezpieczny",
 	"loot": "zbieranie nagrody",
 	"pure_ai": "Pure AI (100% sieć)",
 }
@@ -48,6 +49,7 @@ var _rt_floor: Array = []
 var _rt_debug: Dictionary = {}
 var _snap_arrival := 0
 var _snap_interval := 0.016
+var _prev_snap_t := -1.0
 var _last_info_ms := 0
 
 
@@ -192,7 +194,12 @@ func _on_rt_snapshot(msg: Dictionary) -> void:
 		_rt_debug = msg["debug"]
 	msg["debug"] = _rt_debug
 	var now := Time.get_ticks_msec()
-	_snap_interval = clampf(float(now - _snap_arrival) / 1000.0, 0.008, 0.1)
+	var sim_t := float(msg.get("t", -1.0))
+	if _prev_snap_t >= 0.0 and sim_t > _prev_snap_t:
+		_snap_interval = clampf(sim_t - _prev_snap_t, 0.008, 0.1)
+	else:
+		_snap_interval = clampf(float(now - _snap_arrival) / 1000.0, 0.008, 0.1)
+	_prev_snap_t = sim_t
 	_snap_arrival = now
 	board.push_realtime(msg)
 	if first:
@@ -214,6 +221,7 @@ func _on_rematch() -> void:
 		return
 	board.state = {}
 	board.prev = {}
+	_prev_snap_t = -1.0
 	_start_live()
 
 

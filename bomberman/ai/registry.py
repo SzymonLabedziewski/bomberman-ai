@@ -8,7 +8,7 @@ from bomberman.ai.base import Bot
 from bomberman.config import GameConfig
 
 BOT_NAMES = [
-    "random", "randomsafe", "planner", "montecarlo", "qlearner", "pure_ai",
+    "random", "randomsafe", "planner", "montecarlo", "pure_ai",
 ]
 
 LABELS = {
@@ -16,8 +16,7 @@ LABELS = {
     "randomsafe": "RandomSafe",
     "planner": "Planner",
     "montecarlo": "MonteCarlo",
-    "qlearner": "Q-Learning (AI)",
-    "pure_ai": "Pure AI (sieć RL)",
+    "pure_ai": "Pure AI",
     "human": "Człowiek",
 }
 
@@ -26,7 +25,6 @@ FAMILIES = {
     "randomsafe": "random",
     "planner": "search",
     "montecarlo": "search",
-    "qlearner": "rl",
     "pure_ai": "rl",
 }
 
@@ -44,16 +42,6 @@ def make_bot(name: str, cfg: GameConfig, seed: int = 0, **params: Any) -> Bot:
     if name == "montecarlo":
         from bomberman.ai.montecarlo_bot import MonteCarloBot
         return MonteCarloBot(cfg, seed, **params)
-    if name == "qlearner":
-        from bomberman.ai.q_table import DEFAULT_PHYSICS_TABLE_PATH, DEFAULT_TABLE_PATH, QTable
-        from bomberman.ai.qlearner_bot import QLearnerBot
-        if "table" not in params and "table_path" not in params:
-            use_phys_table = cfg.physics.kick or cfg.physics.knockback
-            path = DEFAULT_PHYSICS_TABLE_PATH if use_phys_table else DEFAULT_TABLE_PATH
-            if path.exists():
-                return QLearnerBot(cfg, seed, table_path=path, **params)
-            return QLearnerBot(cfg, seed, table=QTable(), **params)
-        return QLearnerBot(cfg, seed, **params)
     if name == "pure_ai":
         from bomberman.realtime.ai_driver import PureAiBot
         return PureAiBot(cfg, seed, **params)

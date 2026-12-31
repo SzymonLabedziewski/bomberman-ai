@@ -5,7 +5,7 @@ extends Control
 
 const ENGINES := [
 	["realtime", "Czas rzeczywisty", "Płynny ruch 60 Hz — do grania"],
-	["classic", "Klasyczny", "Tury jak w eksperymentach i Q-learningu"],
+	["classic", "Klasyczny", "Tury na planszy"],
 ]
 const FLOORS := [
 	["grass", "Trawa", Color("3d7a4a"), "Normalny chód"],
@@ -28,10 +28,10 @@ const COL_ACCENT := Color("e8a838")
 const COL_MUTED := Color("8a93a5")
 const COL_TEXT := Color("e8eef6")
 const COL_START := Color("2f9e5f")
-const FALLBACK_BOTS := ["random", "randomsafe", "planner", "montecarlo", "qlearner", "pure_ai"]
+const FALLBACK_BOTS := ["random", "randomsafe", "planner", "montecarlo", "pure_ai"]
 const FALLBACK_LABELS := {
 	"human": "Człowiek", "random": "Random", "randomsafe": "RandomSafe", "planner": "Planner",
-	"montecarlo": "MonteCarlo", "qlearner": "Q-Learning (AI)", "pure_ai": "Pure AI (sieć RL)",
+	"montecarlo": "MonteCarlo", "pure_ai": "Pure AI",
 }
 
 # -- widżety wspólne i rozgrywki --
@@ -1709,21 +1709,6 @@ func _card(title_text: String, parent: Control) -> VBoxContainer:
 	lbl.add_theme_color_override("font_color", COL_ACCENT)
 	vbox.add_child(lbl)
 	return vbox
-
-
-func _labeled_option(text: String, parent: Control) -> OptionButton:
-	var vbox := VBoxContainer.new()
-	parent.add_child(vbox)
-	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var label := Label.new()
-	label.text = text
-	label.add_theme_font_size_override("font_size", 12)
-	label.add_theme_color_override("font_color", COL_MUTED)
-	vbox.add_child(label)
-	var option := OptionButton.new()
-	option.custom_minimum_size = Vector2(0, 34)
-	vbox.add_child(option)
-	return option
 
 
 func _spin(text: String, low: float, high: float, value: float, parent: Control) -> SpinBox:

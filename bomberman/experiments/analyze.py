@@ -16,17 +16,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from bomberman.config import PROJECT_ROOT  # noqa: E402
 from bomberman.experiments.runner import RESULTS_DIR  # noqa: E402
 
-BOT_ORDER = ["Random", "RandomSafe", "Planner", "MonteCarlo", "Q-Learning (AI)"]
+BOT_ORDER = ["Random", "RandomSafe", "Planner", "MonteCarlo", "Pure AI"]
 VARIANT_ORDER = [
     "bez fizyki",
     "bez fizyki + przeszkody",
     "z fizyką",
     "z fizyką + przeszkody",
 ]
-E6_VARIANT_ORDER = VARIANT_ORDER
 COLORS = {"win": "#4caf50", "draw": "#9e9e9e", "loss": "#e57373"}
 ASSUMED_CPU_WATTS = 15.0
 
@@ -225,152 +223,6 @@ def _plot_e4(agg: pd.DataFrame, path: Path) -> list[dict[str, Any]]:
         _chart("E4_time", "E4: czas decyzji Monte Carlo", "ms", labels,
                [_series("czas decyzji [ms]", agg["decision_ms"])], percent=False),
     ]
-
-
-def _load_training_costs(results_dir: Path) -> dict[str, Any]:
-    """Wczytuje koszty treningu modeli docelowych (`q_pure*.train.meta.json`) oraz ledger historyczny."""
-    models_dir = PROJECT_ROOT / "bomberman" / "ai" / "models"
-    no_phys_meta_path = models_dir / "q_pure.train.meta.json"
-    phys_meta_path = models_dir / "q_pure_physics.train.meta.json"
-    ledger_path = results_dir / "ai_cost_ledger.json"
-    if not ledger_path.exists():
-        ledger_path = RESULTS_DIR / "ai_cost_ledger.json"
-
-    out: dict[str, Any] = {
-        "q_pure": {},
-        "q_pure_physics": {},
-        "active_models_energy_wh": 0.0,
-        "active_models_wall_s": 0.0,
-        "active_models_cpu_s": 0.0,
-        "active_models_episodes": 0,
-        "ledger_total_energy_wh": 0.0,
-        "ledger_total_wall_s": 0.0,
-        "ledger_total_cpu_s": 0.0,
-        "ledger_total_episodes": 0,
-        "model_files_kb": {},
-    }
-    for key, p in (("q_pure", no_phys_meta_path), ("q_pure_physics", phys_meta_path)):
-        if p.exists():
-            try:
-                m = json.loads(p.read_text(encoding="utf-8"))
-                out[key] = m
-                out["active_models_energy_wh"] += float(m.get("energy_wh_est", 0.0))
-                out["active_models_wall_s"] += float(m.get("wall_seconds", 0.0))
-                out["active_models_cpu_s"] += float(m.get("cpu_seconds_est", 0.0))
-                out["active_models_episodes"] += int(m.get("episodes", 0))
-            except Exception:
-                pass
-        json_file = models_dir / f"{key}.json"
-        if json_file.exists():
-            out["model_files_kb"][key] = round(json_file.stat().st_size / 1024.0, 1)
-
-    if ledger_path.exists():
-        try:
-            led = json.loads(ledger_path.read_text(encoding="utf-8"))
-            out["ledger_total_energy_wh"] = float(led.get("total_energy_wh_est", 0.0))
-            out["ledger_total_wall_s"] = float(led.get("total_wall_seconds", 0.0))
-            out["ledger_total_cpu_s"] = float(led.get("total_cpu_seconds_est", 0.0))
-            out["ledger_total_episodes"] = int(led.get("total_episodes", 0))
-        except Exception:
-            pass
-    return out
-
-
-def _plot_efficiency_and_breakeven(both: pd.DataFrame, train_info: dict[str, Any], path: Path) -> dict[str, Any]:
-    """3-panelowy wykres: skuteczność vs czas ruchu, CPU/grę oraz próg opłacalności (Break-Even) z człowiekiem."""
-    overall = both.groupby("bot", as_index=False).agg({
-        "games": "sum",
-        "wins": "sum",
-        "draws": "sum",
-        "losses": "sum",
-        "decision_ms": "mean",
-        "decision_ms_max": "max",
-        "decision_ms_sum": "mean",
-        "cpu_ms_mean": "mean",
-        "cpu_ms_sum": "mean",
-        "energy_mwh_game": "mean",
-        "ops_mean": "mean",
-        "ops_sum": "mean",
-        "rss_kb_mean": "mean",
-    })
-    overall["win_rate"] = overall["wins"] / overall["games"].clip(lower=1)
-    labels = _ordered(overall["bot"].unique())
-    overall = overall.set_index("bot").reindex(labels).reset_index()
-
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.6))
-
-    ax0 = axes[0]
-    for _, r in overall.iterrows():
-        x = max(0.005, float(r["decision_ms"]))
-        y = float(r["win_rate"]) * 100.0
-        ax0.scatter(x, y, s=95, zorder=3, label=r["bot"])
-        ax0.annotate(r["bot"], (x, y), textcoords="offset points", xytext=(6, 5), fontsize=8.5)
-    ax0.set_xscale("log")
-    ax0.set_xlabel("Średni czas decyzji na ruch [ms, skala log]")
-    ax0.set_ylabel("Odsetek zwycięstw ogółem [%]")
-    ax0.set_title("Skuteczność vs czas ruchu")
-    ax0.set_ylim(0, 100)
-    ax0.grid(alpha=0.3)
-
-    ax1 = axes[1]
-    vals_cpu = [max(0.1, float(v)) for v in overall["cpu_ms_sum"]]
-    bars = ax1.bar(range(len(labels)), vals_cpu, color="#42a5f5")
-    ax1.set_yscale("log")
-    ax1.set_xticks(range(len(labels)))
-    ax1.set_xticklabels(labels, rotation=18, ha="right")
-    ax1.set_ylabel("Czas CPU na 1 grę [ms, skala log]")
-    ax1.set_title("Obciążenie procesora na 1 rozgrywkę")
-    ax1.grid(axis="y", alpha=0.3)
-    for b, v in zip(bars, vals_cpu):
-        ax1.text(b.get_x() + b.get_width() / 2, v * 1.12, f"{v:.0f} ms",
-                 ha="center", va="bottom", fontsize=8)
-
-    ax2 = axes[2]
-    mc_mwh = float(overall.loc[overall["bot"] == "MonteCarlo", "energy_mwh_game"].iloc[0]) \
-        if "MonteCarlo" in overall["bot"].values else 0.04
-    pl_mwh = float(overall.loc[overall["bot"] == "Planner", "energy_mwh_game"].iloc[0]) \
-        if "Planner" in overall["bot"].values else 0.001
-    ql_mwh = float(overall.loc[overall["bot"] == "Q-Learning (AI)", "energy_mwh_game"].iloc[0]) \
-        if "Q-Learning (AI)" in overall["bot"].values else 0.0008
-
-    active_wh = float(train_info.get("active_models_energy_wh") or 7.74)
-    max_games = 300_000
-    if mc_mwh > ql_mwh and active_wh > 0:
-        be_games = int((active_wh * 1000.0) / (mc_mwh - ql_mwh))
-        max_games = max(10_000, int(be_games * 1.6))
-    xs = [0, max_games // 4, max_games // 2, (3 * max_games) // 4, max_games]
-    ax2.plot(xs, [n * mc_mwh / 1000.0 for n in xs], label="MonteCarlo (0 Wh start + gra)", linewidth=2)
-    ax2.plot(xs, [n * pl_mwh / 1000.0 for n in xs], label="Planner (0 Wh start + gra)", linewidth=2)
-    ax2.plot(xs, [active_wh + n * ql_mwh / 1000.0 for n in xs],
-             label=f"Q-Learning ({active_wh:.1f} Wh trening + gra)", linewidth=2, linestyle="--")
-    if mc_mwh > ql_mwh and active_wh > 0:
-        be_n = (active_wh * 1000.0) / (mc_mwh - ql_mwh)
-        be_y = active_wh + be_n * ql_mwh / 1000.0
-        ax2.scatter([be_n], [be_y], color="red", zorder=5)
-        ax2.annotate(f"Break-even:\n~{int(round(be_n)):,} gier".replace(",", " "),
-                     (be_n, be_y), textcoords="offset points", xytext=(-55, -28), fontsize=8.5,
-                     arrowprops={"arrowstyle": "->", "color": "red"})
-    ax2.set_xlabel("Liczba rozegranych rund z człowiekiem")
-    ax2.set_ylabel("Skumulowana energia [Wh]")
-    ax2.set_title("Koszt środowiskowy: AI vs algorytmy")
-    ax2.legend(fontsize=8)
-    ax2.grid(alpha=0.3)
-
-    fig.tight_layout()
-    fig.savefig(path, dpi=130)
-    plt.close(fig)
-
-    return _chart(
-        "bot_efficiency_cost",
-        "Porównanie zasobów: czas CPU na grę [ms] i czas decyzji [ms]",
-        "ms",
-        labels,
-        [
-            _series("decyzja śr. [ms]", overall["decision_ms"]),
-            _series("CPU na grę [s]", [v / 1000.0 for v in overall["cpu_ms_sum"]]),
-        ],
-        percent=False,
-    )
 
 
 def _compare_obstacles_pair(
@@ -599,41 +451,23 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
             _plot_grouped(ch, plots / f"{cid}.png")
             charts.append(ch)
 
-    if per_bot:
-        both = pd.concat(per_bot, ignore_index=True)
-        train_info = _load_training_costs(results_dir)
-        eff_chart = _plot_efficiency_and_breakeven(both, train_info, plots / "bot_efficiency_cost.png")
-        charts.append(eff_chart)
-
-        if len(tournament_frames) >= 2:
-            combined_df = pd.concat(tournament_frames, ignore_index=True)
-            comb_pairs = aggregate_matches(combined_df, ["matchup", "bot"])
-            comb_bots = aggregate_matches(combined_df, ["bot"])
-            tables["combined_pairs"] = _records(comb_pairs)
-            tables["combined_bots"] = _records(comb_bots)
-            md += _md_table(
-                "Turniej łączny (wszystkie warianty łącznie) — wyniki par",
-                comb_pairs[comb_pairs.apply(lambda r: r["matchup"].startswith(r["bot"] + " vs"), axis=1)],
-                ["matchup", "games", "wins", "draws", "losses", "win_rate", "draw_rate", "loss_rate"],
-            )
-            md += _md_table(
-                "Turniej łączny (wszystkie warianty łącznie) — ranking i zasoby botów",
-                comb_bots,
-                ["bot", "family", "games", "wins", "draws", "losses", "win_rate",
-                 "decision_ms", "cpu_ms_sum", "ops_mean", "rss_kb_mean", "energy_mwh_game"],
-            )
-
-        be_rows = _build_breakeven_rows(both, train_info)
-        if be_rows:
-            tables["break_even"] = be_rows
-            be_df = pd.DataFrame(be_rows)
-            md += _md_table(
-                "Analiza środowiskowa i próg opłacalności (Break-Even) przy grze z człowiekiem",
-                be_df,
-                ["variant", "reference_bot", "ref_ms_game", "q_ms_game", "saved_ms_game",
-                 "saved_mwh_game", "train_energy_wh", "breakeven_games_model",
-                 "ledger_energy_wh", "breakeven_games_ledger"],
-            )
+    if per_bot and len(tournament_frames) >= 2:
+        combined_df = pd.concat(tournament_frames, ignore_index=True)
+        comb_pairs = aggregate_matches(combined_df, ["matchup", "bot"])
+        comb_bots = aggregate_matches(combined_df, ["bot"])
+        tables["combined_pairs"] = _records(comb_pairs)
+        tables["combined_bots"] = _records(comb_bots)
+        md += _md_table(
+            "Turniej łączny (wszystkie warianty łącznie) — wyniki par",
+            comb_pairs[comb_pairs.apply(lambda r: r["matchup"].startswith(r["bot"] + " vs"), axis=1)],
+            ["matchup", "games", "wins", "draws", "losses", "win_rate", "draw_rate", "loss_rate"],
+        )
+        md += _md_table(
+            "Turniej łączny (wszystkie warianty łącznie) — ranking i zasoby botów",
+            comb_bots,
+            ["bot", "family", "games", "wins", "draws", "losses", "win_rate",
+             "decision_ms", "cpu_ms_sum", "ops_mean", "rss_kb_mean", "energy_mwh_game"],
+        )
 
     df = load("E4")
     if df is not None:
@@ -663,67 +497,6 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
                         ["variant", "bot", "scenarios", "success_rate", "escapable", "escapable_rate",
                          "hopeless", "hopeless_survived", "ticks_to_safety"])
 
-    # E6: wyodrębnienie pojedynków Q-Learning (AI) ze wszystkich dostępnych turniejów
-    df_e6 = load("E6")
-    if df_e6 is None and tournament_frames:
-        combined_q = pd.concat(tournament_frames, ignore_index=True)
-        q_games = combined_q[
-            (combined_q["bot"] == "Q-Learning (AI)") | (combined_q["opponent"] == "Q-Learning (AI)")
-        ].copy()
-        if len(q_games) > 0:
-            df_e6 = q_games
-
-    if df_e6 is not None and len(df_e6) > 0:
-        ql = df_e6[df_e6["bot"] == "Q-Learning (AI)"]
-        if len(ql) > 0:
-            agg = aggregate_matches(ql, ["variant", "opponent", "bot"])
-            agg["matchup"] = "Q-Learning (AI) vs " + agg["opponent"]
-            agg = agg.sort_values(
-                ["variant", "opponent"],
-                key=lambda s: s.map(
-                    lambda v: E6_VARIANT_ORDER.index(v) if v in E6_VARIANT_ORDER
-                    else (BOT_ORDER.index(v) if v in BOT_ORDER else 99)
-                ),
-            ).reset_index(drop=True)
-            labels = [f"{r['variant']}: {r['opponent']}" for _, r in agg.iterrows()]
-            chart = _chart(
-                "E6_winrate",
-                "Q-Learning (AI) — odsetek zwycięstw i remisów vs wszystkie boty",
-                "% gier",
-                labels,
-                [_series("wygrane Q", agg["win_rate"], agg["win_lo"], agg["win_hi"]),
-                 _series("remisy Q", agg["draw_rate"]),
-                 _series("porażki Q", agg["loss_rate"], agg["loss_lo"], agg["loss_hi"])],
-            )
-            _plot_grouped(chart, plots / "E6_winrate.png")
-            charts.append(chart)
-            cost = _chart(
-                "E6_cost",
-                "Koszt decyzji Q-Learning vs przeciwnik (ms / ops)",
-                "ms",
-                labels,
-                [_series("decyzja Q [ms]", agg["decision_ms"]),
-                 _series("ops Q (śr.)", agg["ops_mean"])],
-                percent=False,
-            )
-            _plot_grouped(cost, plots / "E6_cost.png")
-            charts.append(cost)
-            opp = df_e6[df_e6["bot"] != "Q-Learning (AI)"]
-            opp_agg = aggregate_matches(opp, ["variant", "bot", "family"])
-            tables["E6_q"] = _records(agg)
-            tables["E6_opponents"] = _records(opp_agg)
-            md += _md_table(
-                "Q-Learning (AI) — bezpośrednie pojedynki i koszty (wszystkie warianty)",
-                agg,
-                ["variant", "matchup", "games", "wins", "draws", "losses", "win_rate", "draw_rate", "loss_rate",
-                 "decision_ms", "cpu_ms_sum", "ops_mean", "rss_kb_mean", "kicks_per_game"],
-            )
-            md += _md_table(
-                "Koszty przeciwników w pojedynkach z Q-Learning (AI)",
-                opp_agg,
-                ["variant", "bot", "family", "games", "win_rate", "decision_ms", "cpu_ms_sum", "ops_mean", "rss_kb_mean"],
-            )
-
     meta = {}
     for path in sorted(results_dir.glob("E*.meta.json")):
         if path.name.startswith("E_rt"):
@@ -740,56 +513,6 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
         f.write("\n".join(md) + "\n")
     print(f"Analiza: {len(charts)} wykresów w {plots}, podsumowanie w {results_dir / 'summary.json'}")
     return summary
-
-
-def _build_breakeven_rows(both: pd.DataFrame, train_info: dict[str, Any]) -> list[dict[str, Any]]:
-    """Oblicza po ilu rundach z człowiekiem zwraca się koszt treningu Q-Learningu względem MonteCarlo i Plannera."""
-    rows: list[dict[str, Any]] = []
-    ledger_wh = float(train_info.get("ledger_total_energy_wh") or 0.0)
-    q_pure_wh = float((train_info.get("q_pure") or {}).get("energy_wh_est") or 0.0)
-    q_phys_wh = float((train_info.get("q_pure_physics") or {}).get("energy_wh_est") or 0.0)
-    active_wh = float(train_info.get("active_models_energy_wh") or (q_pure_wh + q_phys_wh))
-
-    for exp, var_label, is_phys in (
-        ("E1", "bez fizyki", False),
-        ("E1_obs", "bez fizyki + przeszkody", False),
-        ("E2", "z fizyką", True),
-        ("E2_obs", "z fizyką + przeszkody", True),
-    ):
-        model_wh = (q_phys_wh if q_phys_wh > 0 else active_wh / 2) if is_phys else (q_pure_wh if q_pure_wh > 0 else active_wh / 2)
-        sub = both[both["experiment"] == exp]
-        if len(sub) == 0 or "Q-Learning (AI)" not in sub["bot"].values:
-            continue
-        q_row = sub[sub["bot"] == "Q-Learning (AI)"].iloc[0]
-        q_ms_game = float(q_row["cpu_ms_sum"])
-        q_mwh_game = float(q_row["energy_mwh_game"])
-        for ref_bot in ("MonteCarlo", "Planner"):
-            if ref_bot not in sub["bot"].values:
-                continue
-            r_row = sub[sub["bot"] == ref_bot].iloc[0]
-            ref_ms_game = float(r_row["cpu_ms_sum"])
-            ref_mwh_game = float(r_row["energy_mwh_game"])
-            saved_ms = ref_ms_game - q_ms_game
-            saved_mwh = ref_mwh_game - q_mwh_game
-            if saved_mwh > 1e-9:
-                be_model = int(math.ceil((model_wh * 1000.0) / saved_mwh))
-                be_ledger = int(math.ceil((ledger_wh * 1000.0) / saved_mwh))
-            else:
-                be_model = -1
-                be_ledger = -1
-            rows.append({
-                "variant": var_label,
-                "reference_bot": ref_bot,
-                "ref_ms_game": round(ref_ms_game, 1),
-                "q_ms_game": round(q_ms_game, 1),
-                "saved_ms_game": round(saved_ms, 1),
-                "saved_mwh_game": round(saved_mwh, 4),
-                "train_energy_wh": round(model_wh, 2),
-                "breakeven_games_model": be_model,
-                "ledger_energy_wh": round(ledger_wh, 2),
-                "breakeven_games_ledger": be_ledger,
-            })
-    return rows
 
 
 def _records(df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -823,10 +546,6 @@ HEADERS = {
     "escapable": "do uniknięcia", "escapable_rate": "przeżyte (do uniknięcia)", "hopeless": "bez wyjścia",
     "hopeless_survived": "przeżyte bez wyjścia", "ticks_to_safety": "ticki do bezp. pola",
     "reference_bot": "bot odniesienia", "ref_ms_game": "CPU odniesienia/grę [ms]",
-    "q_ms_game": "CPU Q-Learning/grę [ms]", "saved_ms_game": "oszczędność CPU/grę [ms]",
-    "saved_mwh_game": "oszczędność energii/grę [mWh]", "train_energy_wh": "koszt treningu modelu [Wh]",
-    "breakeven_games_model": "próg zwrotu (1 model) [gier]",
-    "ledger_energy_wh": "całkowity koszt R&D [Wh]", "breakeven_games_ledger": "próg zwrotu (całe R&D) [gier]",
     "wr_no_obs": "WR (bez przeszkód)", "wr_obs": "WR (+ przeszkody)", "wr_diff_pp": "zmiana WR [p.p.]",
     "esc_no_obs": "ucieczki (bez przeszk.)", "esc_obs": "ucieczki (+ przeszk.)",
     "suic_no_obs": "samob./100t (bez)", "suic_obs": "samob./100t (+ przeszk.)",

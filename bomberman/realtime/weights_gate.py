@@ -1,4 +1,8 @@
-"""Jednolity kontrakt walidacji (N=60 -> N=150) i atomowej promocji wag produkcyjnych."""
+"""Ocena wag Pure AI na historycznym protokole `heldout_v3`.
+
+Gry testowe obejmują cały zakres ustawień menu: plansze kwadratowe i prostokątne, 2-4 graczy, różne gęstości skrzyń,
+pule nagród i zapalniki. Każdy oceniany bot gra dokładnie te same mecze, więc wyniki są porównywalne.
+"""
 
 from __future__ import annotations
 
@@ -7,30 +11,69 @@ import json
 import math
 import multiprocessing as mp
 import os
-import shutil
+import random
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from bomberman.realtime.config import load_realtime_config
+from bomberman.realtime.config import POWERUP_KEYS, RealtimeConfig, load_realtime_config
 
 PROD_DIR = Path("models/rt_pure_ai")
 PROD_NPZ = PROD_DIR / "pure_ai_rt.npz"
 PROD_PT = PROD_DIR / "pure_ai_rt.pt"
-PROD_META = PROD_DIR / "pure_ai_rt.meta.json"
-PROTOCOL = "heldout_v2"   # wyniki z innego protokołu (np. stary DQN) nie są porównywalne
+PROTOCOL = "heldout_v3"   # wyniki z innego protokołu nie są porównywalne
 
-MIN_PROMOTE_STEPS = 200_000
-MIN_VAL_FLOOR = 0.05
-MIN_BOMBS_PER_GAME = 1.5
-MIN_ACTIVE_WR_RS = 0.25
-MAX_SELF_KILL_RATE = 0.25
+# Waga przeciwnika w `val_score`; "ref" to zamrożone wagi odniesienia (np. v6)
+_OPP_WEIGHTS = {"planner": 0.30, "montecarlo": 0.30, "randomsafe": 0.10, "ref": 0.30}
+_OPP_SEED = {"planner": 0, "montecarlo": 7, "randomsafe": 13, "ref": 19}
+BOTS = ("planner", "montecarlo", "randomsafe")
 
-_EVAL_OPPS = ("planner", "montecarlo", "randomsafe")
+# Długości list są względnie pierwsze, więc kolejne gry mieszają wszystkie ustawienia ze sobą
+_EVAL_PLAYERS = (2, 2, 3, 4)
+_EVAL_BOARDS = ((7, 7), (9, 9), (11, 11), (13, 13), (15, 15), (7, 13), (15, 9))
+_EVAL_DENSITY = (0.10, 0.25, 0.40, 0.55, 0.70)
+_EVAL_POWERUPS: tuple[tuple[tuple[str, ...], float], ...] = (
+    (POWERUP_KEYS, 0.3), (POWERUP_KEYS, 0.5), ((), 0.0), (("bomb_up", "fire_up"), 0.5), (POWERUP_KEYS, 0.7),
+    (("speed_up", "kick", "throw"), 0.5), (POWERUP_KEYS, 1.0), (("fire_up", "kick"), 0.8), (POWERUP_KEYS, 0.4),
+)
 _EVAL_FLOORS = ("grass", "ice", "sand", "mixed")
-_EVAL_SIZES = (9, 9, 11, 11, 13)
+_EVAL_FUSE = (5, 5, 5, 3, 8)
+_EVAL_SECONDS = 75.0
+
+
+def eval_scenario(i: int) -> tuple[RealtimeConfig, int]:
+    """Warunki i-tej gry testowej: konfiguracja i liczba graczy."""
+    base = load_realtime_config()
+    w, h = _EVAL_BOARDS[i % len(_EVAL_BOARDS)]
+    kinds, rate = _EVAL_POWERUPS[i % len(_EVAL_POWERUPS)]
+    cfg = replace(
+        base,
+        floor=_EVAL_FLOORS[(i // 4) % len(_EVAL_FLOORS)],
+        powerups=bool(kinds),
+        powerup_rate=rate,
+        powerup_kinds=kinds or POWERUP_KEYS,
+        match_seconds=_EVAL_SECONDS,
+        game=replace(base.game, width=w, height=h, box_density=_EVAL_DENSITY[i % len(_EVAL_DENSITY)],
+                     bomb_timer=_EVAL_FUSE[(i // 5) % len(_EVAL_FUSE)]),
+    )
+    return cfg, _EVAL_PLAYERS[i % len(_EVAL_PLAYERS)]
+
+
+def _slices(cfg: RealtimeConfig, n_players: int) -> dict[str, str]:
+    g = cfg.game
+    area = g.width * g.height
+    kinds = "brak" if not cfg.powerups else "pełna pula" if len(cfg.powerup_kinds) == len(POWERUP_KEYS) else "część puli"
+    return {
+        "gracze": str(n_players),
+        "plansza": "mała" if area <= 81 else "średnia" if area <= 135 else "duża",
+        "kształt": "kwadrat" if g.width == g.height else "prostokąt",
+        "skrzynie": f"{g.box_density:.2f}",
+        "nagrody": kinds,
+        "zapalnik": f"{g.bomb_timer} ticków",
+        "podłoże": cfg.floor,
+    }
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float, float]:
@@ -43,136 +86,128 @@ def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float, float]:
     return p, max(0.0, center - half), min(1.0, center + half)
 
 
-def _eval_single_game(payload: tuple[int, int, str, str, int]) -> dict[str, Any]:
-    i, base_seed, weights_path, opp_name, ai_seat = payload
+def _make_bot(name: str, cfg: RealtimeConfig, seed: int) -> Any:
+    """`name`: planner, montecarlo, randomsafe albo ścieżka do wag."""
     from bomberman.ai.baselines import RandomSafeBot
     from bomberman.ai.montecarlo_bot import MonteCarloBot
     from bomberman.ai.planner_bot import PlannerBot
-    from bomberman.experiments.metrics import play_realtime_measured
     from bomberman.realtime.ai_driver import PureAiBot
 
-    seed = base_seed + i * 31 + (0 if opp_name == "planner" else 7 if opp_name == "montecarlo" else 13)
-    floor = _EVAL_FLOORS[i % len(_EVAL_FLOORS)]
-    board = _EVAL_SIZES[i % len(_EVAL_SIZES)]
-    box_d = round(0.20 + 0.30 * ((i * 3) % 10) / 10.0, 2)
-    base_cfg = replace(load_realtime_config(), powerups=True, match_seconds=60.0)
-    cfg = replace(
-        base_cfg,
-        floor=floor,
-        game=replace(base_cfg.game, box_density=box_d, width=board, height=board),
-    )
+    if name == "planner":
+        return PlannerBot(cfg.game, seed=seed)
+    if name == "montecarlo":
+        return MonteCarloBot(cfg.game, seed=seed, realtime=True)
+    if name == "randomsafe":
+        return RandomSafeBot(cfg.game, seed=seed)
+    return PureAiBot(cfg.game, seed=seed, weights_path=name)
 
-    ai_bot = PureAiBot(cfg.game, seed=seed, weights_path=weights_path)
-    if opp_name == "planner":
-        opp = PlannerBot(cfg.game, seed=seed + 1)
-    elif opp_name == "montecarlo":
-        opp = MonteCarloBot(cfg.game, seed=seed + 1, realtime=True)
-    else:
-        opp = RandomSafeBot(cfg.game, seed=seed + 1)
 
-    bots = [ai_bot, opp] if ai_seat == 0 else [opp, ai_bot]
+def _eval_single_game(payload: tuple[int, int, str, str, str, int]) -> dict[str, Any]:
+    """Jedna gra ocenianego bota (`subject`) z przeciwnikami jednego rodzaju. `players`=0: liczba ze scenariusza."""
+    from bomberman.experiments.metrics import play_realtime_measured
+
+    i, base_seed, subject, opp_name, ref, players = payload
+    seed = base_seed + i * 31 + _OPP_SEED[opp_name]
+    cfg, n_players = eval_scenario(i)
+    n_players = players or n_players
+    seat = random.Random(seed).randrange(n_players)
+    rival = ref if opp_name == "ref" else opp_name
+    bots = [_make_bot(subject if pid == seat else rival, cfg, seed + pid) for pid in range(n_players)]
     game, stats = play_realtime_measured(cfg, bots, seed=seed)
-    ai_st = stats[ai_seat]
-    bombs = int(ai_st.bombs_placed)
-    winner = game.winner
-    won = winner == ai_seat
-    draw = winner == -1
+    st = stats[seat]
+    won = game.winner == seat
     return {
         "opponent": opp_name,
-        "ai_seat": ai_seat,
         "won": won,
-        "active_win": won and bombs >= 1,
-        "draw": draw,
-        "self_kill": bool(ai_st.self_kill),
-        "bombs": bombs,
-        "boxes": int(ai_st.boxes_destroyed),
-        "powerups": int(ai_st.powerups_picked),
-        "survival_s": float(ai_st.survival_time_s),
-        "decision_ms": float(ai_st.decision_ms_mean),
+        "active_win": won and (st.bombs_placed + st.kicks + st.throws) > 0,
+        # Na 3-4 osoby gra bywa nierozstrzygnięta już po śmierci bota: to jego porażka, nie remis
+        "draw": game.winner == -1 and st.placement == 1,
+        "self_kill": bool(st.self_kill),
+        "bombs": int(st.bombs_placed),
+        "survival_s": float(st.survival_time_s),
+        "decision_ms": float(st.decision_ms_mean),
+        "slices": _slices(cfg, n_players),
+    }
+
+
+def _rates(rows: list[dict[str, Any]]) -> dict[str, float]:
+    n = max(1, len(rows))
+    win, draw, sk = (sum(int(r[k]) for r in rows) / n for k in ("won", "draw", "self_kill"))
+    return {"n": len(rows), "win": round(win, 4), "loss": round(1.0 - win - draw, 4) if rows else 0.0,
+            "draw": round(draw, 4), "self_kill": round(sk, 4)}
+
+
+def summarize_games(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Wyniki łączne, na przeciwnika i na przekrój. `val_se` to błąd standardowy `val_score`."""
+    opps = [o for o in _OPP_WEIGHTS if any(r["opponent"] == o for r in rows)]
+    weight_sum = sum(_OPP_WEIGHTS[o] for o in opps)
+    score = var = 0.0
+    out: dict[str, Any] = {}
+    for o in opps:
+        sub = [r for r in rows if r["opponent"] == o]
+        pts = [float(r["active_win"]) - 0.50 * r["self_kill"] - 0.25 * r["draw"] for r in sub]
+        mean = sum(pts) / len(pts)
+        w = _OPP_WEIGHTS[o] / weight_sum
+        score += w * mean
+        var += w * w * sum((x - mean) ** 2 for x in pts) / len(pts) ** 2
+        out[f"active_wr_{o}"] = round(sum(int(r["active_win"]) for r in sub) / len(sub), 4)
+        out[f"loss_{o}"] = _rates(sub)["loss"]
+    total = _rates(rows)
+    n = len(rows)
+    active, lo, hi = wilson_ci(sum(int(r["active_win"]) for r in rows), n)
+    slices: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        for name, value in r["slices"].items():
+            slices.setdefault(name, {}).setdefault(value, []).append(r)
+    return {
+        "protocol": PROTOCOL,
+        "total_games": n,
+        "win_rate": total["win"],
+        "loss_rate": total["loss"],
+        "draw_rate": total["draw"],
+        "self_kill_rate": total["self_kill"],
+        "active_wr_total": round(active, 4),
+        "active_wr_ci95": [round(lo, 4), round(hi, 4)],
+        **out,
+        "bombs_per_game": round(sum(r["bombs"] for r in rows) / max(1, n), 2),
+        "avg_survival_s": round(sum(r["survival_s"] for r in rows) / max(1, n), 2),
+        "avg_decision_ms": round(sum(r["decision_ms"] for r in rows) / max(1, n), 3),
+        "val_score": round(score, 4),
+        "val_se": round(math.sqrt(var), 4),
+        "slices": {name: {v: _rates(rs) for v, rs in sorted(vals.items())} for name, vals in slices.items()},
     }
 
 
 def run_heldout_eval(
     weights_path: str | Path,
-    games_per_opp: int = 20,
+    games_per_opp: int = 32,
     base_seed: int = 990_000,
     workers: int = 8,
+    ref: str | Path | None = None,
+    opponents: tuple[str, ...] | None = None,
+    players: int = 0,
 ) -> dict[str, Any]:
-    """Ewaluacja z rotacją stron P0/P1, zróżnicowanymi rozmiarami (9x9-13x13) i 95% CI Wilsona."""
-    # Miejsce zmienia się co 4 gry, a podłoże co grę: każde podłoże jest grane z obu stron.
-    payloads = [
-        (i, base_seed, str(weights_path), opp, (i // len(_EVAL_FLOORS)) % 2)
-        for opp in _EVAL_OPPS
-        for i in range(games_per_opp)
-    ]
+    """Ocena bota (wagi albo nazwa z `BOTS`) na mapach spoza treningu.
+
+    `ref`: wagi odniesienia jako dodatkowy przeciwnik. `players`: wymuszona liczba graczy (0 = 2-4 ze scenariusza).
+    """
+    if opponents is None:
+        opponents = BOTS + (("ref",) if ref else ())
+    if "ref" in opponents and not ref:
+        raise ValueError("przeciwnik 'ref' wymaga podania wag odniesienia")
+    for path in (weights_path, ref):
+        if path and str(path) not in BOTS and not Path(path).exists():
+            raise FileNotFoundError(path)
+    payloads = [(i, base_seed, str(weights_path), opp, str(ref or ""), players)
+                for opp in opponents for i in range(games_per_opp)]
     # Po jednym wątku BLAS na proces (dziedziczone przez spawn)
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ.setdefault(var, "1")
-    by_opp: dict[str, dict[str, float]] = {
-        opp: {"n": 0, "wins": 0, "active": 0, "draws": 0, "sk": 0, "bombs": 0, "surv": 0.0, "ms": 0.0}
-        for opp in _EVAL_OPPS
-    }
     ctx = mp.get_context("spawn")
     with ProcessPoolExecutor(max_workers=max(1, min(workers, len(payloads))), mp_context=ctx) as pool:
         futs = [pool.submit(_eval_single_game, p) for p in payloads]
-        for f in as_completed(futs):
-            r = f.result()
-            b = by_opp[str(r["opponent"])]
-            b["n"] += 1
-            b["wins"] += int(r["won"])
-            b["active"] += int(r["active_win"])
-            b["draws"] += int(r["draw"])
-            b["sk"] += int(r["self_kill"])
-            b["bombs"] += int(r["bombs"])
-            b["surv"] += float(r["survival_s"])
-            b["ms"] += float(r["decision_ms"])
-
-    total_n = sum(int(b["n"]) for b in by_opp.values())
-    total_active = sum(int(b["active"]) for b in by_opp.values())
-    total_draws = sum(int(b["draws"]) for b in by_opp.values())
-    total_sk = sum(int(b["sk"]) for b in by_opp.values())
-    total_bombs = sum(int(b["bombs"]) for b in by_opp.values())
-    total_wins = sum(int(b["wins"]) for b in by_opp.values())
-
-    act_p = by_opp["planner"]["active"] / max(1, by_opp["planner"]["n"])
-    act_mc = by_opp["montecarlo"]["active"] / max(1, by_opp["montecarlo"]["n"])
-    act_rs = by_opp["randomsafe"]["active"] / max(1, by_opp["randomsafe"]["n"])
-    draw_rate = total_draws / max(1, total_n)
-    sk_rate = total_sk / max(1, total_n)
-    bombs_pg = total_bombs / max(1, total_n)
-
-    weighted_active = 0.40 * act_p + 0.40 * act_mc + 0.20 * act_rs
-    val_score = weighted_active - 0.50 * sk_rate - 0.25 * draw_rate
-    wr_p, wr_lo, wr_hi = wilson_ci(total_active, total_n)
-
-    return {
-        "protocol": PROTOCOL,
-        "total_games": total_n,
-        "win_rate": total_wins / max(1, total_n),
-        "active_wr_total": round(wr_p, 4),
-        "active_wr_ci95": [round(wr_lo, 4), round(wr_hi, 4)],
-        "active_wr_planner": round(act_p, 4),
-        "active_wr_montecarlo": round(act_mc, 4),
-        "active_wr_randomsafe": round(act_rs, 4),
-        "draw_rate": round(draw_rate, 4),
-        "self_kill_rate": round(sk_rate, 4),
-        "bombs_per_game": round(bombs_pg, 2),
-        "avg_survival_s": round(sum(b["surv"] for b in by_opp.values()) / max(1, total_n), 2),
-        "avg_decision_ms": round(sum(b["ms"] for b in by_opp.values()) / max(1, total_n), 3),
-        "val_score": round(val_score, 4),
-    }
-
-
-def read_disk_best_score(meta_path: Path = PROD_META) -> float:
-    if not meta_path.exists():
-        return -1.0
-    try:
-        data = json.loads(meta_path.read_text(encoding="utf-8"))
-        if data.get("protocol") != PROTOCOL:
-            return -1.0
-        return float(data.get("val_score", -1.0))
-    except Exception:
-        return -1.0
+        rows = [f.result() for f in as_completed(futs)]
+    return summarize_games(rows)
 
 
 def check_and_promote(
@@ -181,59 +216,79 @@ def check_and_promote(
     total_env_steps: int,
     eval_metrics: dict[str, Any],
     *,
-    prod_pt: Path = PROD_PT,
-    prod_npz: Path = PROD_NPZ,
-    prod_meta: Path = PROD_META,
+    prod_pt: Path | None = None,
+    prod_npz: Path | None = None,
+    prod_meta: Path | None = None,
+    to_beat: float | None = None,
 ) -> tuple[bool, str]:
-    """4-warunkowa bramka atomowej promocji do ścieżki produkcyjnej."""
-    if total_env_steps < MIN_PROMOTE_STEPS:
-        return False, f"staż {total_env_steps} < {MIN_PROMOTE_STEPS} kroków"
-    if eval_metrics["bombs_per_game"] < MIN_BOMBS_PER_GAME:
-        return False, f"pasywny model: bombs/game={eval_metrics['bombs_per_game']:.2f} < {MIN_BOMBS_PER_GAME}"
-    if eval_metrics["active_wr_randomsafe"] < MIN_ACTIVE_WR_RS:
-        return False, f"aktywne WR vs RS={eval_metrics['active_wr_randomsafe']:.2f} < {MIN_ACTIVE_WR_RS}"
-    if eval_metrics["self_kill_rate"] > MAX_SELF_KILL_RATE:
-        return False, f"self_kill={eval_metrics['self_kill_rate']:.2f} > {MAX_SELF_KILL_RATE}"
+    """Pozostawione jako zgodny punkt wejścia; awans wymaga przyszłego benchmarku użytkownika."""
+    return False, "awans produkcyjny jest wstrzymany do czasu zdefiniowania pełnego benchmarku Pure AI"
 
-    disk_best = read_disk_best_score(prod_meta)
-    threshold = max(MIN_VAL_FLOOR, disk_best)
-    score = float(eval_metrics["val_score"])
-    if score <= threshold:
-        return False, f"val_score={score:.4f} <= próg {threshold:.4f} (disk_best={disk_best:.4f})"
 
-    prod_npz.parent.mkdir(parents=True, exist_ok=True)
-    old = [p for p in (prod_npz, prod_pt, prod_meta) if p.exists()]
-    if old:
-        backup = prod_npz.parent / "backup_promotions" / time.strftime("%Y%m%d_%H%M%S")
-        backup.mkdir(parents=True, exist_ok=True)
-        for p in old:
-            shutil.copy2(p, backup / p.name)
-    tmp_npz = prod_npz.with_name(prod_npz.name + ".tmp")
-    shutil.copy2(candidate_npz, tmp_npz)
-    os.replace(tmp_npz, prod_npz)
+def _print_report(results: dict[str, dict[str, Any]]) -> None:
+    names = list(results)
+    width = max(12, *(len(n) for n in names)) + 2
+    print("\n" + "bot".ljust(width) + "".join(h.rjust(12) for h in ("wygrane", "porażki", "remisy", "samobój.", "bomby/grę", "val_score")))
+    for n in names:
+        r = results[n]
+        cells = [f"{100 * r[k]:.1f}%" for k in ("win_rate", "loss_rate", "draw_rate", "self_kill_rate")]
+        cells += [f"{r['bombs_per_game']:.1f}", f"{r['val_score']:.3f}"]
+        print(n.ljust(width) + "".join(c.rjust(12) for c in cells))
+    print("\nPrzekroje (wygrane / porażki / samobójstwa, %):")
+    first = results[names[0]]["slices"]
+    label = 26
+    print(" " * label + "".join(n.rjust(max(20, width)) for n in names))
+    for name, values in first.items():
+        for v in values:
+            cells = []
+            for n in names:
+                c = results[n]["slices"].get(name, {}).get(v)
+                cells.append(f"{100 * c['win']:.0f} / {100 * c['loss']:.0f} / {100 * c['self_kill']:.0f}" if c else "-")
+            print(f"{name}: {v}".ljust(label) + "".join(c.rjust(max(20, width)) for c in cells))
 
-    if candidate_pt.exists():
-        tmp_pt = prod_pt.with_name(prod_pt.name + ".tmp")
-        shutil.copy2(candidate_pt, tmp_pt)
-        os.replace(tmp_pt, prod_pt)
 
-    meta_payload = {"promoted_from": str(candidate_npz), "total_env_steps": total_env_steps, **eval_metrics}
-    tmp_meta = prod_meta.with_name(prod_meta.name + ".tmp")
-    tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_meta, prod_meta)
-    return True, f"AWANS PRODUKCYJNY! val_score={score:.4f} > {threshold:.4f}"
+def _label(path: str) -> str:
+    p = Path(path)
+    return path if path in BOTS else f"{p.parent.name}/{p.stem}"
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Ewaluacja wag Pure AI na osobnych ziarnach (95% CI Wilsona)")
-    p.add_argument("--weights", default=str(PROD_NPZ), help="plik .npz")
-    p.add_argument("--games", type=int, default=50, help="gry na przeciwnika")
-    p.add_argument("--workers", type=int, default=12)
+    p = argparse.ArgumentParser(description="Ocena wag Pure AI na mapach spoza treningu")
+    p.add_argument("--weights", nargs="+", default=[str(PROD_NPZ)],
+                   help=f"pliki .npz albo nazwy botów {BOTS}; wszystkie grają te same mecze")
+    p.add_argument("--ref", default="", help="wagi odniesienia jako czwarty przeciwnik")
+    p.add_argument("--duel", default="", help="zamiast pełnego testu: tylko 1v1 przeciwko tym wagom")
+    p.add_argument("--games", type=int, default=100, help="gry na przeciwnika")
+    p.add_argument("--workers", type=int, default=16)
     p.add_argument("--base-seed", type=int, default=5_000_000)
+    p.add_argument("--out", default="", help="zapis pełnych wyników do pliku JSON")
+    p.add_argument("--promote", action="store_true",
+                   help="wstaw pierwsze wagi do gry, jeśli są wyraźnie lepsze od obecnych")
     args = p.parse_args(argv)
-    if not Path(args.weights).exists():
-        p.error(f"brak pliku {args.weights}")
-    print(json.dumps(run_heldout_eval(args.weights, args.games, args.base_seed, args.workers), indent=2))
+    if args.base_seed + args.games * 31 >= 10_000_000:
+        p.error("ziarna od 10 mln należą do treningu; zmniejsz --base-seed albo --games")
+    if args.promote:
+        p.error("awans produkcyjny jest wstrzymany do czasu zdefiniowania pełnego benchmarku Pure AI")
+    for path in [*args.weights, args.ref, args.duel]:
+        if path and path not in BOTS and not Path(path).exists():
+            p.error(f"brak pliku {path}")
+    todo = list(dict.fromkeys(args.weights))
+    results: dict[str, dict[str, Any]] = {}
+    for path in todo:
+        t0 = time.perf_counter()
+        if args.duel:
+            res = run_heldout_eval(path, args.games, args.base_seed, args.workers, ref=args.duel,
+                                   opponents=("ref",), players=2)
+        else:
+            res = run_heldout_eval(path, args.games, args.base_seed, args.workers, ref=args.ref or None)
+        results[path] = res
+        print(f"[{_label(path)}] {res['total_games']} gier, {time.perf_counter() - t0:.0f} s", flush=True)
+        print(json.dumps({k: v for k, v in res.items() if k != "slices"}), flush=True)
+    _print_report({_label(k): v for k, v in results.items()})
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"\nZapisano {args.out}")
 
 
 if __name__ == "__main__":

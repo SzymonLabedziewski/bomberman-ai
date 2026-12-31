@@ -5,8 +5,6 @@ from __future__ import annotations
 from bomberman.ai.baselines import RandomBot, RandomSafeBot
 from bomberman.ai.montecarlo_bot import MonteCarloBot
 from bomberman.ai.planner_bot import PlannerBot
-from bomberman.ai.q_table import QTable
-from bomberman.ai.qlearner_bot import QLearnerBot
 from bomberman.ai.telemetry import compute_totals, make_compute, rss_kb
 from bomberman.config import load_config
 from bomberman.engine.board import new_game
@@ -35,17 +33,6 @@ def test_bots_emit_compute():
         assert "compute" in bot.debug
         assert "ops" in bot.debug["compute"]
         assert bot.debug["family"] in ("random", "search", "rl")
-
-
-def test_qlearner_compute(tmp_path):
-    cfg = load_config()
-    table = QTable()
-    path = tmp_path / "q.json"
-    table.save(path)
-    bot = QLearnerBot(cfg, seed=1, table_path=path)
-    bot.act(new_game(cfg, 2), 0)
-    assert bot.debug["family"] == "rl"
-    assert bot.debug["compute"]["ops"] >= 1
 
 
 def test_play_measured_telemetry_columns():

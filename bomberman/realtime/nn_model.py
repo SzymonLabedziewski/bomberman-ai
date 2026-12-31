@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-# Cache: (resolved_path, mtime_ns) -> polityka
-_RECURRENT_NPZ_CACHE: dict[tuple[str, int], NumpyRecurrentPolicy] = {}
+# Cache: (resolved_path, mtime_ns) -> polityka. Limit, bo przy długim treningu liga ma dziesiątki wag, a procesów jest 16
+_RECURRENT_NPZ_CACHE: OrderedDict[tuple[str, int], NumpyRecurrentPolicy] = OrderedDict()
+_CACHE_LIMIT = 24
 
 
 def _conv3x3_gemm(x: np.ndarray, w_mat: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -36,9 +38,12 @@ class NumpyRecurrentPolicy:
         self.num_actions = int(data["meta_num_actions"][0])
         self.local_radius = int(data["meta_local_radius"][0]) if "meta_local_radius" in data else 0
         self.local_w = data["local_fc.weight"].astype(np.float32) if self.local_radius > 0 else None
+        self.enemy_local_radius = int(data["meta_enemy_local_radius"][0]) if "meta_enemy_local_radius" in data else 0
+        self.enemy_local_w = data["enemy_local_fc.weight"].astype(np.float32) if self.enemy_local_radius > 0 else None
 
         stem_w = data["stem.weight"].astype(np.float32)
         self.stem_w = stem_w.reshape(stem_w.shape[0], -1)
+        self.in_channels = int(stem_w.shape[1])   # starsze wagi znają tylko początek obserwacji
         self.stem_b = data["stem.bias"].astype(np.float32)
 
         self.blocks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
@@ -57,6 +62,7 @@ class NumpyRecurrentPolicy:
         self.spatial_fc_b = data["spatial_fc.bias"].astype(np.float32)
         self.scalar_fc_w = data["scalar_fc.weight"].astype(np.float32)
         self.scalar_fc_b = data["scalar_fc.bias"].astype(np.float32)
+        self.in_scalars = int(self.scalar_fc_w.shape[1])
 
         self.gru_w_ih = data["gru.weight_ih"].astype(np.float32)
         self.gru_b_ih = data["gru.bias_ih"].astype(np.float32)
@@ -65,6 +71,19 @@ class NumpyRecurrentPolicy:
 
         self.actor_w = data["actor.weight"].astype(np.float32)
         self.actor_b = data["actor.bias"].astype(np.float32)
+
+        # Zabezpiecz tablice wag przed przypadkową mutacją we współdzielonym cache
+        for arr in (
+            self.local_w, self.enemy_local_w, self.stem_w, self.stem_b,
+            self.comp_w, self.comp_b, self.spatial_fc_w, self.spatial_fc_b,
+            self.scalar_fc_w, self.scalar_fc_b, self.gru_w_ih, self.gru_b_ih,
+            self.gru_w_hh, self.gru_b_hh, self.actor_w, self.actor_b,
+        ):
+            if arr is not None:
+                arr.flags.writeable = False
+        for b_tuple in self.blocks:
+            for arr in b_tuple:
+                arr.flags.writeable = False
 
     @classmethod
     def load(cls, weights_path: str | Path, *, use_cache: bool = True) -> NumpyRecurrentPolicy:
@@ -76,10 +95,13 @@ class NumpyRecurrentPolicy:
             mtime = -1
         cache_key = (key_path, mtime)
         if use_cache and mtime >= 0 and cache_key in _RECURRENT_NPZ_CACHE:
+            _RECURRENT_NPZ_CACHE.move_to_end(cache_key)
             return _RECURRENT_NPZ_CACHE[cache_key]
         policy = cls(path)
         if use_cache and mtime >= 0:
             _RECURRENT_NPZ_CACHE[cache_key] = policy
+            while len(_RECURRENT_NPZ_CACHE) > _CACHE_LIMIT:
+                _RECURRENT_NPZ_CACHE.popitem(last=False)
         return policy
 
     def zero_hidden(self) -> np.ndarray:
@@ -91,6 +113,7 @@ class NumpyRecurrentPolicy:
         scalars: np.ndarray,
         h: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
+        spatial, scalars = spatial[: self.in_channels], scalars[: self.in_scalars]
         z = np.maximum(_conv3x3_gemm(spatial, self.stem_w, self.stem_b), 0.0)
         for w1, b1, w2, b2 in self.blocks:
             res = np.maximum(_conv3x3_gemm(z, w1, b1), 0.0)
@@ -105,6 +128,23 @@ class NumpyRecurrentPolicy:
             cy, cx = divmod(int(np.argmax(spatial[2])), ww)
             win = np.pad(z, ((0, 0), (r, r), (r, r)))[:, cy : cy + 2 * r + 1, cx : cx + 2 * r + 1]
             sp_in = sp_in + self.local_w @ win.ravel()
+        if self.enemy_local_w is not None:
+            er = self.enemy_local_radius
+            my, mx = divmod(int(np.argmax(spatial[2])), ww)
+            z_pad = None
+            pooled_ewin = None
+            for slot in range(3):
+                base = 18 + slot * 10
+                if base + 9 >= scalars.shape[0] or scalars[base] <= 0.5:
+                    continue
+                if z_pad is None:
+                    z_pad = np.pad(z, ((0, 0), (er, er), (er, er)))
+                ey = max(0, min(hh - 1, my + int(np.floor(float(scalars[base + 9]) * hh + 0.5))))
+                ex = max(0, min(ww - 1, mx + int(np.floor(float(scalars[base + 8]) * ww + 0.5))))
+                ewin = z_pad[:, ey : ey + 2 * er + 1, ex : ex + 2 * er + 1]
+                pooled_ewin = ewin if pooled_ewin is None else np.maximum(pooled_ewin, ewin)
+            if pooled_ewin is not None:
+                sp_in = sp_in + self.enemy_local_w @ pooled_ewin.ravel()
         sp_f = np.maximum(sp_in, 0.0)
         sc_f = np.maximum(self.scalar_fc_w @ scalars + self.scalar_fc_b, 0.0)
         feat = np.concatenate([sp_f, sc_f])
@@ -127,20 +167,18 @@ class NumpyRecurrentPolicy:
         spatial: np.ndarray,
         scalars: np.ndarray,
         h: np.ndarray,
-        action_mask: np.ndarray | None = None,
         *,
         deterministic: bool = True,
         rng: np.random.Generator | None = None,
     ) -> tuple[int, np.ndarray, np.ndarray]:
         logits, h_next = self.forward_step(spatial, scalars, h)
-        masked = np.where(action_mask, logits, -1e9) if action_mask is not None else logits
         if deterministic:
-            act_idx = int(np.argmax(masked))
+            act_idx = int(np.argmax(logits))
         else:
-            shifted = masked - float(np.max(masked))
+            shifted = logits - float(np.max(logits))
             probs = np.exp(shifted)
             probs_sum = float(np.sum(probs))
             probs = probs / probs_sum if probs_sum > 0.0 else np.ones_like(probs) / len(probs)
             gen = rng if rng is not None else np.random.default_rng()
             act_idx = int(gen.choice(self.num_actions, p=probs))
-        return act_idx, h_next, masked
+        return act_idx, h_next, logits
