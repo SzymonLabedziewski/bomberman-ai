@@ -223,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", default=None, help="konkretny plik/prefiks eksperymentu realtime (np. E_rt_diag_p2_t90s)")
     p.set_defaults(func=cmd_analyze)
 
-    p = sub.add_parser("reproduce", help="wszystkie eksperymenty (E1, E2, E4-E6) i analiza jednym poleceniem")
+    p = sub.add_parser("reproduce", help="wszystkie eksperymenty (E1, E1_obs, E2, E2_obs, E4, E5) i analiza jednym poleceniem")
     p.add_argument("--quick", action="store_true", help="10%% gier, wyniki w results/quick/")
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--out", default=None)

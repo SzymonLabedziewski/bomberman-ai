@@ -13,7 +13,7 @@
 #   - pełne porównanie 4-wariantowe (macierz 2x2)
 #
 # Uruchomienie w terminalu Linux / WSL:
-#   cd /mnt/c/Users/DELL/Documents/Bomberman
+#   cd "$(dirname "$0")/.."
 #   bash docs/run_obstacles_experiments.sh
 # ==============================================================================
 
