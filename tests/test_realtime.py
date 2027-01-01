@@ -245,6 +245,41 @@ def test_kick_needs_power_and_moves_bomb():
     assert outcomes[True] > 4.5
 
 
+def test_kicked_bomb_passes_through_player_and_does_not_trap_on_stop():
+    """Kopnięta bomba przejeżdża przez stojącego gracza, a po zatrzymaniu na nim nie zakleszcza go."""
+    # 1. Przelot przez gracza stojącego po drodze na (3, 3)
+    g = make()
+    p0, p1 = g.state.players[0], g.state.players[1]
+    p0.x, p0.y = 1.0, 3.0
+    p0.stats.can_kick = True
+    p1.x, p1.y = 3.0, 3.0
+    g.state.bombs.append(RtBomb(0, 0, 2.0, 3.0, 20.0, 2))
+    g.set_dirs(0, [DIRS["RIGHT"]])
+    run(g, 0.15)
+    g.set_dirs(0, [])
+    run(g, 1.1)
+    b = g.state.bombs[0]
+    assert not b.moving and b.cell == (5, 3)
+
+    # 2. Zatrzymanie dokładnie na polu (5, 3), gdzie stoi gracz 1 — gracz może swobodnie zejść
+    g2 = make()
+    q0, q1 = g2.state.players[0], g2.state.players[1]
+    q0.x, q0.y = 1.0, 3.0
+    q0.stats.can_kick = True
+    q1.x, q1.y = 5.0, 3.0
+    g2.state.bombs.append(RtBomb(0, 0, 2.0, 3.0, 20.0, 2))
+    g2.set_dirs(0, [DIRS["RIGHT"]])
+    run(g2, 0.15)
+    g2.set_dirs(0, [])
+    run(g2, 1.1)
+    b2 = g2.state.bombs[0]
+    assert not b2.moving and b2.cell == (5, 3)
+    assert 1 in b2.ghosts
+    g2.set_dirs(1, [DIRS["RIGHT"]])
+    run(g2, 0.4)
+    assert q1.x > 5.5 and 1 not in b2.ghosts
+
+
 def test_throw_flies_over_obstacles_and_lands():
     # Poziom 1: przerzut o 1 pole, lądowanie w odległości 2 (z 1.0 na 3.0)
     g = make(powerups=False)

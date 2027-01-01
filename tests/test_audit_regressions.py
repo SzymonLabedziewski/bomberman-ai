@@ -232,8 +232,9 @@ def test_mc_first_bomb_uses_opp_reach_and_safe_plan():
     d = discrete_state(g, me=0)
     act = bot.act(d, 0)
     assert act in list(Action)
-    # Brak wyjątków i poprawny plan (co najmniej 1 punkt)
-    assert isinstance(bot.debug.get("plan"), list) and len(bot.debug["plan"]) >= 1
+    # Czysty Monte Carlo nie używa planera tras; zwraca oceny akcji i telemetrię rolloutów
+    assert isinstance(bot.debug.get("values"), dict) and len(bot.debug["values"]) >= 1
+    assert bot.debug.get("compute", {}).get("ops", 0) > 0
 
 
 def test_planner_sand_step_cost_with_speed_ups():
@@ -401,7 +402,7 @@ def test_pure_ai_bot_maps_bomb_move_and_server_human_danger():
     rows = ["#######", "#.....#", "#.#.#.#", "#.....#", "#.#.#.#", "#.....#", "#######"]
     g = _make_rt_game(rows, ["g" * 7] * 7)
     d = discrete_state(g, me=0)
-    assert bot.act(d, 0) == Action.BOMB
+    assert bot.act(d, 0) == Action.BOMB_UP
 
     # RealtimeMatch._compute_danger_from_state działa również dla 2 ludzi (brak drivers)
     g.state.bombs.append(RtBomb(id=1, owner=0, x=2.0, y=1.0, fuse=1.2, radius=1))

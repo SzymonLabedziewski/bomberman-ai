@@ -7,10 +7,10 @@ Projekt zawiera dwa silniki Bombermana, pięć botów o rozdzielonych rolach ora
 | Bot | Sposób podejmowania decyzji | Rola i granice implementacji |
 |---|---|---|
 | `random` | Jednostajnie losuje legalną akcję. | Zwykły losowy baseline; nie ocenia zagrożeń ani celów. |
-| `randomsafe` | Losuje ruchy i bomby, a przy zagrożeniu losuje bezpieczny ruch. | Ma też losowo zbierać i wykorzystywać ulepszenia. Obecna wersja nie używa losowo wszystkich zdobytych umiejętności. |
+| `randomsafe` | Losuje ruchy i bomby, a przy zagrożeniu losuje bezpieczny ruch. | Losowo zbiera ulepszenia i używa dostępnego rzutu; bez planowania tras ani ataku. |
 | `planner` | Deterministyczna ocena zagrożeń, celów, tras i ataku. | Jeden algorytm dla map, podłoży, wymiarów i konfiguracji graczy. Bez losowania w decyzji. |
-| `montecarlo` | Losowe symulacje na kopiach stanu. | Docelowo adaptuje liczbę przypadków i głębokość do meczu oraz rozrzedza decyzje realtime. Obecnie używa stałych parametrów 64 rolloutów i głębokości 8. |
-| `pure_ai` | Jeden wybrany model ResNet + GRU uczony PPO, w meczu decyzja przez argmax sieci. | Docelowo sam wybiera każde działanie, zna typy przeciwników i uczy się od losowych wag. Obecny runtime maskuje działania nielegalne, a obserwacja nie zawiera typu przeciwnika. |
+| `montecarlo` | Losowe symulacje na kopiach stanu z UCB1 w korzeniu. | Adaptuje budżet rolloutów i głębokości do stanu meczu; w realtime rozrzedza decyzje przez `BotDriver`. |
+| `pure_ai` | Jeden wybrany model ResNet + GRU uczony PPO, w meczu decyzja przez argmax sieci. | Wybiera spośród 11 wyjść bez maski legalności; widzi 25 kanałów i 92 skalary (w tym miejsca i typy rywali). |
 
 Boty algorytmiczne widzą stan udostępniony przez silnik, w tym wymiary planszy, położenie graczy, bomby, przedmioty i podłoże. Pure AI dostaje publiczne informacje o mapie, liczbie i typie graczy, umiejętnościach oraz ulepszeniach, ale nie ich wewnętrzną logikę. Zawartość skrzyń pozostaje nieznana przed zniszczeniem. Wymagania i status implementacji są w [koncepcji projektu](docs/koncepcja.md) oraz [decyzjach projektowych](docs/decyzje_projektowe.md).
 
@@ -78,4 +78,4 @@ Silnik klasyczny (`bomberman/engine`) wykonuje jedną akcję na tick. Silnik rea
 - [Pure AI i trening PPO](docs/pure_ai_training.md)
 - [Decyzje wymagające uzgodnienia](docs/decyzje_projektowe.md)
 
-Wyniki w `results/` pochodzą z różnych wersji implementacji i protokołów. Porównania są miarodajne tylko wtedy, gdy zgadzają się warunki, przeciwnicy, konfiguracja i wersja kodu. [Audyt techniczny](Audyt%20Techniczny%20Bomberman%20AI.md) opisuje historyczny stan v6, a nie aktualny stan kodu.
+Wyniki w `results/` pochodzą z różnych wersji implementacji i protokołów. Porównania są miarodajne tylko wtedy, gdy zgadzają się warunki, przeciwnicy, konfiguracja i wersja kodu.

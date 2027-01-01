@@ -74,10 +74,11 @@ def test_kick_event_and_no_kick_without_flag(cfg, phys_cfg):
 
 
 def test_cannot_kick_bomb_under_other_player(phys_cfg):
+    """Żywy gracz stojący na bombie nie blokuje jej kopnięcia (brak kolizji gracz-bomba)."""
     state = from_layout(put(OPEN_9, A=(1, 1), B=(2, 1)))
     state.bombs.append(bomb(0, 2, 1))
     step(state, (Action.RIGHT, Action.STAY), phys_cfg)
-    assert state.bombs[0].vx == 0.0 and state.players[0].cell == (1, 1)
+    assert state.bombs[0].vx > 0.0 and state.players[0].cell == (1, 1)
 
 
 # --- zderzenia ---
@@ -129,12 +130,13 @@ def test_sliding_player_hits_bomb_with_momentum_and_energy_conserved(phys_cfg):
 
 
 def test_standing_player_stops_bomb(phys_cfg):
+    """Stojący gracz nie zatrzymuje ślizgającej się bomby ani nie zostaje ogłuszony."""
     state = from_layout(put(OPEN_9, B=(5, 1)))
     state.bombs.append(bomb(0, 1, 1, vx=1.5))
     for _ in range(5):
         physics.update(state, phys_cfg, None)
     b = state.bombs[0]
-    assert (b.x, b.vx) == (4.0, 0.0)
+    assert b.x > 5.0 and b.vx > 0.0
     assert state.players[1].cell == (5, 1) and not state.players[1].stunned
 
 

@@ -23,7 +23,6 @@
 - **Trening:** sparingi losują wyłącznie RandomSafe, Planner, Monte Carlo i checkpointy Pure AI; self-play obejmuje dwa kontrolowane miejsca. Random i człowiek nie są sparingpartnerami treningowymi. Konfiguracja wskazuje świeży bieg bez `resume`; wznowienie niezgodnego formatu odrzuca kontrola wymiarów.
 - **Wagi:** istniejące v10a/v10b są historyczne i nie były trenowane na formacie bez maski ani na nowych cechach ról. Starsze wagi mogą korzystać ze zgodnego prefiksu obserwacji, ale nie stanowią implementacji wyuczonej na nowych wymaganiach. Zgodny model wymaga nowego treningu od losowych wag. Automatyczny awans jest wyłączony.
 - **Pomiar MC:** kod wprowadza ograniczony budżet predykcji, ale nie deklaruje procentowego limitu CPU. Koszt i temperaturę trzeba później zmierzyć na reprezentatywnym laptopie dwurdzeniowym i dostroić.
-- Starszy [audyt techniczny](../Audyt%20Techniczny%20Bomberman%20AI.md) opisuje stan v6 i pozostaje materiałem historycznym, nie bieżącą specyfikacją.
 
 ## Fakty bazowe
 

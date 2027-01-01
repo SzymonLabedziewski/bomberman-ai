@@ -85,7 +85,7 @@ Gdy wszystkie są wyłączone, gra jest dokładnie wariantem podstawowym.
 
 Gracz wchodzący na pole z nieruchomą bombą kopie ją: bomba dostaje prędkość `kick_speed` (1,5)
 w kierunku ruchu gracza i rusza jeszcze w tym samym ticku. Gracz zostaje na swoim polu.
-Nie można kopnąć bomby, na której stoi drugi gracz.
+Obecność drugiego gracza na polu bomby nie blokuje kopnięcia.
 
 ### 6.3. Ślizg z tarciem
 

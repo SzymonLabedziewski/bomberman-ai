@@ -146,9 +146,9 @@ def test_planners_do_not_deadlock_on_same_tile(cfg):
 
 
 def test_montecarlo_no_pointless_bomb_in_empty_corridor(cfg):
-    """Monte Carlo nie stawia bomby w pustym korytarzu bez celów (skrzyń ani wrogów w zasięgu)."""
+    """Monte Carlo z domyślnym budżetem rolloutów nie stawia bomby w pustym korytarzu bez celów."""
     s = from_layout(put(OPEN_9, A=(4, 4), B=(1, 1)))  # B jest daleko (odl 6), promień 2 nie dosięga nikogo
-    bot = MonteCarloBot(cfg, seed=42, rollouts=10, depth=6)
+    bot = MonteCarloBot(cfg, seed=42)
     for _ in range(5):
         act = bot.act(s, 0)
         assert act != Action.BOMB, "Bot postawił bombę w pustym korytarzu bez celów!"
@@ -195,17 +195,12 @@ def test_planners_do_not_mutual_suicide(cfg):
 
 
 def test_randomsafe_anti_stuck_forces_alternative_move(cfg):
-    """Gdy RandomSafe utknie na tym samym polu powtarzając ten sam ruch, wymusza alternatywny bezpieczny kierunek."""
+    """RandomSafe jest bezstanowy i na bezpiecznej planszy losuje różne legalne kierunki."""
     from bomberman.ai.baselines import RandomSafeBot
 
     s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
-    bot = RandomSafeBot(cfg, seed=0)
-    bot._last_cell = s.player_cell(0)
-    bot._same_cell_count = 2
-    bot._last_action = Action.RIGHT
-    # Ponieważ utknęliśmy na tym samym polu próbując iść w RIGHT, bot musi wybrać alternatywny bezpieczny kierunek (DOWN)
-    act = bot.act(s, 0)
-    assert act == Action.DOWN
+    seen = {RandomSafeBot(cfg, seed=seed).act(s, 0) for seed in range(25)}
+    assert {Action.RIGHT, Action.DOWN} <= seen
 
 
 def test_montecarlo_realtime_budget_on_large_map():

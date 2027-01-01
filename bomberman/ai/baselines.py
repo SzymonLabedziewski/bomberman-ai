@@ -58,9 +58,37 @@ class RandomSafeBot(BaseBot):
             danger.update(self._blast_cells(state, x, y, bomb.radius))
         return danger
 
-    def _can_drop_bomb(self, legal: list[Action]) -> bool:
-        # Wystarczy widzieć jedno wolne sąsiednie pole; bot nie wylicza pełnej trasy ucieczki.
-        return Action.BOMB in legal and any(action in legal for action in MOVES)
+    def _can_drop_bomb(self, state: GameState, legal: list[Action]) -> bool:
+        # Bot nie planuje łańcuchów: nie dokłada bomby, gdy na planszy jest już inna.
+        return (
+            not state.bombs
+            and Action.BOMB in legal
+            and any(action in legal for action in MOVES)
+        )
+
+    def _away_moves(self, state: GameState, here: int, legal: list[Action]) -> list[Action]:
+        """Gdy wszystkie sąsiednie pola są w krzyżu bomby, wybiera ruchy oddalające od źródła zagrożenia."""
+        w = state.width
+        threats = [
+            (int(bomb.x + 0.5), int(bomb.y + 0.5))
+            for bomb in state.bombs
+            if here in self._blast_cells(state, int(bomb.x + 0.5), int(bomb.y + 0.5), bomb.radius)
+        ]
+        scored: list[tuple[int, Action]] = []
+        for action in MOVES:
+            if action not in legal:
+                continue
+            dx, dy = DIRECTIONS[action]
+            target = here + dy * w + dx
+            if target in state.flames:
+                continue
+            tx, ty = target % w, target // w
+            dist = min((abs(tx - bx) + abs(ty - by) for bx, by in threats), default=0)
+            scored.append((dist, action))
+        if not scored:
+            return []
+        best_dist = max(dist for dist, _ in scored)
+        return [action for dist, action in scored if dist == best_dist]
 
     def decide_throw(self, game: object, pid: int) -> bool:
         """Losowo wykorzystuje dostępny rzut; nie ocenia celu ani trajektorii bomby."""
@@ -86,15 +114,15 @@ class RandomSafeBot(BaseBot):
             if target not in danger:
                 safe_moves.append(action)
 
-        if current_danger and safe_moves:
-            action = self.rng.choice(safe_moves)
+        if current_danger:
+            escape_moves = safe_moves or self._away_moves(state, here, legal)
+            action = self.rng.choice(escape_moves) if escape_moves else Action.STAY
             mode = "escape"
-        elif not current_danger and self._can_drop_bomb(legal) and self.rng.random() < self.bomb_probability:
+        elif self._can_drop_bomb(state, legal) and self.rng.random() < self.bomb_probability:
             action = Action.BOMB
             mode = "bomb"
         else:
-            options = safe_moves or [action for action in legal if action != Action.BOMB] or legal
-            action = self.rng.choice(options)
+            action = self.rng.choice(safe_moves) if safe_moves else Action.STAY
             mode = "random"
 
         set_debug(self, family="random", ops=len(legal), detail="direct_bomb_avoidance", mode=mode,

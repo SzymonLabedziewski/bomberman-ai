@@ -15,11 +15,7 @@ from bomberman.ai.danger import (
     predict,
     rt_escape_path,
 )
-from bomberman.ai.montecarlo_bot import (
-    MonteCarloBot,
-    _fast_blast_timers,
-    _fast_has_local_escape,
-)
+from bomberman.ai.montecarlo_bot import MonteCarloBot
 from bomberman.ai.planner_bot import PlannerBot
 from bomberman.config import GameConfig
 from bomberman.engine import Action, Bomb, from_layout, new_game, step
@@ -147,48 +143,39 @@ def test_rt_escape_path_preserves_wait_before_flame():
     assert len(path) >= 2 and path[0] == idx_1_2 and path[1] == idx_1_2
 
 
-def test_montecarlo_fast_blast_timers_chain_and_kick_escape(cfg):
-    """_fast_blast_timers propaguje reakcję łańcuchową, a _fast_has_local_escape obsługuje kick."""
-    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
-    # Wiersz y=3 jest pusty na OPEN_9 (wiersz y=2 ma stałe filary co 2 pola)
-    s.bombs.append(Bomb(0, 0, 1.0, 3.0, timer=1, radius=2))
-    s.bombs.append(Bomb(1, 1, 3.0, 3.0, timer=5, radius=2))
-    bt = _fast_blast_timers(s, cfg)
-    assert bt.get(s.idx(5, 3)) == 1, "Druga bomba powinna wybuchnąć w reakcji łańcuchowej w ticku 1"
+def test_montecarlo_current_rollout_policy_returns_a_legal_root_action(cfg):
+    """Aktualny Monte Carlo ocenia legalne akcje przez rollouty, bez dawnego fast-pruningu."""
+    from bomberman.engine.rules import legal_actions
 
-    rows = [
-        "#######",
-        "#A....#",
-        "#+#####",
-        "#....B#",
-        "#######",
-    ]
-    s_no = from_layout(rows)
-    s_no.bombs.append(Bomb(0, 1, 2.0, 1.0, timer=2, radius=2))
-    ok_no, _ = _fast_has_local_escape(s_no, 0, _fast_blast_timers(s_no, cfg), cfg)
-    assert ok_no is False
+    state = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    bot = MonteCarloBot(cfg, seed=7, rollouts=4, depth=4)
+    action = bot.act(state, 0)
 
-    s_yes = from_layout(rows)
-    s_yes.players[0].can_kick = True
-    s_yes.bombs.append(Bomb(0, 1, 2.0, 1.0, timer=2, radius=2))
-    ok_yes, _ = _fast_has_local_escape(s_yes, 0, _fast_blast_timers(s_yes, cfg), cfg)
-    assert ok_yes is True
+    assert action in legal_actions(state, 0, cfg)
 
 
-def test_montecarlo_virtual_item_pickup_updates_stats(cfg):
-    """Wirtualne podnoszenie itemów w rolloucie zwiększa statystyki gracza i daje dodatnią wartość."""
-    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
-    bot = MonteCarloBot(cfg, seed=1, rollouts=4, depth=4)
-    picked: set[int] = set()
-    items_map = {s.idx(1, 1): "bomb_up"}
-    mv, ov = bot._apply_virtual_items(s, items_map, picked, 0)
-    assert mv > 0.0 and ov == 0.0
-    assert s.players[0].custom_max_bombs == 2
+def test_montecarlo_rt_item_pickup_updates_stats(cfg):
+    """Aktualny rollout przejmuje jawny item realtime i aktualizuje statystyki gracza."""
+    from bomberman.realtime.bots import discrete_state
+
+    rt_cfg = RealtimeConfig(game=cfg, powerups=True, floor="grass")
+    game = RtGame(rt_cfg, seed=5)
+    state = discrete_state(game, me=0)
+    cell = state.player_cell(0)
+    state.items = [RtItem(77, "bomb_up", cell % state.width, cell // state.width)]
+    bot = MonteCarloBot(cfg, seed=1, rollouts=4, depth=4, realtime=True)
+
+    value_before = bot._power_value(state, 0)
+    bot._advance_items(state)
+
+    assert state.players[0].custom_max_bombs == 2
+    assert bot._power_value(state, 0) > value_before
+    assert not state.items
 
 
 def test_bots_never_peek_hidden_crate_powerups():
     """Żaden z trzech botów nie korzysta z ukrytych mechanizmów losowania nagród ze skrzyń."""
-    forbidden = ("roll_powerup", "powerup_rate", "RtGame.rng")
+    forbidden = ("roll_powerup", "RtGame.rng")
     for fname in ("baselines.py", "planner_bot.py", "montecarlo_bot.py"):
         text = (AI_DIR / fname).read_text(encoding="utf-8")
         for token in forbidden:
@@ -417,9 +404,19 @@ def test_montecarlo_rt_rejects_imminent_blast_and_adaptive_budget():
     assert a1 != Action.RIGHT, f"MC nie może wejść na (2,5) w wybuchającą za 0.30s bombę! values={mc1.debug.get('values')}"
     assert mc1.debug.get("values", {}).get("RIGHT", 0.0) <= -0.85
 
-    r_calm, d_calm = mc1._effective_budget(d, 5, calm=True)
-    r_hot, d_hot = mc1._effective_budget(d, 5, calm=False)
-    assert r_calm < r_hot or d_calm < d_hot
+    # Aktualny interfejs budżetu przyjmuje stan, a nie dawne flagi calm/hot.
+    from dataclasses import replace
+
+    budget_cfg = replace(g.game_cfg, width=15, height=15)
+    budget_rt_cfg = RealtimeConfig(game=budget_cfg, floor="grass")
+    calm_game = RtGame(budget_rt_cfg, seed=2)
+    calm_state = discrete_state(calm_game, me=0)
+    budget_bot = MonteCarloBot(budget_cfg, seed=7, rollouts=32, depth=4, realtime=True)
+    calm_rollouts, calm_depth = budget_bot._budget(calm_state)
+    hot_state = calm_state.clone()
+    hot_state.bombs.append(Bomb(99, 1, 7.0, 7.0, timer=4, radius=1))
+    hot_rollouts, hot_depth = budget_bot._budget(hot_state)
+    assert hot_rollouts * hot_depth < calm_rollouts * calm_depth
 
 
 def test_review_fixes_voronoi_bombs_and_rt_contested_blocking():

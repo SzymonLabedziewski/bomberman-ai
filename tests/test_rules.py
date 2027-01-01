@@ -112,12 +112,13 @@ def test_bomb_limit_and_bomb_blocks_return(cfg):
 
 
 def test_simultaneous_moves_conflicts(cfg):
+    """Gracze mogą wejść na to samo pole oraz zamienić się miejscami w jednym ticku."""
     s = from_layout(put(OPEN_9, A=(1, 1), B=(3, 1)))
     step(s, [R, L], cfg)
-    assert s.players[0].cell == (1, 1) and s.players[1].cell == (3, 1)
+    assert s.players[0].cell == (2, 1) and s.players[1].cell == (2, 1)
     s = from_layout(put(OPEN_9, A=(1, 1), B=(2, 1)))
     step(s, [R, L], cfg)
-    assert s.players[0].cell == (1, 1) and s.players[1].cell == (2, 1)
+    assert s.players[0].cell == (2, 1) and s.players[1].cell == (1, 1)
 
 
 def test_walls_block_moves(cfg):

@@ -390,6 +390,7 @@ class PlannerBot(BaseBot):
             in_danger(timeline, here)
             or (here in state.flames)
             or (bomb_at(state, here) is not None)
+            or (step_cfg.physics.knockback and any(here in info.knocks for info in timeline[1:]))
         )
         chosen: Action | None = None
         if self._rt is not None and must_evacuate:
@@ -1383,7 +1384,7 @@ class PlannerBot(BaseBot):
                     if boxes >= 2:
                         box_val += 0.95 * (boxes - 1)
                     if bt_hits > 0:
-                        box_val += 2.2 * bt_hits
+                        box_val += 3.7 * bt_hits
                     score += box_val
 
                 # Ochrona widocznych cennych nagród (nie wysadzaj własnej nagrody, chyba że daje pułapkę)
@@ -1759,12 +1760,13 @@ class PlannerBot(BaseBot):
         raw_options.sort()
 
         fire_next = timeline[1].flames if len(timeline) > 1 else set()
+        knock_next = timeline[1].knocks if (cfg.physics.knockback and len(timeline) > 1) else {}
         free_direct: list[tuple[float, Action, Cell, list[Cell]]] = []
         free_flank: list[tuple[float, Action, Cell, list[Cell]]] = []
         free_stay: list[tuple[float, Action, Cell, list[Cell]]] = []
 
         for sort_k, _, _, a, n, raw_d in raw_options:
-            if n in fire_next:
+            if n in fire_next or n in knock_next:
                 continue
             path = self._escape(state, me, timeline, start=n, start_t=1)
             if path is None:

@@ -23,7 +23,7 @@ from bomberman.engine.state import Action, BOX, GameState
 MAX_ROLLOUTS = 128
 MAX_DEPTH = 12
 RT_MAX_STEP_BUDGET = 192
-RT_MIN_STEP_BUDGET = 64
+RT_MIN_STEP_BUDGET = 48
 
 
 class MonteCarloBot(BaseBot):
@@ -166,20 +166,33 @@ class MonteCarloBot(BaseBot):
             + max(0, player.effective_bomb_radius(self.cfg) - 1)
             for player in state.players if player.alive
         )
-        complexity = math.sqrt(area / 225.0)
-        complexity *= 1.0 + 0.30 * max(0, alive - 2)
-        complexity *= 1.0 + 0.025 * skill_count + 0.02 * len(state.bombs)
         base_budget = self.rollouts * self.depth
         if self.realtime:
-            low_budget = min(base_budget, RT_MIN_STEP_BUDGET)
-            high_budget = min(RT_MAX_STEP_BUDGET, max(base_budget, 24))
+            rt_cap = min(RT_MAX_STEP_BUDGET, max(base_budget, 24))
+            low_budget = min(rt_cap, RT_MIN_STEP_BUDGET)
+            complexity = math.sqrt(area / 64.0)
+            complexity *= 1.0 + 0.30 * max(0, alive - 2)
+            complexity *= 1.0 + 0.025 * skill_count + 0.02 * len(state.bombs)
+            budget = int(max(low_budget, min(rt_cap, rt_cap / max(0.5, complexity))))
         else:
+            complexity = math.sqrt(area / 225.0)
+            complexity *= 1.0 + 0.30 * max(0, alive - 2)
+            complexity *= 1.0 + 0.025 * skill_count + 0.02 * len(state.bombs)
             low_budget = max(1, min(base_budget, max(24, base_budget // 3)))
             high_budget = min(MAX_ROLLOUTS * MAX_DEPTH, max(base_budget, base_budget * 2))
-        budget = int(max(low_budget, min(high_budget, base_budget / max(0.35, complexity))))
+            budget = int(max(low_budget, min(high_budget, base_budget / max(0.35, complexity))))
+
+        max_timer = max(
+            [player.effective_bomb_timer(self.cfg) for player in state.players if player.alive]
+            + [bomb.timer for bomb in state.bombs],
+            default=self.cfg.bomb_timer,
+        )
         horizon_scale = math.sqrt(225.0 / area) / math.sqrt(max(1.0, alive / 2.0))
-        depth = max(4, min(MAX_DEPTH, int(round(self.depth * horizon_scale))))
-        depth = min(depth, budget // 6)
+        depth_cap = min(MAX_DEPTH, max(self.depth, max_timer + 1))
+        depth = max(4, min(depth_cap, int(round(self.depth * min(1.25, horizon_scale)))))
+        if not self.realtime:
+            depth = max(depth, min(MAX_DEPTH, max_timer + 1))
+        depth = min(depth, max(4, budget // 6))
         rollouts = max(6, min(MAX_ROLLOUTS, budget // max(1, depth)))
         return rollouts, depth
 

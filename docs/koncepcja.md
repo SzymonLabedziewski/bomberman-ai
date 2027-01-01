@@ -41,7 +41,7 @@ Godot wysyła wejście lub ustawienia meczu do serwera Pythona i renderuje stan 
 
 ## Rozwój i ocena
 
-Zmiany silnika, agentów i modelu należy oceniać osobno. Wynik benchmarku opisuje tylko konkretny kod, konfigurację, skład przeciwników i protokół. Historyczne pliki w `results/` oraz starszy [audyt v6](../Audyt%20Techniczny%20Bomberman%20AI.md) nie stanowią aktualnej oceny.
+Zmiany silnika, agentów i modelu należy oceniać osobno. Wynik benchmarku opisuje tylko konkretny kod, konfigurację, skład przeciwników i protokół. Historyczne pliki w `results/` nie stanowią aktualnej oceny.
 
 Trening Pure AI ma używać self-play oraz sparingów z RandomSafe, Plannerem i Monte Carlo. Nie wymaga sparingów z człowiekiem; rozgrywka z człowiekiem jest trybem użytkowym. Random nie jest wymaganym sparingpartnerem. Kandydat Pure AI nie staje się aktywną polityką tylko dlatego, że trening się zakończył. Szczegółowy ranking kandydatów i pełny protokół benchmarku zostaną ustalone na późniejszym etapie. Bieg v10b ukończony przy 25 mln kroków nie przeszedł bramki i został wznowiony z v10a, a więc nie spełnia wymogu treningu od podstaw.
 

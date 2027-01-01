@@ -914,21 +914,43 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
             if last_danger.get(c, 0) < t:
                 last_danger[c] = t
 
+    knock_cfg = cfg if cfg is not None and cfg.physics.knockback else None
+    init_cell, init_t = src, start_t
+    init_prefix: list[Cell] = []
+    if 0 < start_t <= last:
+        if src in flames_at[start_t]:
+            if stats is not None:
+                stats["nodes"] = 0
+            return None
+        if knock_cfg is not None and src in timeline[start_t].knocks:
+            slide = physics.slide_cells(src, timeline[start_t].knocks[src], knock_cfg, timeline[start_t], w)
+            tt = start_t
+            for cell in slide:
+                tt += 1
+                if tt <= last and cell in flames_at[tt]:
+                    if stats is not None:
+                        stats["nodes"] = 0
+                    return None
+            if slide:
+                init_prefix = list(slide)
+                init_cell, init_t = slide[-1], min(tt, last)
+
     first_goal = None
-    if start_t >= last or start_t >= last_danger.get(src, 0):
-        if collect is None or start_t >= last:
+    if init_t >= last or init_t >= last_danger.get(init_cell, 0):
+        if collect is None or init_t >= last:
             if collect is not None:
-                collect.add(src)
+                collect.add(init_cell)
             if stats is not None:
                 stats["nodes"] = 1
-            return [src]
-        collect.add(src)
-        first_goal = (src, start_t)
+            return [src] + init_prefix
+        collect.add(init_cell)
+        first_goal = (init_cell, init_t)
 
-    knock_cfg = cfg if cfg is not None and cfg.physics.knockback else None
     parent: dict[tuple[Cell, int], tuple[tuple[Cell, int], list[Cell]] | None] = {(src, start_t): None}
-    queue = deque([(src, start_t)])
-    deepest = (src, start_t)
+    if init_prefix:
+        parent[(init_cell, init_t)] = ((src, start_t), init_prefix)
+    queue = deque([(init_cell, init_t)])
+    deepest = (init_cell, init_t)
 
     def _finish(path: list[Cell] | None) -> list[Cell] | None:
         if stats is not None:

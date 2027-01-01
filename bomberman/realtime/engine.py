@@ -374,14 +374,12 @@ class RtGame:
     # --- ruch bomb ---
 
     def _bomb_blocked(self, cell: tuple[int, int], b: RtBomb) -> str | None:
+        # Żywi gracze nie blokują kopnięcia ani ślizgu bomby (spójność z physics.py i docs/zasady.md).
         cx, cy = cell
         if not self._free_cell(cx, cy):
             return "static"
         for o in self.state.bombs:
             if o is not b and o.flight is None and o.cell == cell:
-                return "body"
-        for p in self.state.players:
-            if p.alive and p.id not in b.ghosts and self._overlaps(p.x, p.y, cx, cy):
                 return "body"
         return None
 
@@ -426,6 +424,8 @@ class RtGame:
             b.y, b.vy, b.vx = pos, v, 0.0
         if v == 0.0:
             b.x, b.y = float(int(b.x + 0.5)), float(int(b.y + 0.5))
+        bx, by = b.cell
+        b.ghosts |= {q.id for q in self.state.players if q.alive and self._overlaps(q.x, q.y, bx, by)}
 
     def _move_bombs(self, dt: float) -> None:
         for b in sorted(self.state.bombs, key=lambda x: x.id):

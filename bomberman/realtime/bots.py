@@ -147,6 +147,7 @@ def discrete_state(game: RtGame, me: int | None = None) -> GameState:
         "throw_range_lv2": int(cfg.throw_range_lv2),
         "powerups_enabled": bool(cfg.powerups),
         "powerup_kinds": tuple(cfg.powerup_kinds),
+        "powerup_rate": float(cfg.powerup_rate),
         "max_bombs_cap": int(cfg.max_bombs_cap),
         "max_radius_cap": int(cfg.max_radius_cap),
         "max_speed": float(cfg.max_speed),

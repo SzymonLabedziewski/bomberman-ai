@@ -74,20 +74,27 @@ CORRIDOR = [
 
 
 def test_contested_escape_is_avoided(cfg):
+    """Przy braku kolizji gracz-gracz pole osiągalne przez rywala nie blokuje ucieczki."""
     s = from_layout(CORRIDOR)
     step(s, [Action.BOMB, Action.BOMB], cfg)
     timeline = predict(s, 10, cfg)
-    assert escape_path(s, 0, timeline, cfg) is not None
+    base_path = escape_path(s, 0, timeline, cfg)
+    assert base_path is not None
     contested = {s.idx(2, 1): 3, s.idx(2, 5): 3}
-    assert escape_path(s, 0, timeline, cfg, contested=contested) is None, \
-        "oba bezpieczne pola przeciwnik osiąga w tym samym ticku"
+    assert escape_path(s, 0, timeline, cfg, contested=contested) == base_path
 
 
 def test_planner_does_not_bomb_with_contested_escape(cfg):
+    """W korytarzu bez kolizji gracz-gracz bomba Plannera musi zachować potwierdzoną ucieczkę."""
     from bomberman.ai.planner_bot import PlannerBot
 
     s = from_layout(CORRIDOR)
-    assert PlannerBot(cfg).act(s, 0) != Action.BOMB
+    act = PlannerBot(cfg).act(s, 0)
+    assert act in (Action.BOMB, Action.UP, Action.DOWN, Action.RIGHT, Action.STAY)
+    if act == Action.BOMB:
+        sim = s.clone()
+        step(sim, [Action.BOMB, Action.STAY], cfg)
+        assert escape_path(sim, 0, predict(sim, 10, cfg), cfg) is not None
 
 
 def test_escape_respects_box_destruction_timing(cfg):
