@@ -176,3 +176,13 @@ def test_analyze_realtime_json_strict_no_nan(tmp_path):
     chart = next(c for c in data["charts"] if c["id"].endswith("_difficulty_vs_energy"))
     for s in chart["series"]:
         assert len(s["values"]) == len(chart["labels"])
+
+
+def test_play_measured_supports_3p_ffa():
+    """play_measured i _is_suicide obsługują 3-4 graczy bez IndexError."""
+    cfg = GameConfig(max_ticks=30)
+    bots = [ScriptBot(cfg, [Action.BOMB]), ScriptBot(cfg, []), ScriptBot(cfg, [])]
+    state, stats = play_measured(cfg, bots, seed=1)
+    assert len(state.players) == 3
+    assert len(stats) == 3
+    assert stats[0].bombs_placed == 1

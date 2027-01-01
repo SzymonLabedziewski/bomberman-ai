@@ -99,7 +99,7 @@ class PlayerStats:
 
 def _is_suicide(state: GameState, pid: int, action: Action, cfg: GameConfig) -> bool:
     sim = state.clone()
-    actions = [Action.STAY, Action.STAY]
+    actions = [Action.STAY] * len(state.players)
     actions[pid] = action
     step(sim, actions, cfg, record=False)
     return not has_escape(sim, pid, cfg)
@@ -108,11 +108,11 @@ def _is_suicide(state: GameState, pid: int, action: Action, cfg: GameConfig) -> 
 def play_measured(cfg: GameConfig, bots: Sequence[Bot], seed: int,
                   state: GameState | None = None) -> tuple[GameState, list[PlayerStats]]:
     """Rozgrywa jedną grę do końca i zwraca stan końcowy oraz metryki obu graczy."""
-    state = state if state is not None else new_game(cfg, seed)
+    state = state if state is not None else new_game(cfg, seed, n_players=len(bots))
     for player, bot in zip(state.players, bots):
         player.kind = str(getattr(bot, "name", "human"))
     horizon = default_horizon(cfg)
-    stats = [PlayerStats(), PlayerStats()]
+    stats = [PlayerStats() for _ in range(len(state.players))]
     while not state.done:
         actions = []
         for pid, bot in enumerate(bots):
@@ -134,7 +134,7 @@ def play_measured(cfg: GameConfig, bots: Sequence[Bot], seed: int,
                     stats[pid].family = str(info.get("family", ""))
 
         timeline = predict(state, horizon, cfg) if (state.bombs or state.flames) else None
-        for pid in (0, 1):
+        for pid in range(len(state.players)):
             if not state.players[pid].alive:
                 continue
             st = stats[pid]

@@ -182,6 +182,13 @@ def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _mp_context():
+    methods = multiprocessing.get_all_start_methods()
+    if "forkserver" in methods:
+        return multiprocessing.get_context("forkserver")
+    return multiprocessing.get_context()
+
+
 def _run_task(task: dict[str, Any]) -> list[dict[str, Any]]:
     kind = task["kind"]
     if kind == "escape":
@@ -626,7 +633,7 @@ def run_experiment(
                 writer.writeheader()
                 f.flush()
             try:
-                with multiprocessing.Pool(workers) as pool:
+                with _mp_context().Pool(workers) as pool:
                     for done_count, result in enumerate(
                         pool.imap_unordered(_run_task, ordered_tasks, chunksize=4), 1
                     ):
@@ -667,7 +674,7 @@ def run_experiment(
     step = max(1, len(tasks) // 10)
     # Najdroższe zadania (Monte Carlo z dużym K i D) idą jako pierwsze, żeby procesy kończyły równo.
     order = sorted(range(len(tasks)), key=lambda i: -_cost(tasks[i]))
-    with multiprocessing.Pool(workers) as pool:
+    with _mp_context().Pool(workers) as pool:
         for done, result in enumerate(pool.imap_unordered(_run_task, [tasks[i] for i in order]), 1):
             rows.extend(result)
             if done % step == 0 or done == len(tasks):
