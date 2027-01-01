@@ -122,8 +122,9 @@ def run_benchmark(
 
         for match_idx in range(n_matches_per_mode):
             seed = base_seed + mode_idx * 100_000 + match_idx * 31
-            rt_cfg = _scenario_cfg(match_idx, match_seconds)
             seat = match_idx % n_players
+            scenario_idx = match_idx * n_players + seat
+            rt_cfg = _scenario_cfg(scenario_idx, match_seconds)
             seat_counts[seat] += 1
 
             seat_names: list[str] = []

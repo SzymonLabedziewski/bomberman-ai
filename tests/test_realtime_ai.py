@@ -169,6 +169,13 @@ def test_benchmark_pure_ai_covers_all_modes_and_rotates_seats(tmp_path):
     }
     assert res["summary"]["planner"]["seat_counts"] == [2, 2]
     assert res["summary"]["arena_4p"]["seat_counts"] == [1, 1, 1, 1]
+    powerups_by_seat = {0: set(), 1: set()}
+    for m in res["matches"]:
+        if m["mode"] == "planner":
+            powerups_by_seat[m["seat"]].add(m["powerups_enabled"])
+    assert powerups_by_seat[0] | powerups_by_seat[1] == {False, True}
+    assert any(not m["powerups_enabled"] for m in res["matches"])
+    assert any(m["powerups_enabled"] for m in res["matches"])
     boards = {tuple(m["board"]) for m in res["matches"]}
     assert len(boards) >= 4
     assert any(not m["powerups_enabled"] for m in res["matches"])
