@@ -92,8 +92,9 @@ class RealtimeConfig:
     def with_match_overrides(self, msg: dict[str, Any]) -> RealtimeConfig:
         """Nadpisania z wiadomości `start`: plansza i bomby jak w trybie klasycznym oraz pola realtime."""
         game = self.game.with_match_overrides(msg)
-        # ruchome przeszkody i odrzut nie są częścią trybu czasu rzeczywistego
-        game = replace(game, physics=replace(game.physics, moving_obstacles=False, knockback=False))
+        # ruchome przeszkody i odrzut nie są częścią trybu czasu rzeczywistego;
+        # kopanie jest wyłącznie umiejętnością z power-upu kick na graczu, nigdy globalną flagą fizyki
+        game = replace(game, physics=replace(game.physics, moving_obstacles=False, knockback=False, kick=False))
         updates: dict[str, Any] = {"game": game}
         if "floor" in msg:
             updates["floor"] = str(msg["floor"])

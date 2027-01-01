@@ -467,6 +467,33 @@ def test_config_overrides():
     assert not c.game.physics.moving_obstacles and not c.game.physics.knockback
 
 
+def test_realtime_forces_kick_false_globally(monkeypatch):
+    """Kopanie w realtime jest wyłącznie power-upem na graczu, nigdy globalną flagą fizyki."""
+    from bomberman.experiments import runner
+
+    c = cfg().with_match_overrides({"physics": True})
+    assert c.game.physics.kick is False
+
+    seen: list[tuple] = []
+    real_play = runner.play_realtime_measured
+
+    def spy_play(rt_cfg, bots, seed):
+        seen.append((rt_cfg, bots))
+        return real_play(rt_cfg, bots, seed)
+
+    monkeypatch.setattr(runner, "play_realtime_measured", spy_play)
+    seat = {"name": "randomsafe", "params": {}, "label": "RandomSafe"}
+    rows = runner._realtime_task({
+        "kind": "realtime", "experiment": "T", "task_id": "T1", "lineup": "RandomSafe vs RandomSafe",
+        "game_id": 0, "seed": 1, "seats": [seat, seat],
+        "board_size": 7, "box_density": 0.0, "bomb_timer": 3, "bomb_radius": 1,
+        "floor": "grass", "powerups_enabled": False, "powerup_rate": 0.0, "match_seconds": 0.1,
+    })
+    assert len(rows) == 2
+    assert seen and seen[0][0].game.physics.kick is False
+    assert all(b.cfg.physics.kick is False for b in seen[0][1])
+
+
 def test_match_time_limit_ends_game_as_draw():
     g = make(match_seconds=1)
     run(g, 1.1)

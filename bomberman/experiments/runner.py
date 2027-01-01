@@ -139,7 +139,7 @@ def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
             "kinds": list(POWERUP_KEYS),
         },
         "physics": {
-            "kick": True,
+            "kick": False,
             "knockback": False,
             "moving_obstacles": False,
         },
