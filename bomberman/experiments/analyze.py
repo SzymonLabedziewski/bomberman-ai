@@ -508,11 +508,18 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
     summary = {"generated": time.strftime("%Y-%m-%d %H:%M"), "experiments": meta, "charts": charts,
                "tables": tables}
     with open(results_dir / "summary.json", "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=1)
+        json.dump(_sanitize(summary), f, ensure_ascii=False, indent=1, allow_nan=False)
     with open(results_dir / "tables.md", "w", encoding="utf-8") as f:
         f.write("\n".join(md) + "\n")
     print(f"Analiza: {len(charts)} wykresów w {plots}, podsumowanie w {results_dir / 'summary.json'}")
     return summary
+
+
+def _sanitize_float(v: Any) -> Any:
+    """Zamienia nielegalne wartości JSON (NaN, +/-Infinity) na None (RFC 8259 dla Godota)."""
+    if isinstance(v, float) and (v != v or v == float("inf") or v == float("-inf")):
+        return None
+    return v
 
 
 def _records(df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -520,7 +527,19 @@ def _records(df: pd.DataFrame) -> list[dict[str, Any]]:
     for rec in df.to_dict("records"):
         out.append({k: (round(v, 4) if isinstance(v, float) else (int(v) if hasattr(v, "item") else v))
                     for k, v in rec.items()})
-    return out
+    # JSON RFC 8259 (Godota) odrzuca NaN/Infinity — zamień je na None przed zapisem.
+    return [{k: _sanitize_float(v) for k, v in rec.items()} for rec in out]
+
+
+def _sanitize(obj: Any) -> Any:
+    """Rekurencyjnie zamienia float NaN oraz +/-Infinity na None w dowolnej strukturze JSON."""
+    if isinstance(obj, dict):
+        return {k: _sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize(v) for v in obj]
+    if isinstance(obj, float) and (obj != obj or obj == float("inf") or obj == float("-inf")):
+        return None
+    return obj
 
 
 PERCENT_COLUMNS = {
@@ -1595,7 +1614,8 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
             "Trudność przeciwnika vs energia/grę",
             "mWh",
             bots_order,
-            [_series(b, by_opp_all[by_opp_all["bot"] == b]["energy_mwh_game"]) for b in bots_order],
+            [_series(b, by_opp_all[by_opp_all["bot"] == b].set_index("opponent").reindex(bots_order)["energy_mwh_game"].fillna(0.0))
+             for b in bots_order],
             percent=False,
         ))
 
@@ -1620,7 +1640,7 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
         "tables": tables,
     }
     with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary_obj, f, ensure_ascii=False, indent=2)
+        json.dump(_sanitize(summary_obj), f, ensure_ascii=False, indent=2, allow_nan=False)
     with open(tables_path, "w", encoding="utf-8") as f:
         f.write("\n".join(md) + "\n")
     print(

@@ -142,3 +142,37 @@ def test_run_escape_blocks_compound_bomb_move_actions(cfg):
     s.bombs.append(Bomb(0, 1, 1.0, 3.0, 2, 2))
     ok, _ticks = run_escape(s, ScriptBot(cfg, [Action.BOMB_RIGHT] * 5), cfg)
     assert ok is False
+
+
+def test_analyze_realtime_json_strict_no_nan(tmp_path):
+    """summary.json z analyze_realtime nie może zawierać NaN/Infinity, a difficulty_vs_energy ma spójne długości."""
+    import re
+    from bomberman.experiments.analyze import analyze_realtime
+    from bomberman.experiments.runner import run_experiment
+
+    mini_cfg = {
+        "name": "E_rt_nan_test",
+        "title": "Test JSON RFC 8259",
+        "kind": "realtime_grid",
+        "seed": 7,
+        "match_seconds": 0.2,
+        "bots": ["randomsafe", "planner"],
+        "floors": ["grass"],
+        "powerup_rates": [0.0],
+        "bomb_timers": [3],
+        "bomb_radii": [1],
+        "box_densities": [0.0],
+        "board_sizes": [7],
+        "board_size_weights": {"7": 1},
+    }
+    cfg_file = tmp_path / "E_rt_nan_test.json"
+    cfg_file.write_text(json.dumps(mini_cfg), encoding="utf-8")
+    out_csv = run_experiment(cfg_file, workers=1, out_dir=tmp_path, players_filter="2", match_seconds=0.2)
+    analyze_realtime(tmp_path, stem=out_csv.stem)
+
+    raw = (tmp_path / "realtime" / out_csv.stem / "summary.json").read_text(encoding="utf-8")
+    assert not re.search(r"\b(NaN|Infinity|-Infinity)\b", raw)
+    data = json.loads(raw)
+    chart = next(c for c in data["charts"] if c["id"].endswith("_difficulty_vs_energy"))
+    for s in chart["series"]:
+        assert len(s["values"]) == len(chart["labels"])
