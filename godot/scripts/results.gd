@@ -10,6 +10,7 @@ var chart_list: ItemList
 var chart_view: Control
 var p1_option: OptionButton
 var p2_option: OptionButton
+var engine_option: OptionButton
 var games_box: SpinBox
 var physics_check: CheckBox
 var tournament_button: Button
@@ -140,10 +141,14 @@ func _toggle_tournament() -> void:
 	tournament_button.text = "Zatrzymaj"
 	progress.value = 0
 	tournament_label.text = "Trwa turniej..."
-	Net.send({
+	var eng := _selected_engine()
+	var payload := {
 		"type": "tournament", "p1": _bots[p1_option.selected], "p2": _bots[p2_option.selected],
-		"games": int(games_box.value), "seed": 1, "physics": physics_check.button_pressed,
-	})
+		"games": int(games_box.value), "seed": 1, "engine": eng,
+	}
+	if eng == "classic":
+		payload["physics"] = physics_check.button_pressed
+	Net.send(payload)
 
 
 func _show_progress(msg: Dictionary) -> void:
@@ -154,9 +159,11 @@ func _show_progress(msg: Dictionary) -> void:
 	var total := int(msg.get("total", 1))
 	progress.max_value = total
 	progress.value = done
-	tournament_label.text = "Gry: %d / %d\n%s: %d wygranych\n%s: %d wygranych\nRemisy: %d\nŚrednio %.1f ticków" % [
-		done, total, names[0], int(wins[0]), names[1], int(wins[1]), int(stats.get("draws", 0)),
-		float(stats.get("avg_ticks", 0.0))]
+	var eng := str(stats.get("engine", "classic"))
+	var note := "\nUwaga: Pure AI (model realtime) poza domeną treningową" if bool(stats.get("out_of_domain", false)) else ""
+	tournament_label.text = "Silnik: %s\nGry: %d / %d\n%s: %d wygranych\n%s: %d wygranych\nRemisy: %d\nŚrednio %.1f ticków%s" % [
+		eng, done, total, names[0], int(wins[0]), names[1], int(wins[1]), int(stats.get("draws", 0)),
+		float(stats.get("avg_ticks", 0.0)), note]
 	if done >= total:
 		_running = false
 		tournament_button.text = "Start turnieju"
@@ -220,6 +227,11 @@ func _build_ui() -> void:
 		p2_option.add_item(bot)
 	p1_option.select(BOTS.find("planner"))
 	p2_option.select(BOTS.find("montecarlo"))
+	engine_option = _option("Silnik", side)
+	engine_option.add_item("Czas rzeczywisty (realtime)")
+	engine_option.add_item("Klasyczny (classic)")
+	engine_option.select(0)
+	engine_option.item_selected.connect(func(_i: int) -> void: _update_engine_controls())
 	var row := HBoxContainer.new()
 	side.add_child(row)
 	var games_label := Label.new()
@@ -233,6 +245,7 @@ func _build_ui() -> void:
 	physics_check = CheckBox.new()
 	physics_check.text = "z fizyką"
 	row.add_child(physics_check)
+	_update_engine_controls()
 	tournament_button = Button.new()
 	tournament_button.text = "Start turnieju"
 	tournament_button.pressed.connect(_toggle_tournament)
@@ -252,6 +265,15 @@ func _build_ui() -> void:
 	chart_view.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	chart_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	root.add_child(chart_view)
+
+
+func _selected_engine() -> String:
+	return "classic" if engine_option != null and engine_option.selected == 1 else "realtime"
+
+
+func _update_engine_controls() -> void:
+	if physics_check != null:
+		physics_check.visible = _selected_engine() == "classic"
 
 
 func _option(text: String, parent: Control) -> OptionButton:

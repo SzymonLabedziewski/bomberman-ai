@@ -20,7 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
-from bomberman.realtime.obs_rt import CANONICAL_H, NUM_ACTIONS, OBS_SCALAR_DIM, OBS_SPATIAL_CH
+from bomberman.realtime.obs_rt import CANONICAL_H, NUM_ACTIONS, OBS_CONTRACT_VERSION, OBS_SCALAR_DIM, OBS_SPATIAL_CH
 
 def _ortho_init(layer: nn.Module, gain: float = math.sqrt(2.0)) -> nn.Module:
     if isinstance(layer, (nn.Conv2d, nn.Linear)):
@@ -61,6 +61,8 @@ class ActorCriticResNetGRU(nn.Module):
         super().__init__()
         self.config: dict[str, Any] = {
             "arch": "resnet_gru_v2",
+            "obs_contract_version": OBS_CONTRACT_VERSION,
+            "trained_with_mask": False,
             "in_channels": in_channels,
             "in_scalars": in_scalars,
             "num_actions": num_actions,
@@ -121,11 +123,27 @@ class ActorCriticResNetGRU(nn.Module):
         padded = F.pad(trunk, (r, r, r, r)).flatten(2)
         return padded.gather(2, flat.expand(n, c, k * k)).flatten(1)
 
+    @staticmethod
+    def _me_center(spatial: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dokładny ciągły środek gracza (gy, gx) z kanału 2 (środek masy bilinearnego splatu)."""
+        me_plane = spatial[:, 2].float()
+        hh, ww = me_plane.shape[1], me_plane.shape[2]
+        mass = me_plane.sum(dim=(1, 2))
+        has_me = mass > 1e-6
+        safe_mass = mass.clamp_min(1e-6)
+        ys = torch.arange(hh, device=me_plane.device, dtype=torch.float32).view(1, hh, 1)
+        xs = torch.arange(ww, device=me_plane.device, dtype=torch.float32).view(1, 1, ww)
+        gy = (me_plane * ys).sum(dim=(1, 2)) / safe_mass
+        gx = (me_plane * xs).sum(dim=(1, 2)) / safe_mass
+        return gy, gx, has_me
+
     def _local_window(self, spatial: torch.Tensor, trunk: torch.Tensor) -> torch.Tensor:
-        """Wycinek (2r+1)x(2r+1) mapy cech ze środkiem w polu gracza (kanał 2 obserwacji)."""
-        ww = trunk.shape[3]
-        cell = spatial[:, 2].flatten(1).argmax(dim=1)
-        return self._window_at(trunk, cell // ww, cell % ww, self.local_radius)
+        """Wycinek (2r+1)x(2r+1) mapy cech ze środkiem w polu gracza (zgodny z int(x + 0.5))."""
+        hh, ww = trunk.shape[2], trunk.shape[3]
+        gy, gx, has_me = self._me_center(spatial)
+        me_r = torch.floor(gy + 0.5).long().clamp(0, hh - 1)
+        me_c = torch.floor(gx + 0.5).long().clamp(0, ww - 1)
+        return self._window_at(trunk, me_r, me_c, self.local_radius) * has_me.to(trunk.dtype).unsqueeze(1)
 
     def _enemy_local_window(self, spatial: torch.Tensor, scalars: torch.Tensor, trunk: torch.Tensor) -> torch.Tensor:
         """Wycinek (2r+1)x(2r+1) mapy cech ze środkiem w polach wszystkich żywych rywali (max-pooling po 3 slotach).
@@ -134,16 +152,14 @@ class ActorCriticResNetGRU(nn.Module):
         a w FFA 3–4p pozwala widzieć jednocześnie lokalne otoczenie wszystkich żywych przeciwników.
         """
         hh, ww = trunk.shape[2], trunk.shape[3]
-        me_cell = spatial[:, 2].flatten(1).argmax(dim=1)
-        me_r, me_c = me_cell // ww, me_cell % ww
+        gy, gx, has_me = self._me_center(spatial)
+        has_me_t = has_me.to(trunk.dtype).unsqueeze(1)
         pooled: torch.Tensor | None = None
         for slot in range(3):
             base = 18 + slot * 10
-            dx = torch.floor(scalars[:, base + 8].float() * ww + 0.5).long()
-            dy = torch.floor(scalars[:, base + 9].float() * hh + 0.5).long()
-            er = (me_r + dy).clamp(0, hh - 1)
-            ec = (me_c + dx).clamp(0, ww - 1)
-            alive = (scalars[:, base] > 0.5).to(trunk.dtype).unsqueeze(1)
+            er = torch.floor(gy + scalars[:, base + 9].float() * hh + 0.5).long().clamp(0, hh - 1)
+            ec = torch.floor(gx + scalars[:, base + 8].float() * ww + 0.5).long().clamp(0, ww - 1)
+            alive = (scalars[:, base] > 0.5).to(trunk.dtype).unsqueeze(1) * has_me_t
             win = self._window_at(trunk, er, ec, self.enemy_local_radius) * alive
             pooled = win if pooled is None else torch.maximum(pooled, win)
         assert pooled is not None
@@ -259,6 +275,8 @@ class ActorCriticResNetGRU(nn.Module):
         payload = torch.load(path, map_location=map_location, weights_only=False)
         cfg = dict(payload["config"])
         cfg.pop("arch", None)
+        cfg.pop("obs_contract_version", None)
+        cfg.pop("trained_with_mask", None)
         cfg.setdefault("local_radius", 0)   # wagi sprzed dodania okna wokół gracza
         cfg.setdefault("enemy_local_radius", 0)
         model = cls(**cfg)
@@ -268,11 +286,15 @@ class ActorCriticResNetGRU(nn.Module):
         model.eval()
         return model, payload.get("meta", {}), payload.get("optimizer_state_dict")
 
-    def export_numpy_weights(self, path: str | Path) -> None:
-        """Eksportuje politykę do NumPy; krytyk służy wyłącznie treningowi."""
+    def export_numpy_weights(self, path: str | Path, *, trained_with_mask: bool = False) -> None:
+        """Eksportuje politykę do NumPy wraz z metadanymi kontraktu obserwacji i maskowania."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         weights: dict[str, np.ndarray] = {
+            "meta_obs_contract_version": np.array([OBS_CONTRACT_VERSION], dtype=np.int32),
+            "meta_in_channels": np.array([int(self.config["in_channels"])], dtype=np.int32),
+            "meta_in_scalars": np.array([int(self.config["in_scalars"])], dtype=np.int32),
+            "meta_trained_with_mask": np.array([1 if trained_with_mask else 0], dtype=np.int32),
             "meta_n_blocks": np.array([self.n_blocks], dtype=np.int32),
             "meta_gru_dim": np.array([self.gru_dim], dtype=np.int32),
             "meta_num_actions": np.array([self.num_actions], dtype=np.int32),

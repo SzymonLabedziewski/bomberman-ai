@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from bomberman.realtime.obs_rt import NUM_ACTIONS, OBS_CONTRACT_VERSION, OBS_SCALAR_DIM, OBS_SPATIAL_CH
 
 # Cache: (resolved_path, mtime_ns) -> polityka. Limit, bo przy długim treningu liga ma dziesiątki wag, a procesów jest 16
 _RECURRENT_NPZ_CACHE: OrderedDict[tuple[str, int], NumpyRecurrentPolicy] = OrderedDict()
@@ -24,7 +27,7 @@ def _conv3x3_gemm(x: np.ndarray, w_mat: np.ndarray, b: np.ndarray) -> np.ndarray
 class NumpyRecurrentPolicy:
     """Czysta inferencja NumPy dla ActorCriticResNetGRU (<2 ms/decyzję, bez PyTorcha)."""
 
-    def __init__(self, weights_path: str | Path | None = None, *, _data: Any = None) -> None:
+    def __init__(self, weights_path: str | Path | None = None, *, _data: Any = None, allow_legacy: bool = False) -> None:
         if _data is not None:
             data = _data
         else:
@@ -72,6 +75,39 @@ class NumpyRecurrentPolicy:
         self.actor_w = data["actor.weight"].astype(np.float32)
         self.actor_b = data["actor.bias"].astype(np.float32)
 
+        self.obs_contract_version: int | None = (
+            int(data["meta_obs_contract_version"][0]) if "meta_obs_contract_version" in data else None
+        )
+        self.trained_with_mask: bool = (
+            bool(int(data["meta_trained_with_mask"][0])) if "meta_trained_with_mask" in data else True
+        )
+        mismatch: list[str] = []
+        if self.obs_contract_version != OBS_CONTRACT_VERSION:
+            mismatch.append(f"wersja kontraktu={self.obs_contract_version!r} (oczekiwano {OBS_CONTRACT_VERSION})")
+        if self.trained_with_mask:
+            mismatch.append("model trenowany z maską legalności (wymagany brak maski)")
+        if self.in_channels != OBS_SPATIAL_CH:
+            mismatch.append(f"kanały={self.in_channels} (oczekiwano {OBS_SPATIAL_CH})")
+        if self.in_scalars != OBS_SCALAR_DIM:
+            mismatch.append(f"skalary={self.in_scalars} (oczekiwano {OBS_SCALAR_DIM})")
+        if self.num_actions != NUM_ACTIONS:
+            mismatch.append(f"akcje={self.num_actions} (oczekiwano {NUM_ACTIONS})")
+        self.is_legacy = bool(mismatch)
+        self.legacy_reasons = tuple(mismatch)
+        self.contract_info: dict[str, Any] = {
+            "obs_contract_version": self.obs_contract_version,
+            "in_channels": self.in_channels,
+            "in_scalars": self.in_scalars,
+            "num_actions": self.num_actions,
+            "trained_with_mask": self.trained_with_mask,
+            "is_legacy": self.is_legacy,
+        }
+        if self.is_legacy and not allow_legacy:
+            raise ValueError(
+                f"{weights_path}: niezgodny historyczny format wag Pure AI ({'; '.join(mismatch)}). "
+                "Wytrenuj zgodny model bez maski albo jawnie włącz tryb archiwalny (allow_legacy=True)."
+            )
+
         # Zabezpiecz tablice wag przed przypadkową mutacją we współdzielonym cache
         for arr in (
             self.local_w, self.enemy_local_w, self.stem_w, self.stem_b,
@@ -86,7 +122,13 @@ class NumpyRecurrentPolicy:
                 arr.flags.writeable = False
 
     @classmethod
-    def load(cls, weights_path: str | Path, *, use_cache: bool = True) -> NumpyRecurrentPolicy:
+    def load(
+        cls,
+        weights_path: str | Path,
+        *,
+        use_cache: bool = True,
+        allow_legacy: bool = False,
+    ) -> NumpyRecurrentPolicy:
         path = Path(weights_path)
         key_path = str(path.resolve())
         try:
@@ -96,8 +138,14 @@ class NumpyRecurrentPolicy:
         cache_key = (key_path, mtime)
         if use_cache and mtime >= 0 and cache_key in _RECURRENT_NPZ_CACHE:
             _RECURRENT_NPZ_CACHE.move_to_end(cache_key)
-            return _RECURRENT_NPZ_CACHE[cache_key]
-        policy = cls(path)
+            cached = _RECURRENT_NPZ_CACHE[cache_key]
+            if cached.is_legacy and not allow_legacy:
+                raise ValueError(
+                    f"{weights_path}: niezgodny historyczny format wag Pure AI ({'; '.join(cached.legacy_reasons)}). "
+                    "Wytrenuj zgodny model bez maski albo jawnie włącz tryb archiwalny (allow_legacy=True)."
+                )
+            return cached
+        policy = cls(path, allow_legacy=allow_legacy)
         if use_cache and mtime >= 0:
             _RECURRENT_NPZ_CACHE[cache_key] = policy
             while len(_RECURRENT_NPZ_CACHE) > _CACHE_LIMIT:
@@ -123,14 +171,21 @@ class NumpyRecurrentPolicy:
         c_hid, hh, ww = z.shape
         comp = np.maximum(self.comp_w @ z.reshape(c_hid, hh * ww) + self.comp_b[:, None], 0.0)
         sp_in = self.spatial_fc_w @ comp.ravel() + self.spatial_fc_b
-        if self.local_w is not None:
+        me_plane = spatial[2].astype(np.float32, copy=False)
+        mass = np.float32(np.sum(me_plane))
+        has_me = float(mass) > 1e-6
+        gy = gx = np.float32(0.0)
+        if has_me:
+            gy = np.float32(np.sum(me_plane * np.arange(hh, dtype=np.float32)[:, None]) / mass)
+            gx = np.float32(np.sum(me_plane * np.arange(ww, dtype=np.float32)[None, :]) / mass)
+        if self.local_w is not None and has_me:
             r = self.local_radius
-            cy, cx = divmod(int(np.argmax(spatial[2])), ww)
+            cy = max(0, min(hh - 1, int(math.floor(float(gy) + 0.5))))
+            cx = max(0, min(ww - 1, int(math.floor(float(gx) + 0.5))))
             win = np.pad(z, ((0, 0), (r, r), (r, r)))[:, cy : cy + 2 * r + 1, cx : cx + 2 * r + 1]
             sp_in = sp_in + self.local_w @ win.ravel()
-        if self.enemy_local_w is not None:
+        if self.enemy_local_w is not None and has_me:
             er = self.enemy_local_radius
-            my, mx = divmod(int(np.argmax(spatial[2])), ww)
             z_pad = None
             pooled_ewin = None
             for slot in range(3):
@@ -139,8 +194,10 @@ class NumpyRecurrentPolicy:
                     continue
                 if z_pad is None:
                     z_pad = np.pad(z, ((0, 0), (er, er), (er, er)))
-                ey = max(0, min(hh - 1, my + int(np.floor(float(scalars[base + 9]) * hh + 0.5))))
-                ex = max(0, min(ww - 1, mx + int(np.floor(float(scalars[base + 8]) * ww + 0.5))))
+                ey_f = np.float32(gy + np.float32(scalars[base + 9]) * np.float32(hh))
+                ex_f = np.float32(gx + np.float32(scalars[base + 8]) * np.float32(ww))
+                ey = max(0, min(hh - 1, int(math.floor(float(ey_f) + 0.5))))
+                ex = max(0, min(ww - 1, int(math.floor(float(ex_f) + 0.5))))
                 ewin = z_pad[:, ey : ey + 2 * er + 1, ex : ex + 2 * er + 1]
                 pooled_ewin = ewin if pooled_ewin is None else np.maximum(pooled_ewin, ewin)
             if pooled_ewin is not None:

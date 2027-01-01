@@ -289,6 +289,7 @@ def _build_realtime_grid_tasks(
 
     rng = random.Random(base_seed)
     tasks: list[dict[str, Any]] = []
+    lineup_occ: dict[str, int] = {}
 
     for bsize in board_sizes:
         base_w = size_weights_cfg.get(str(bsize), 1)
@@ -316,8 +317,10 @@ def _build_realtime_grid_tasks(
                                 continue
                             for density in box_densities:
                                 for g_idx in range(n_rep):
-                                    # Cykliczna rotacja narożników startowych A..D
-                                    shift = g_idx % n_p
+                                    # Cykliczna rotacja narożników startowych A..D (także przy n_rep=1)
+                                    occ = lineup_occ.get(lineup_label, 0)
+                                    lineup_occ[lineup_label] = occ + 1
+                                    shift = occ % n_p
                                     seats = lup[shift:] + lup[:shift]
                                     pu_tag = f"pu{int(round(eff_rate * 100))}" if pu_enabled else "pu0"
                                     d_tag = f"d{int(round(density * 100))}"

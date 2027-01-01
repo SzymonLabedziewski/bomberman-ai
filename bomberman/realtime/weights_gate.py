@@ -11,16 +11,16 @@ import json
 import math
 import multiprocessing as mp
 import os
-import random
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from bomberman.config import PROJECT_ROOT
 from bomberman.realtime.config import POWERUP_KEYS, RealtimeConfig, load_realtime_config
 
-PROD_DIR = Path("models/rt_pure_ai")
+PROD_DIR = PROJECT_ROOT / "models" / "rt_pure_ai"
 PROD_NPZ = PROD_DIR / "pure_ai_rt.npz"
 PROD_PT = PROD_DIR / "pure_ai_rt.pt"
 PROTOCOL = "heldout_v3"   # wyniki z innego protokołu nie są porównywalne
@@ -56,7 +56,8 @@ def eval_scenario(i: int) -> tuple[RealtimeConfig, int]:
         powerup_kinds=kinds or POWERUP_KEYS,
         match_seconds=_EVAL_SECONDS,
         game=replace(base.game, width=w, height=h, box_density=_EVAL_DENSITY[i % len(_EVAL_DENSITY)],
-                     bomb_timer=_EVAL_FUSE[(i // 5) % len(_EVAL_FUSE)]),
+                     bomb_timer=_EVAL_FUSE[(i // 5) % len(_EVAL_FUSE)],
+                     bomb_radius=1 if (bool(kinds) and "fire_up" in kinds) else (1 if (i // 7) % 2 == 0 else 2)),
     )
     return cfg, _EVAL_PLAYERS[i % len(_EVAL_PLAYERS)]
 
@@ -86,7 +87,16 @@ def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float, float]:
     return p, max(0.0, center - half), min(1.0, center + half)
 
 
-def _make_bot(name: str, cfg: RealtimeConfig, seed: int) -> Any:
+def _resolve_weight_arg(path_str: str | Path) -> Path:
+    p = Path(path_str)
+    if not p.exists() and not p.is_absolute():
+        cand = PROJECT_ROOT / p
+        if cand.exists():
+            return cand
+    return p
+
+
+def _make_bot(name: str, cfg: RealtimeConfig, seed: int, *, allow_legacy: bool = False) -> Any:
     """`name`: planner, montecarlo, randomsafe albo ścieżka do wag."""
     from bomberman.ai.baselines import RandomSafeBot
     from bomberman.ai.montecarlo_bot import MonteCarloBot
@@ -99,20 +109,34 @@ def _make_bot(name: str, cfg: RealtimeConfig, seed: int) -> Any:
         return MonteCarloBot(cfg.game, seed=seed, realtime=True)
     if name == "randomsafe":
         return RandomSafeBot(cfg.game, seed=seed)
-    return PureAiBot(cfg.game, seed=seed, weights_path=name)
+    return PureAiBot(cfg.game, seed=seed, weights_path=name, allow_legacy=allow_legacy)
 
 
-def _eval_single_game(payload: tuple[int, int, str, str, str, int]) -> dict[str, Any]:
+def seat_for_game(i: int, n_players: int, *, forced_players: int = 0) -> int:
+    """Symetryczna cykliczna rotacja narożników (0..n_players-1) dla każdej liczebności graczy."""
+    if forced_players:
+        return i % n_players
+    cycle = len(_EVAL_PLAYERS)
+    pos = i % cycle
+    occ = (i // cycle) * _EVAL_PLAYERS.count(n_players) + _EVAL_PLAYERS[:pos].count(n_players)
+    return occ % n_players
+
+
+def _eval_single_game(payload: tuple[int, int, str, str, str, int, bool, bool]) -> dict[str, Any]:
     """Jedna gra ocenianego bota (`subject`) z przeciwnikami jednego rodzaju. `players`=0: liczba ze scenariusza."""
     from bomberman.experiments.metrics import play_realtime_measured
 
-    i, base_seed, subject, opp_name, ref, players = payload
+    i, base_seed, subject, opp_name, ref, players, allow_legacy, allow_legacy_ref = payload
     seed = base_seed + i * 31 + _OPP_SEED[opp_name]
     cfg, n_players = eval_scenario(i)
     n_players = players or n_players
-    seat = random.Random(seed).randrange(n_players)
+    seat = seat_for_game(i, n_players, forced_players=players)
     rival = ref if opp_name == "ref" else opp_name
-    bots = [_make_bot(subject if pid == seat else rival, cfg, seed + pid) for pid in range(n_players)]
+    bots = [
+        _make_bot(subject, cfg, seed + pid, allow_legacy=allow_legacy)
+        if pid == seat else _make_bot(rival, cfg, seed + pid, allow_legacy=allow_legacy_ref)
+        for pid in range(n_players)
+    ]
     game, stats = play_realtime_measured(cfg, bots, seed=seed)
     st = stats[seat]
     won = game.winner == seat
@@ -149,7 +173,8 @@ def summarize_games(rows: list[dict[str, Any]]) -> dict[str, Any]:
         mean = sum(pts) / len(pts)
         w = _OPP_WEIGHTS[o] / weight_sum
         score += w * mean
-        var += w * w * sum((x - mean) ** 2 for x in pts) / len(pts) ** 2
+        if len(pts) > 1:
+            var += w * w * sum((x - mean) ** 2 for x in pts) / (len(pts) * (len(pts) - 1))
         out[f"active_wr_{o}"] = round(sum(int(r["active_win"]) for r in sub) / len(sub), 4)
         out[f"loss_{o}"] = _rates(sub)["loss"]
     total = _rates(rows)
@@ -186,20 +211,49 @@ def run_heldout_eval(
     ref: str | Path | None = None,
     opponents: tuple[str, ...] | None = None,
     players: int = 0,
+    *,
+    allow_legacy: bool = False,
+    allow_legacy_ref: bool = False,
 ) -> dict[str, Any]:
     """Ocena bota (wagi albo nazwa z `BOTS`) na mapach spoza treningu.
 
-    `ref`: wagi odniesienia jako dodatkowy przeciwnik. `players`: wymuszona liczba graczy (0 = 2-4 ze scenariusza).
+    Domyślnie odrzuca historyczne wagi niezgodne z aktualnym kontraktem (allow_legacy=False).
     """
+    from bomberman.realtime.ai_driver import load_pure_ai_policy
+
     if opponents is None:
         opponents = BOTS + (("ref",) if ref else ())
     if "ref" in opponents and not ref:
         raise ValueError("przeciwnik 'ref' wymaga podania wag odniesienia")
-    for path in (weights_path, ref):
-        if path and str(path) not in BOTS and not Path(path).exists():
-            raise FileNotFoundError(path)
-    payloads = [(i, base_seed, str(weights_path), opp, str(ref or ""), players)
-                for opp in opponents for i in range(games_per_opp)]
+
+    subject_str = str(weights_path)
+    subject_contract: dict[str, Any] | None = None
+    if subject_str not in BOTS:
+        resolved_subject = _resolve_weight_arg(weights_path)
+        if not resolved_subject.exists():
+            raise FileNotFoundError(weights_path)
+        pol = load_pure_ai_policy(resolved_subject, allow_legacy=allow_legacy)
+        subject_contract = dict(pol.contract_info)
+        subject_str = str(resolved_subject)
+
+    ref_str = ""
+    ref_is_legacy = False
+    if ref:
+        ref_raw = str(ref)
+        if ref_raw not in BOTS:
+            resolved_ref = _resolve_weight_arg(ref)
+            if not resolved_ref.exists():
+                raise FileNotFoundError(ref)
+            ref_pol = load_pure_ai_policy(resolved_ref, allow_legacy=allow_legacy_ref or allow_legacy)
+            ref_is_legacy = bool(ref_pol.is_legacy)
+            ref_str = str(resolved_ref)
+        else:
+            ref_str = ref_raw
+
+    payloads = [
+        (i, base_seed, subject_str, opp, ref_str, players, allow_legacy, allow_legacy_ref or allow_legacy)
+        for opp in opponents for i in range(games_per_opp)
+    ]
     # Po jednym wątku BLAS na proces (dziedziczone przez spawn)
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ.setdefault(var, "1")
@@ -207,7 +261,12 @@ def run_heldout_eval(
     with ProcessPoolExecutor(max_workers=max(1, min(workers, len(payloads))), mp_context=ctx) as pool:
         futs = [pool.submit(_eval_single_game, p) for p in payloads]
         rows = [f.result() for f in as_completed(futs)]
-    return summarize_games(rows)
+    summary = summarize_games(rows)
+    summary["legacy_mode"] = bool(subject_contract["is_legacy"]) if subject_contract is not None else False
+    summary["legacy_ref"] = ref_is_legacy
+    if subject_contract is not None:
+        summary["weights_contract"] = subject_contract
+    return summary
 
 
 def check_and_promote(
@@ -262,6 +321,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--base-seed", type=int, default=5_000_000)
     p.add_argument("--out", default="", help="zapis pełnych wyników do pliku JSON")
+    p.add_argument("--allow-legacy", action="store_true",
+                   help="jawny tryb archiwalny: zezwól na wczytanie historycznych wag niezgodnych z nowym kontraktem")
+    p.add_argument("--allow-legacy-ref", action="store_true",
+                   help="zezwól na historyczne wagi wyłącznie dla przeciwnika odniesienia (--ref/--duel)")
     p.add_argument("--promote", action="store_true",
                    help="wstaw pierwsze wagi do gry, jeśli są wyraźnie lepsze od obecnych")
     args = p.parse_args(argv)
@@ -270,7 +333,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.promote:
         p.error("awans produkcyjny jest wstrzymany do czasu zdefiniowania pełnego benchmarku Pure AI")
     for path in [*args.weights, args.ref, args.duel]:
-        if path and path not in BOTS and not Path(path).exists():
+        if path and path not in BOTS and not _resolve_weight_arg(path).exists():
             p.error(f"brak pliku {path}")
     todo = list(dict.fromkeys(args.weights))
     results: dict[str, dict[str, Any]] = {}
@@ -278,9 +341,11 @@ def main(argv: list[str] | None = None) -> None:
         t0 = time.perf_counter()
         if args.duel:
             res = run_heldout_eval(path, args.games, args.base_seed, args.workers, ref=args.duel,
-                                   opponents=("ref",), players=2)
+                                   opponents=("ref",), players=2,
+                                   allow_legacy=args.allow_legacy, allow_legacy_ref=args.allow_legacy_ref)
         else:
-            res = run_heldout_eval(path, args.games, args.base_seed, args.workers, ref=args.ref or None)
+            res = run_heldout_eval(path, args.games, args.base_seed, args.workers, ref=args.ref or None,
+                                   allow_legacy=args.allow_legacy, allow_legacy_ref=args.allow_legacy_ref)
         results[path] = res
         print(f"[{_label(path)}] {res['total_games']} gier, {time.perf_counter() - t0:.0f} s", flush=True)
         print(json.dumps({k: v for k, v in res.items() if k != "slices"}), flush=True)

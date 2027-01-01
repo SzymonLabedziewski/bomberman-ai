@@ -24,7 +24,7 @@ Monte Carlo ma działać płynnie w grze 60 Hz na typowym dwurdzeniowym laptopie
 
 Agenci widzą liczbę graczy, rozmiar i układ planszy, położenia graczy, rodzaj przeciwnika, zebrane umiejętności, bomby, promienie rażenia, podłoże i ustawienia dostępnych ulepszeń. Nie znają architektury ani logiki decyzji przeciwnika. Zawartość skrzyń nie jest ujawniana przed ich zniszczeniem.
 
-Planner i Monte Carlo pracują na stanie gry przekazanym przez silnik i mogą analizować reguły symulacji. Pure AI dostaje 25 kanałów przestrzennych 15×15 oraz 92 skalary, w tym liczbę graczy, stałe miejsce i kategorię każdego przeciwnika. Nie dostaje maski legalności ani pól sygnalizujących możliwość postawienia lub rzutu bomby. Starsze wagi v10a/v10b mają mniej wejść i były trenowane z maską, więc zgodność kodu nie oznacza, że te wagi nauczyły się korzystać z nowych cech.
+Planner i Monte Carlo pracują na stanie gry przekazanym przez silnik i mogą analizować reguły symulacji. Pure AI dostaje 25 kanałów przestrzennych 15×15 oraz 93 skalary, w tym liczbę graczy, stałe miejsce i kategorię każdego przeciwnika. Nie dostaje maski legalności ani pól sygnalizujących możliwość postawienia lub rzutu bomby. Starsze wagi v10a/v10b mają mniej wejść i były trenowane z maską, więc zgodność kodu nie oznacza, że te wagi nauczyły się korzystać z nowych cech.
 
 ## Reguły kontaktu graczy
 

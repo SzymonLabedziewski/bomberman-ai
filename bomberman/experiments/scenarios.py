@@ -14,7 +14,7 @@ from bomberman.ai.danger import default_horizon, escape_path, in_danger, predict
 from bomberman.config import GameConfig
 from bomberman.engine.board import new_game
 from bomberman.engine.rules import bomb_at, obstacle_at, step
-from bomberman.engine.state import DIR4, EMPTY, Action, Bomb, GameState
+from bomberman.engine.state import BOMB_MOVE_DIRECTIONS, DIR4, EMPTY, Action, Bomb, GameState
 
 MAX_TICKS = 15
 KEEP_HOPELESS = 0.25
@@ -91,12 +91,21 @@ def is_escapable(state: GameState, cfg: GameConfig) -> bool:
     return escape_path(state, 0, predict(state, default_horizon(cfg), cfg), cfg) is not None
 
 
-def run_escape(state: GameState, bot: Bot, cfg: GameConfig) -> tuple[bool, int]:
+def run_escape(
+    state: GameState,
+    bot: Bot,
+    cfg: GameConfig,
+    *,
+    opponent_kind: str = "stay",
+) -> tuple[bool, int]:
     """Prowadzi bota, aż jego pole przestanie być zagrożone (sukces) albo zginie.
 
-    Bot nie może w tym czasie kłaść nowych bomb (BOMB zamieniamy na STAY), żeby mierzyć samą ucieczkę.
+    Bot nie może w tym czasie kłaść nowych bomb (BOMB i BOMB_* zamieniamy na STAY), żeby mierzyć samą ucieczkę.
     """
     s = state.clone()
+    s.players[0].kind = str(getattr(bot, "name", "human"))
+    for opp in s.players[1:]:
+        opp.kind = opponent_kind
     horizon = default_horizon(cfg)
     for t in range(MAX_TICKS):
         if not s.players[0].alive:
@@ -104,7 +113,7 @@ def run_escape(state: GameState, bot: Bot, cfg: GameConfig) -> tuple[bool, int]:
         if not (s.bombs or s.flames) or not in_danger(predict(s, horizon, cfg), s.player_cell(0)):
             return True, t
         action = bot.act(s, 0)
-        if action == Action.BOMB:
+        if action == Action.BOMB or action in BOMB_MOVE_DIRECTIONS:
             action = Action.STAY
         step(s, [action, Action.STAY], cfg, record=False)
     return s.players[0].alive, MAX_TICKS

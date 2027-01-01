@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from bomberman.ai.registry import BOT_NAMES
-from bomberman.config import load_config
+from bomberman.config import PROJECT_ROOT, load_config
 
 DEMO_REPLAYS = [
     ("planner", "montecarlo", 3, True),
@@ -81,7 +81,7 @@ def cmd_play(args: argparse.Namespace) -> None:
     if args.save_replay is not None:
         frames.append(state_to_dict(state, events, debug_payload(state, cfg, []), labels))
         path = Path(args.save_replay) if args.save_replay else (
-            Path("results/replays") / f"{args.p1}_vs_{args.p2}_seed{args.seed}"
+            PROJECT_ROOT / "results" / "replays" / f"{args.p1}_vs_{args.p2}_seed{args.seed}"
             f"{'_fizyka' if cfg.physics.enabled else ''}.json")
         meta = {"p1": labels[0], "p2": labels[1], "bots": names, "seed": args.seed, "winner": state.winner,
                 "ticks": state.tick, "config": cfg.to_dict()}
@@ -187,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("train", help="trening wyuczonego bota Pure AI")
     p.add_argument("--realtime", action="store_true", help="trenuj dla silnika realtime")
-    p.add_argument("--config-json", default="configs/train_ppo_rt.json", help="plik konfiguracji PPO")
+    p.add_argument("--config-json", default=str(PROJECT_ROOT / "configs" / "train_ppo_rt.json"), help="plik konfiguracji PPO")
     p.add_argument("--total-steps", type=int, default=None)
     p.add_argument("--envs-per-worker", type=int, default=None)
     p.add_argument("--run-id", default=None)

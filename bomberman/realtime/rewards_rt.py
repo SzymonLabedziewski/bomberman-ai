@@ -14,8 +14,8 @@ class RewardConfig:
 
     win_active: float = 1.0
     loss_enemy: float = -1.0
-    draw_timeout: float = 0.0
-    self_kill_extra: float = -0.25
+    draw_timeout: float = -0.35
+    self_kill_extra: float = 0.0
 
 
 @dataclass

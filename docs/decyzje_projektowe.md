@@ -27,6 +27,6 @@
 ## Fakty bazowe
 
 - Classic i realtime nie traktują żywych graczy jako blokad ruchu; bomby i przeszkody mechaniczne nadal obowiązują.
-- Obserwacja Pure AI ma 25 kanałów przestrzennych, 92 skalary i 11 wyjść; maska legalności nie jest używana ani przechowywana w treningu.
+- Obserwacja Pure AI ma 25 kanałów przestrzennych, 93 skalary i 11 wyjść; maska legalności nie jest używana ani przechowywana w treningu.
 - `BotDriver` nie uruchamia Plannera/MC w każdej klatce; ma progi czasu i reaguje na zmiany sytuacji. Sama kontrola zmian wykonywana jest w pętli realtime.
 - Wyniki historyczne są porównywalne tylko w ramach zgodnego protokołu, konfiguracji i wersji kodu.

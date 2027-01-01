@@ -338,23 +338,53 @@ class Session:
         names = [str(msg.get("p1", "planner")), str(msg.get("p2", "montecarlo"))]
         games = max(1, min(1000, int(msg.get("games", 20))))
         seed = int(msg.get("seed", 1))
-        cfg = load_config().with_match_overrides(msg)
+        engine = str(msg.get("engine", "classic"))
+        if engine not in ("classic", "realtime"):
+            raise ValueError(f"nieznany silnik turnieju {engine!r}")
         labels = labels_for(names)
         wins, draws, ticks = [0, 0], 0, 0
+        out_of_domain = engine == "classic" and "pure_ai" in names
         try:
-            for i in range(games):
-                seats = [0, 1] if i % 2 == 0 else [1, 0]
-                seat_names = [names[s] for s in seats]
-                bots = make_bots(seat_names, cfg, seed + i)
-                state, _ = await asyncio.to_thread(play_measured, cfg, bots, seed + i)
-                ticks += state.tick
-                if state.winner == -1:
-                    draws += 1
-                else:
-                    wins[seats[state.winner]] += 1
-                await self.send({"type": "tournament_progress", "done": i + 1, "total": games,
-                                 "stats": {"names": labels, "wins": wins, "draws": draws,
-                                           "avg_ticks": round(ticks / (i + 1), 1)}})
+            if engine == "realtime":
+                from bomberman.experiments.metrics import play_realtime_measured
+                from bomberman.realtime.config import load_realtime_config
+                from bomberman.realtime.serialize import logical_tick
+
+                rt_keys = ("width", "height", "box_density", "bomb_timer", "bomb_radius",
+                           "floor", "match_seconds", "powerups")
+                overrides = {k: msg[k] for k in rt_keys if k in msg}
+                overrides.setdefault("match_seconds", 60.0)
+                rt_cfg = load_realtime_config().with_match_overrides(overrides)
+                for i in range(games):
+                    seats = [0, 1] if i % 2 == 0 else [1, 0]
+                    seat_names = [names[s] for s in seats]
+                    bots = make_bots(seat_names, rt_cfg.game, seed + i)
+                    game, _ = await asyncio.to_thread(play_realtime_measured, rt_cfg, bots, seed + i)
+                    ticks += logical_tick(game)
+                    if game.winner == -1 or game.winner is None:
+                        draws += 1
+                    else:
+                        wins[seats[game.winner]] += 1
+                    await self.send({"type": "tournament_progress", "done": i + 1, "total": games,
+                                     "stats": {"names": labels, "wins": wins, "draws": draws,
+                                               "avg_ticks": round(ticks / (i + 1), 1),
+                                               "engine": engine, "out_of_domain": False}})
+            else:
+                cfg = load_config().with_match_overrides(msg)
+                for i in range(games):
+                    seats = [0, 1] if i % 2 == 0 else [1, 0]
+                    seat_names = [names[s] for s in seats]
+                    bots = make_bots(seat_names, cfg, seed + i)
+                    state, _ = await asyncio.to_thread(play_measured, cfg, bots, seed + i)
+                    ticks += state.tick
+                    if state.winner == -1:
+                        draws += 1
+                    else:
+                        wins[seats[state.winner]] += 1
+                    await self.send({"type": "tournament_progress", "done": i + 1, "total": games,
+                                     "stats": {"names": labels, "wins": wins, "draws": draws,
+                                               "avg_ticks": round(ticks / (i + 1), 1),
+                                               "engine": engine, "out_of_domain": out_of_domain}})
         except (asyncio.CancelledError, ConnectionClosed):
             pass
         except Exception as e:
@@ -368,13 +398,17 @@ def _warmup_sync() -> None:
         cfg = load_config()
         cfg_phys = cfg.with_physics({"kick": True, "knockback": True, "moving_obstacles": False})
         st = new_game(cfg, 1)
-        from pathlib import Path
-        npz = Path("models/rt_pure_ai/pure_ai_rt.npz")
-        names = ["random", "randomsafe", "planner", "montecarlo"] + (["pure_ai"] if npz.exists() else [])
+        from bomberman.realtime.ai_driver import DEFAULT_WEIGHTS_PATH
+        names = ["random", "randomsafe", "planner", "montecarlo"]
+        if DEFAULT_WEIGHTS_PATH.exists():
+            names.append("pure_ai")
         for name in names:
-            b = make_bots(["human", name], cfg, 1)[1]
-            if b is not None:
-                b.act(st, 1)
+            try:
+                b = make_bots(["human", name], cfg, 1)[1]
+                if b is not None:
+                    b.act(st, 1)
+            except ValueError:
+                pass
         b_phys = make_bots(["human", "planner"], cfg_phys, 1)[1]
         if b_phys is not None:
             b_phys.act(st, 1)

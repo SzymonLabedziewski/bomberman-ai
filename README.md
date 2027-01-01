@@ -10,7 +10,7 @@ Projekt zawiera dwa silniki Bombermana, pięć botów o rozdzielonych rolach ora
 | `randomsafe` | Losuje ruchy i bomby, a przy zagrożeniu losuje bezpieczny ruch. | Losowo zbiera ulepszenia i używa dostępnego rzutu; bez planowania tras ani ataku. |
 | `planner` | Deterministyczna ocena zagrożeń, celów, tras i ataku. | Jeden algorytm dla map, podłoży, wymiarów i konfiguracji graczy. Bez losowania w decyzji. |
 | `montecarlo` | Losowe symulacje na kopiach stanu z UCB1 w korzeniu. | Adaptuje budżet rolloutów i głębokości do stanu meczu; w realtime rozrzedza decyzje przez `BotDriver`. |
-| `pure_ai` | Jeden wybrany model ResNet + GRU uczony PPO, w meczu decyzja przez argmax sieci. | Wybiera spośród 11 wyjść bez maski legalności; widzi 25 kanałów i 92 skalary (w tym miejsca i typy rywali). |
+| `pure_ai` | Jeden wybrany model ResNet + GRU uczony PPO, w meczu decyzja przez argmax sieci. | Wybiera spośród 11 wyjść bez maski legalności; widzi 25 kanałów i 93 skalary (w tym miejsca i typy rywali). |
 
 Boty algorytmiczne widzą stan udostępniony przez silnik, w tym wymiary planszy, położenie graczy, bomby, przedmioty i podłoże. Pure AI dostaje publiczne informacje o mapie, liczbie i typie graczy, umiejętnościach oraz ulepszeniach, ale nie ich wewnętrzną logikę. Zawartość skrzyń pozostaje nieznana przed zniszczeniem. Wymagania i status implementacji są w [koncepcji projektu](docs/koncepcja.md) oraz [decyzjach projektowych](docs/decyzje_projektowe.md).
 
@@ -63,7 +63,7 @@ python -m bomberman train --realtime --config-json configs/train_ppo_rt.json
 
 ## Pure AI i stan wag
 
-Aktualny kod treningu używa 25 kanałów mapy 15×15, 92 skalarów i pełnych 11 wyjść bez maski legalności. Skalary obejmują liczbę graczy, stałe miejsce oraz kategorię każdego przeciwnika. Plik aktywny pochodzi ze starszego formatu: v10a używa 59 skalarów, a v10b 68 i oba treningi używały maski. Stare wagi mogą być wczytane dla ciągłości, lecz nie wykorzystują nowych cech przeciwnika i nie były uczone z nielegalnymi akcjami jako doświadczeniem; zgodny Pure AI wymaga nowego treningu od losowych wag.
+Aktualny kod treningu używa 25 kanałów mapy 15×15, 93 skalarów i pełnych 11 wyjść bez maski legalności. Skalary obejmują liczbę graczy, stałe miejsce oraz kategorię każdego przeciwnika. Plik aktywny pochodzi ze starszego formatu: v10a używa 59 skalarów, a v10b 68 i oba treningi używały maski. Stare wagi mogą być wczytane dla ciągłości, lecz nie wykorzystują nowych cech przeciwnika i nie były uczone z nielegalnymi akcjami jako doświadczeniem; zgodny Pure AI wymaga nowego treningu od losowych wag.
 
 Trening v10b (25 mln kroków) wznowiono z v10a i nie przeszedł bramki `heldout_v3`. Wyniki v10b są w `results/eval_v3_v10b_vs_v7.json`. Automatyczny awans jest wyłączony; wybór modelu produkcyjnego pozostaje do późniejszego pełnego benchmarku.
 

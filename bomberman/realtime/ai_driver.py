@@ -10,36 +10,51 @@ import numpy as np
 
 from bomberman.ai.base import BaseBot
 from bomberman.ai.telemetry import rss_kb
-from bomberman.config import GameConfig
+from bomberman.config import PROJECT_ROOT, GameConfig
 from bomberman.engine.state import Action, GameState
 from bomberman.realtime.engine import RtGame
 from bomberman.realtime.nn_model import NumpyRecurrentPolicy
 from bomberman.realtime.obs_rt import apply_action, extract_observation_v2, extract_observation_v2_discrete
 
-DEFAULT_WEIGHTS_PATH = Path("models/rt_pure_ai/pure_ai_rt.npz")
-DEFAULT_CHECKPOINT_PATH = Path("models/rt_pure_ai/pure_ai_rt.pt")
+DEFAULT_WEIGHTS_PATH = PROJECT_ROOT / "models" / "rt_pure_ai" / "pure_ai_rt.npz"
+DEFAULT_CHECKPOINT_PATH = PROJECT_ROOT / "models" / "rt_pure_ai" / "pure_ai_rt.pt"
 ACTION_NAMES = ("STAY", "UP", "DOWN", "LEFT", "RIGHT", "BOMB", "THROW",
                 "BOMB_UP", "BOMB_DOWN", "BOMB_LEFT", "BOMB_RIGHT")
 
 
-def load_pure_ai_policy(weights_path: str | Path | None = None) -> NumpyRecurrentPolicy:
-    """Wczytuje wagi .npz. Checkpoint .pt jest najpierw eksportowany do .npz obok niego."""
+def _resolve_model_path(weights_path: str | Path) -> Path:
+    path = Path(weights_path)
+    if not path.exists() and not path.is_absolute():
+        candidate = PROJECT_ROOT / path
+        if candidate.exists():
+            return candidate
+    return path
+
+
+def load_pure_ai_policy(
+    weights_path: str | Path | None = None,
+    *,
+    allow_legacy: bool = False,
+) -> NumpyRecurrentPolicy:
+    """Wczytuje wagi .npz. Domyślnie odrzuca niezgodne historyczne formaty (allow_legacy=False)."""
     if weights_path is None:
         path = DEFAULT_WEIGHTS_PATH if DEFAULT_WEIGHTS_PATH.exists() else DEFAULT_CHECKPOINT_PATH
         if not path.exists():
             raise FileNotFoundError(
                 f"Brak wag Pure AI ({DEFAULT_WEIGHTS_PATH}). Wytrenuj model: docs/pure_ai_training.md")
     else:
-        path = Path(weights_path)
+        path = _resolve_model_path(weights_path)
         if not path.exists():
             raise FileNotFoundError(path)
     if path.suffix == ".pt":
         npz = path.with_suffix(".npz")
         if not npz.exists() or npz.stat().st_mtime_ns < path.stat().st_mtime_ns:
             from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
-            ActorCriticResNetGRU.load_checkpoint(path)[0].export_numpy_weights(npz)
+            model, meta, _ = ActorCriticResNetGRU.load_checkpoint(path)
+            trained_with_mask = bool(model.config.get("trained_with_mask", "obs_contract_version" not in model.config))
+            model.export_numpy_weights(npz, trained_with_mask=trained_with_mask)
         path = npz
-    return NumpyRecurrentPolicy.load(path)
+    return NumpyRecurrentPolicy.load(path, allow_legacy=allow_legacy)
 
 
 class PureAiBot(BaseBot):
@@ -53,29 +68,50 @@ class PureAiBot(BaseBot):
         seed: int = 0,
         weights_path: str | Path | None = None,
         model: Any | None = None,
+        allow_legacy: bool = False,
     ) -> None:
         super().__init__(cfg, seed)
-        self.policy = model if model is not None else load_pure_ai_policy(weights_path)
+        self.policy = model if model is not None else load_pure_ai_policy(weights_path, allow_legacy=allow_legacy)
         self._hidden: dict[int, np.ndarray] = {}
         self._last_tick: dict[int, int] = {}
+        self._last_state: dict[int, GameState] = {}
+
+    def reset_state(self, me: int | None = None) -> None:
+        """Jawnie zeruje stan ukryty GRU dla wybranego gracza lub wszystkich slotów."""
+        if me is None:
+            self._hidden.clear()
+            self._last_tick.clear()
+            self._last_state.clear()
+        else:
+            self._hidden.pop(me, None)
+            self._last_tick.pop(me, None)
+            self._last_state.pop(me, None)
 
     def act(self, state: GameState, me: int) -> Action:
-        """Wyłącznie argmax sieci. Pamięć GRU jest trzymana per gracz i zerowana w nowej grze."""
-        rt = getattr(state, "rt", None) or {}
-        obs = rt.get("raw_obs_v2")
-        spatial, scalars = obs if obs is not None else extract_observation_v2_discrete(state, me, self.cfg)
-        if me not in self._hidden or state.tick < self._last_tick.get(me, 0) or state.tick == 0:
+        """Wyłącznie argmax sieci. Pamięć GRU zeruje się przy nowej instancji gry lub jawnym resecie."""
+        spatial, scalars = extract_observation_v2_discrete(state, me, self.cfg)
+        if (
+            me not in self._hidden
+            or self._last_state.get(me) is not state
+            or state.tick < self._last_tick.get(me, 0)
+        ):
             self._hidden[me] = self.policy.zero_hidden()
+        self._last_state[me] = state
         self._last_tick[me] = state.tick
         idx, self._hidden[me], logits = self.policy.act(spatial, scalars, self._hidden[me])
         action = Action(idx)
+        out_of_domain = getattr(state, "rt", None) is None
         self.debug = {
             "mode": "pure_ai",
             "family": "rl",
             "values": {n: round(float(logits[i]), 3) for i, n in enumerate(ACTION_NAMES[: len(logits)])},
             "action": ACTION_NAMES[idx],
+            "out_of_domain": out_of_domain,
             "compute": {"ops": 1, "detail": "resnet_gru_v2"},
-            "rationale": "argmax polityki PPO (100% sieć, bez search)",
+            "rationale": (
+                "argmax polityki PPO (model realtime poza domeną — silnik klasyczny)"
+                if out_of_domain else "argmax polityki PPO (100% sieć, bez search)"
+            ),
         }
         return action
 
@@ -88,9 +124,10 @@ class RtPureAiDriver:
         pid: int,
         policy: Any | None = None,
         frame_skip: int = 4,             # jak w treningu: 15 decyzji na sekundę
+        allow_legacy: bool = False,
     ) -> None:
         self.pid = pid
-        self.policy = policy if policy is not None else load_pure_ai_policy()
+        self.policy = policy if policy is not None else load_pure_ai_policy(allow_legacy=allow_legacy)
         self.frame_skip = frame_skip
         self.step_counter = 0
         self._h: np.ndarray = self.policy.zero_hidden()

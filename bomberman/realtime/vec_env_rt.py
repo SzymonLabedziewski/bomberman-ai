@@ -39,6 +39,18 @@ BOARD_SIDES = (7, 9, 11, 13, 15)
 PLAYER_WEIGHTS = (0.40, 0.30, 0.30)
 SPARRING_WEIGHTS = (0.45, 0.35, 0.20)
 ARGMAX_OPPONENT_PROB = 0.5
+ROLE_DROPOUT_PROB = 0.15
+ROLE_DROPOUT_RANDOM_PROB = 0.05
+
+
+def _observed_opponent_kind(rng: random.Random, true_kind: str) -> str:
+    """Losowe maskowanie etykiety rywala do kategorii spoza sparingów (chroni przed wejściami OOD)."""
+    r = rng.random()
+    if r < ROLE_DROPOUT_PROB:
+        return "human"
+    if r < ROLE_DROPOUT_PROB + ROLE_DROPOUT_RANDOM_PROB:
+        return "random"
+    return true_kind
 
 _FIELDS: dict[str, tuple[tuple[int, ...], Any]] = {
     "sp": ((OBS_SPATIAL_CH, CANONICAL_H, CANONICAL_W), np.float32),
@@ -141,6 +153,7 @@ class EnvSlot:
         self.policies: dict[int, tuple[NumpyRecurrentPolicy, np.ndarray, bool]] = {}
         self.opp_kind = ""
         self.opp_ckpt = ""
+        self.opp_ckpts: list[str] = []
         self.ep_len = 0
         self.ep_return = 0.0
 
@@ -162,9 +175,13 @@ class EnvSlot:
         if cfg.powerups and (drill or ctx.progress >= 0.10) and rng.random() < (0.75 if drill else 0.25):
             random_loadout(rng, game)
 
+        for drv in self.drivers:
+            if hasattr(drv, "close"):
+                drv.close(wait=False)
         self.drivers = []
         self.policies = {}
         self.opp_ckpt = ""
+        self.opp_ckpts = []
         if self.mirror:
             self.seats = [0, 1]
             self.opp_kind = "self"
@@ -183,14 +200,15 @@ class EnvSlot:
                 if league is not None:
                     policy, name = league
                     self.policies[pid] = (policy, policy.zero_hidden(), rng.random() < ARGMAX_OPPONENT_PROB)
-                    game.state.players[pid].kind = "pure_ai"
+                    game.state.players[pid].kind = _observed_opponent_kind(rng, "pure_ai")
                     self.opp_kind = "league"
+                    self.opp_ckpts.append(name)
                     if n_players == 2:
                         self.opp_ckpt = name
                     continue
                 kind = rng.choices(("planner", "montecarlo", "randomsafe"),
                                    weights=SPARRING_WEIGHTS, k=1)[0]
-                game.state.players[pid].kind = kind
+                game.state.players[pid].kind = _observed_opponent_kind(rng, kind)
                 self.drivers.append(BotDriver(make_sparring_bot(kind, cfg, seed + pid + 1), pid, game,
                                               seek_items=cfg.powerups, sync=True))
                 self.opp_kind = kind
@@ -236,6 +254,7 @@ class EnvSlot:
             info = {
                 "kind": self.opp_kind,
                 "ckpt": self.opp_ckpt,
+                "ckpts": list(self.opp_ckpts),
                 "ret": self.ep_return,
                 "len": self.ep_len,
                 "won": int(won),

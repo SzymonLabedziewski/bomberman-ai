@@ -1,4 +1,4 @@
-"""Trening Pure AI od losowych wag przez outcome-only Recurrent Maskable PPO.
+"""Trening Pure AI od losowych wag przez outcome-only Recurrent PPO (bez maski akcji).
 
 Polityka uczy się wyłącznie z przebiegu gier i wyniku meczu. Nie korzysta z demonstracji,
 etykiet nauczyciela, map zagrożeń ani plannerowych nagród. Walidacja działa na osobnych
@@ -11,6 +11,9 @@ import argparse
 import json
 import os
 import time
+
+for _env_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    os.environ.setdefault(_env_var, "1")
 from collections import deque
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -22,18 +25,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
+from bomberman.config import PROJECT_ROOT
 from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
 from bomberman.realtime.obs_rt import CANONICAL_H, CANONICAL_W, NUM_ACTIONS, OBS_SCALAR_DIM, OBS_SPATIAL_CH
 from bomberman.realtime.rewards_rt import RewardConfig
 from bomberman.realtime.vec_env_rt import EnvContext, VecRealtimeEnv
 from bomberman.realtime.weights_gate import run_heldout_eval
 
-RUNS_DIR = Path("models/rt_pure_ai/runs")
-DEFAULT_CONFIG = Path("configs/train_ppo_rt.json")
-LEDGER_PATH = Path("results/ai_cost_ledger.json")
+RUNS_DIR = PROJECT_ROOT / "models" / "rt_pure_ai" / "runs"
+DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "train_ppo_rt.json"
+LEDGER_PATH = PROJECT_ROOT / "results" / "ai_cost_ledger.json"
 PFSP_MEMORY = 200.0
-PASSIVE_GRACE_STEPS = 2_000_000
-PASSIVE_LOGS = 40
+PASSIVE_GRACE_STEPS = 750_000
+PASSIVE_LOGS = 20
+VAL_SCREEN_BASE_SEED = 1_000_000
+VAL_SCREEN_SEED_STRIDE = 50_000
+VAL_SCREEN_SEED_SLOTS = 20
+VAL_CONFIRM_BASE_SEED = 2_500_000
 
 
 @dataclass
@@ -82,10 +90,19 @@ class PassivePlay(Exception):
     """Przerwij bieg, gdy polityka przestaje używać bomb przez dłuższy czas."""
 
 
+def _resolve_repo_path(path_str: str | Path) -> Path:
+    p = Path(path_str)
+    if not p.exists() and not p.is_absolute():
+        cand = PROJECT_ROOT / p
+        if cand.exists():
+            return cand
+    return p
+
+
 def load_ppo_config(json_path: str | Path | None) -> PPOConfig:
     if not json_path:
         return PPOConfig()
-    data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    data = json.loads(_resolve_repo_path(json_path).read_text(encoding="utf-8"))
     unknown = set(data) - {f.name for f in fields(PPOConfig)}
     if unknown:
         raise ValueError(f"nieznane pola w {json_path}: {sorted(unknown)}")
@@ -118,6 +135,8 @@ def to_chunks(x: torch.Tensor, seq_len: int) -> torch.Tensor:
 def _summarize(infos: deque[dict[str, Any]]) -> dict[str, Any]:
     episodes = [item for item in infos if item["kind"] != "self"]
     if not episodes:
+        episodes = list(infos)
+    if not episodes:
         return {}
 
     def mean(key: str, rows: list[dict[str, Any]] = episodes) -> float:
@@ -147,15 +166,14 @@ def _append_ledger(entry: dict[str, Any]) -> None:
 def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     if cfg.rollout_steps % cfg.seq_len:
         raise ValueError("rollout_steps musi być wielokrotnością seq_len")
-    if cfg.resume and not Path(cfg.resume).exists():
+    resume_path = _resolve_repo_path(cfg.resume) if cfg.resume else None
+    if resume_path is not None and not resume_path.exists():
         raise FileNotFoundError(cfg.resume)
     if cfg.auto_promote:
         print("[PURE PPO] auto_promote jest ignorowane do czasu zdefiniowania pełnego benchmarku", flush=True)
-    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-        os.environ.setdefault(var, "1")
 
-    if cfg.resume:
-        run_dir = Path(cfg.resume).resolve().parent
+    if resume_path is not None:
+        run_dir = resume_path.resolve().parent
         if cfg.run_id and (RUNS_DIR / cfg.run_id).resolve() != run_dir:
             raise ValueError("Pure AI wznawiać można tylko w katalogu bieżącego biegu")
     else:
@@ -166,11 +184,13 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     league_dir = run_dir / "league"
     league_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "metrics.jsonl"
-    if cfg.eval_ref and not Path(cfg.eval_ref).exists():
-        raise FileNotFoundError(cfg.eval_ref)
+    eval_ref_path = _resolve_repo_path(cfg.eval_ref) if cfg.eval_ref else None
+    if eval_ref_path is not None and not eval_ref_path.exists():
+        print(f"[UWAGA] Brak pliku eval_ref ({cfg.eval_ref}) — wyłączam przeciwnika referencyjnego.", flush=True)
+        eval_ref_path = None
 
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
-    torch.set_num_threads(4)
+    torch.set_num_threads(1)
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -178,12 +198,12 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
 
-    global_steps, best_score, lr_scale = 0, -1.0, 1.0
+    global_steps, best_score, lr_scale, eval_idx = 0, -1.0, 1.0, 0
     pfsp: dict[str, tuple[float, float]] = {}
     opt_state: dict[str, Any] | None = None
     schedule_steps = cfg.schedule_steps or cfg.total_steps
-    if cfg.resume:
-        model, meta, opt_state = ActorCriticResNetGRU.load_checkpoint(cfg.resume, map_location=str(device))
+    if resume_path is not None:
+        model, meta, opt_state = ActorCriticResNetGRU.load_checkpoint(resume_path, map_location=str(device))
         model = model.to(device)
         wanted = (OBS_SCALAR_DIM, OBS_SPATIAL_CH, NUM_ACTIONS)
         got = (model.config["in_scalars"], model.config["in_channels"], model.num_actions)
@@ -192,6 +212,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         global_steps = int(meta.get("global_steps", 0))
         best_score = float(meta.get("best_score", -1.0))
         lr_scale = float(meta.get("lr_scale", 1.0))
+        eval_idx = int(meta.get("eval_idx", 0))
         pfsp = {str(k): (float(v[0]), float(v[1])) for k, v in (meta.get("pfsp") or {}).items()}
         schedule_steps = cfg.schedule_steps or int(meta.get("schedule_steps", schedule_steps))
         print(f"[RESUME] {cfg.resume}: krok {global_steps}, rekord {best_score:.4f}", flush=True)
@@ -219,7 +240,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     def save(path: Path, **extra: Any) -> None:
         model.save_checkpoint(path, optimizer=optimizer, meta={
             "global_steps": global_steps, "schedule_steps": schedule_steps, "best_score": best_score,
-            "lr_scale": lr_scale, "pfsp": pfsp, "train_config": asdict(cfg), **extra})
+            "lr_scale": lr_scale, "eval_idx": eval_idx, "pfsp": pfsp, "train_config": asdict(cfg), **extra})
 
     def save_latest(**extra: Any) -> None:
         save(run_dir / "latest.pt", **extra)
@@ -264,20 +285,22 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
     def run_eval(cand: Path, games: int, **kwargs: Any) -> dict[str, Any]:
         result = run_heldout_eval(cand, games_per_opp=games, workers=min(16, cfg.num_workers),
-                                  ref=cfg.eval_ref or None, **kwargs)
+                                  ref=eval_ref_path, allow_legacy_ref=eval_ref_path is not None, **kwargs)
         return {key: value for key, value in result.items() if key != "slices"}
 
     def evaluate() -> None:
-        nonlocal best_score, bad_evals, lr_scale, optimizer, eval_seconds
+        nonlocal best_score, bad_evals, lr_scale, eval_idx, optimizer, eval_seconds
         t0 = time.perf_counter()
         candidate = run_dir / "candidate.npz"
         model.export_numpy_weights(candidate)
-        screen = run_eval(candidate, cfg.eval_screen_games)
-        print(f"  [WALIDACJA N={screen['total_games']}] {json.dumps(screen)}", flush=True)
-        row: dict[str, Any] = {"step": global_steps, "eval": screen}
+        screen_seed = VAL_SCREEN_BASE_SEED + (eval_idx % VAL_SCREEN_SEED_SLOTS) * VAL_SCREEN_SEED_STRIDE
+        eval_idx += 1
+        screen = run_eval(candidate, cfg.eval_screen_games, base_seed=screen_seed)
+        print(f"  [WALIDACJA N={screen['total_games']} seed={screen_seed}] {json.dumps(screen)}", flush=True)
+        row: dict[str, Any] = {"step": global_steps, "eval_seed": screen_seed, "eval": screen}
         if screen["val_score"] > best_score - 0.02:
-            confirm = run_eval(candidate, cfg.eval_confirm_games, base_seed=995_000)
-            print(f"  [POTWIERDZENIE N={confirm['total_games']}] {json.dumps(confirm)}", flush=True)
+            confirm = run_eval(candidate, cfg.eval_confirm_games, base_seed=VAL_CONFIRM_BASE_SEED)
+            print(f"  [POTWIERDZENIE N={confirm['total_games']} seed={VAL_CONFIRM_BASE_SEED}] {json.dumps(confirm)}", flush=True)
             row["confirm"] = confirm
             if confirm["val_score"] > best_score:
                 best_score = float(confirm["val_score"])
@@ -286,12 +309,17 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 print(f"  [REKORD] val_score={best_score:.4f}", flush=True)
         bad_evals = bad_evals + 1 if screen["val_score"] < best_score - cfg.rollback_margin else 0
         if bad_evals >= 3 and best_score > 0.10 and (run_dir / "best.pt").exists():
-            best, _, _ = ActorCriticResNetGRU.load_checkpoint(run_dir / "best.pt", map_location=str(device))
+            best, _, best_opt = ActorCriticResNetGRU.load_checkpoint(run_dir / "best.pt", map_location=str(device))
             model.load_state_dict(best.state_dict())
             lr_scale *= 0.7
-            optimizer = new_optimizer()
+            if best_opt is not None:
+                for group in best_opt["param_groups"]:
+                    group["fused"], group["foreach"] = on_gpu, None
+                optimizer.load_state_dict(best_opt)
+            else:
+                optimizer = new_optimizer()
             bad_evals = 0
-            print("  [ROLLBACK] powrót do best.pt, learning rate x0.7", flush=True)
+            print("  [ROLLBACK] powrót do best.pt (zachowano stan AdamW), learning rate x0.7", flush=True)
         with log_path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(row) + "\n")
         eval_seconds += time.perf_counter() - t0
@@ -319,11 +347,12 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 buf["act"][t], buf["logp"][t], buf["val"][t] = act, logp, val
                 for info in env.step(act.cpu().numpy()):
                     recent.append(info)
-                    if info["ckpt"]:
-                        games, losses = pfsp.get(info["ckpt"], (0.0, 0.0))
+                    ckpts = info.get("ckpts") or ([info["ckpt"]] if info.get("ckpt") else [])
+                    for ckpt_name in ckpts:
+                        games, losses = pfsp.get(ckpt_name, (0.0, 0.0))
                         if games >= PFSP_MEMORY:
                             games, losses = games / 2.0, losses / 2.0
-                        pfsp[info["ckpt"]] = (games + 1.0, losses + 1.0 - info["won"])
+                        pfsp[ckpt_name] = (games + 1.0, losses + 1.0 - info["won"])
                 buf["rew"][t] = torch.from_numpy(env.views["rew"]).to(device)
                 done = torch.from_numpy(env.views["done"].copy()).to(device)
                 sp, sc = obs_to_device()
@@ -428,10 +457,13 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         env.close()
 
     wall = time.perf_counter() - t_start
+    cpu_seconds_est = round(wall * max(1, cfg.num_workers), 2)
+    energy_wh_est = round(cpu_seconds_est / 3600.0 * 15.0, 4)
     result = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"), "model": "pure_ai_outcome_ppo_v3",
               "run_dir": str(run_dir), "status": status, "steps": global_steps,
               "steps_this_run": global_steps - start_steps, "workers": cfg.num_workers, "device": str(device),
               "best_val_score": round(best_score, 4), "wall_seconds": round(wall, 1),
+              "cpu_seconds_est": cpu_seconds_est, "energy_wh_est": energy_wh_est,
               "framework": "torch_recurrent_ppo"}
     _append_ledger(result)
     return result
@@ -453,7 +485,7 @@ def config_from_args(args: argparse.Namespace) -> PPOConfig:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Trening Pure AI od losowych wag (Recurrent Maskable PPO)")
+    parser = argparse.ArgumentParser(description="Trening Pure AI od losowych wag (Recurrent PPO bez maski)")
     add_ppo_args(parser)
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--resume", default=None)

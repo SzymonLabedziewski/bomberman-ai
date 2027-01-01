@@ -16,6 +16,7 @@ from bomberman.realtime.config import POWERUP_KEYS, RealtimeConfig
 from bomberman.realtime.engine import DIR4, Control, RtGame
 from bomberman.realtime.state import PlayerStats, RtBomb, RtItem, RtPlayer, RtState
 
+OBS_CONTRACT_VERSION = 3
 CANONICAL_H = 15
 CANONICAL_W = 15
 OBS_SPATIAL_CH = 25
@@ -33,7 +34,8 @@ OBS_SCALAR_BASE_DIM = OBS_SCALAR_BOARD + 2  # 70: jawne szerokość i wysokość
 OPPONENT_KINDS = ("human", "planner", "montecarlo", "random", "randomsafe", "pure_ai")
 OBS_ENEMY_ID_KIND_FEAT = 1 + len(OPPONENT_KINDS)  # stabilne miejsce przy stole + kategoria bota
 OBS_SCALAR_PLAYER_COUNT = OBS_SCALAR_BASE_DIM + OBS_ENEMY_SLOTS * OBS_ENEMY_ID_KIND_FEAT
-OBS_SCALAR_DIM = OBS_SCALAR_PLAYER_COUNT + 1  # 92
+OBS_SCALAR_SELF_SEAT = OBS_SCALAR_PLAYER_COUNT + 1
+OBS_SCALAR_DIM = OBS_SCALAR_SELF_SEAT + 1  # 93
 NUM_ACTIONS = 11         # 0 STAY, 1-4 ruch, 5 BOMB, 6 THROW, 7-10 bomba i od razu ruch (kolejność kierunków jak w 1-4)
 BOMB_MOVE = 7            # pierwsza akcja "bomba + ruch"; sieci do v6 włącznie znają tylko akcje 0-6
 FUSE_REF_S = 1.5         # pilność bomby liczymy w sekundach, więc znaczy to samo przy każdym zapalniku z menu
@@ -94,7 +96,7 @@ def extract_observation_v2(
     target_h: int = CANONICAL_H,
     target_w: int = CANONICAL_W,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Zwraca surowy stan (spatial [25, 15, 15], scalars [92]) bez legalności akcji.
+    """Zwraca surowy stan (spatial [25, 15, 15], scalars [93]) bez legalności akcji.
 
     Kanały przestrzenne:
       0: wall (w tym padding poza mapą)
@@ -117,6 +119,7 @@ def extract_observation_v2(
      21: floor_ice (1.0 na lodzie)
      22: floor_sand (1.0 na piasku)
      23: bomb_fuse_long (ile zapalnika zostało ponad 1,5 s; zawsze 0 przy domyślnym zapalniku)
+     24: item_protect (1.0 gdy nagroda jest chwilowo chroniona przed ogniem)
 
     Skalary 48+ to zasady meczu, wolne bomby rywali, ich kierunek rzutu i rozmiar planszy.
     Zawartości skrzyń nie ma w obserwacji: silnik losuje ją dopiero przy zniszczeniu skrzyni.
@@ -269,10 +272,10 @@ def extract_observation_v2(
             scalars[ext + 2] = float(np.clip(other.throw_cd / throw_cd_max, 0.0, 1.0))
 
         role_base = OBS_SCALAR_BASE_DIM + slot * OBS_ENEMY_ID_KIND_FEAT
-        scalars[role_base] = float(other.id) / max(1.0, float(len(s.players) - 1))
+        scalars[role_base] = float(other.id) / 3.0
         kind = str(getattr(other, "kind", "human"))
-        kind_index = OPPONENT_KINDS.index(kind) if kind in OPPONENT_KINDS else 0
-        scalars[role_base + 1 + kind_index] = 1.0
+        if kind in OPPONENT_KINDS:
+            scalars[role_base + 1 + OPPONENT_KINDS.index(kind)] = 1.0
 
     if cfg.powerups:
         for i, kind in enumerate(POWERUP_KEYS):
@@ -284,6 +287,7 @@ def extract_observation_v2(
     scalars[OBS_SCALAR_BOARD_W] = float(w) / CANONICAL_W
     scalars[OBS_SCALAR_BOARD_H] = float(h) / CANONICAL_H
     scalars[OBS_SCALAR_PLAYER_COUNT] = float(len(s.players)) / 4.0
+    scalars[OBS_SCALAR_SELF_SEAT] = float(pid) / 3.0
 
     return spatial, scalars
 
@@ -291,23 +295,54 @@ def extract_observation_v2(
 def extract_observation_v2_discrete(
     state: GameState, me: int, cfg: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Obserwacja dla silnika dyskretnego: stan przepisany na widok RtGame (bez symulacji)."""
-    rt_cfg = RealtimeConfig(game=cfg)
+    """Obserwacja dla silnika dyskretnego: stan przepisany na widok RtGame (bez symulacji).
+
+    Uwaga: model realtime trenowany bez odrzutu i ruchomych przeszkód pracuje tu poza swoją domeną.
+    Ruchome przeszkody są rzutowane na warstwę ścian (blokują ruch i ogień), a prędkości po odrzucie
+    przeliczane są na pola/s spójnie z bombami.
+    """
+    from bomberman.engine import physics
+
+    raw_items = getattr(state, "items", None) or []
+    items = [
+        RtItem(it.id, it.kind, it.x, it.y, protect=float(getattr(it, "protect", 0.0)))
+        for it in raw_items
+    ]
+    rt_meta = getattr(state, "rt", None) or {}
+    has_powerups = bool(rt_meta.get("powerups_enabled", bool(items)))
+    rt_cfg = RealtimeConfig(
+        game=cfg,
+        powerups=has_powerups,
+        powerup_rate=float(rt_meta.get("powerup_rate", 0.3 if has_powerups else 0.0)),
+        powerup_kinds=tuple(rt_meta.get("powerup_kinds", POWERUP_KEYS)),
+    )
     tick_s = rt_cfg.tick_seconds
+    grid = list(state.grid)
+    for obs in state.obstacles:
+        for cell in physics.obstacle_cells(obs, state.width):
+            if 0 <= cell < len(grid):
+                grid[cell] = WALL
     players = []
     for p in state.players:
         stats = PlayerStats(
             max_bombs=p.effective_max_bombs(cfg), radius=p.effective_bomb_radius(cfg), speed=rt_cfg.base_speed,
             can_kick=p.has_kick(cfg), can_throw=int(p.can_throw or 0),
         )
-        players.append(RtPlayer(p.id, p.x, p.y, stats, alive=p.alive, bombs_used=p.bombs_used,
-                                kind=getattr(p, "kind", "human")))
+        rp = RtPlayer(p.id, p.x, p.y, stats, alive=p.alive, bombs_used=p.bombs_used,
+                      kind=getattr(p, "kind", "human"))
+        rp.vx = p.vx / tick_s
+        rp.vy = p.vy / tick_s
+        if p.vx or p.vy:
+            if abs(p.vx) >= abs(p.vy):
+                rp.face = (1 if p.vx > 0 else -1, 0)
+            else:
+                rp.face = (0, 1 if p.vy > 0 else -1)
+        players.append(rp)
     bombs = []
     for b in state.bombs:
         cell = (int(b.x + 0.5), int(b.y + 0.5))
         bombs.append(RtBomb(b.id, b.owner, b.x, b.y, b.timer * tick_s, b.radius, b.vx / tick_s, b.vy / tick_s,
                             ghosts={p.id for p in players if p.alive and p.cell == cell}))
-    items = [RtItem(it.id, it.kind, it.x, it.y) for it in (getattr(state, "items", None) or [])]
     view = RtGame.__new__(RtGame)
     view.cfg = rt_cfg
     view.game_cfg = cfg
@@ -315,7 +350,7 @@ def extract_observation_v2_discrete(
     view.controls = [Control() for _ in players]
     view.events = []
     view.state = RtState(
-        state.width, state.height, list(state.grid), list(state.floor or ["g"] * len(state.grid)), players,
+        state.width, state.height, grid, list(state.floor or ["g"] * len(grid)), players,
         bombs=bombs, items=items, flames={c: t * tick_s for c, t in state.flames.items()},
         time=rt_cfg.match_seconds * min(1.0, state.tick / max(1, cfg.max_ticks)),
     )

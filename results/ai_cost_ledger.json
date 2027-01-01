@@ -1316,6 +1316,32 @@
       "best_val_score": -0.0508,
       "wall_seconds": 7822.8,
       "framework": "torch_recurrent_ppo"
+    },
+    {
+      "timestamp": "2027-01-01T10:46:55",
+      "model": "pure_ai_outcome_ppo_v3",
+      "run_dir": "models/rt_pure_ai/runs/smoke_v1_4x256",
+      "status": "done",
+      "steps": 129024,
+      "steps_this_run": 129024,
+      "workers": 12,
+      "device": "cuda",
+      "best_val_score": -0.1187,
+      "wall_seconds": 116.0,
+      "framework": "torch_recurrent_ppo"
+    },
+    {
+      "timestamp": "2027-01-01T11:00:51",
+      "model": "pure_ai_outcome_ppo_v3",
+      "run_dir": "models/rt_pure_ai/runs/scratch_v1_stage1",
+      "status": "done",
+      "steps": 2010624,
+      "steps_this_run": 2010624,
+      "workers": 12,
+      "device": "cuda",
+      "best_val_score": -0.1277,
+      "wall_seconds": 683.1,
+      "framework": "torch_recurrent_ppo"
     }
   ],
   "total_episodes": 778300,
