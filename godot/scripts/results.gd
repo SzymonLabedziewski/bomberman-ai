@@ -43,6 +43,10 @@ func _on_connected() -> void:
 
 
 func _update_online() -> void:
+	if not Net.is_open() and _running:
+		_running = false
+		tournament_button.text = "Start turnieju"
+		tournament_label.text += "\n(rozłączono)"
 	tournament_button.disabled = not Net.is_open() and not _running
 
 

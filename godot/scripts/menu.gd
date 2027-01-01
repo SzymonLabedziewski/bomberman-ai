@@ -485,7 +485,7 @@ func _update_preview() -> void:
 	var h := int(height_box.value)
 	var density := density_slider.value / 100.0
 	var has_custom := _has_active_custom_walls(w, h)
-	var mov_obs: bool = physics_checks.has("moving_obstacles") and physics_checks["moving_obstacles"].button_pressed
+	var mov_obs: bool = _engine_key() == "classic" and physics_checks.has("moving_obstacles") and physics_checks["moving_obstacles"].button_pressed
 
 	var rng := RandomNumberGenerator.new()
 	rng.seed = int(seed_box.value) * 7919 + w * 131 + h * 17
@@ -582,7 +582,7 @@ func _draw_preview() -> void:
 	var cs := minf(panel_size.x / float(w), panel_size.y / float(h))
 	var ox := (panel_size.x - cs * w) * 0.5
 	var oy := (panel_size.y - cs * h) * 0.5
-	var mov_obs: bool = physics_checks.has("moving_obstacles") and physics_checks["moving_obstacles"].button_pressed
+	var mov_obs: bool = _engine_key() == "classic" and physics_checks.has("moving_obstacles") and physics_checks["moving_obstacles"].button_pressed
 	var obs_rows: Array = _obstacle_rows(h) if mov_obs else []
 	var obs_x1 := int(w / 2)
 	var obs_x2 := w - 1 - obs_x1
@@ -1404,7 +1404,7 @@ func _build_ui() -> void:
 	seed_row.add_theme_constant_override("separation", 8)
 	card_board.add_child(seed_row)
 	seed_box = _spin("Układ skrzyń", 1, 9999, float(maxi(1, int(AppState.live.get("seed", 1)))), seed_row)
-	seed_box.value_changed.connect(func(_v: float) -> void: _update_preview())
+	seed_box.value_changed.connect(func(_v: float) -> void: _update_preview(); _request_floor_preview())
 	var rand_btn := Button.new()
 	rand_btn.text = "Losuj"
 	rand_btn.custom_minimum_size = Vector2(90, 32)
@@ -1606,7 +1606,12 @@ func _apply_radius_rule() -> void:
 	if bomb_radius_box == null or _updating_ui:
 		return
 	if _engine_key() != "realtime":
+		_updating_ui = true
 		bomb_radius_box.editable = true
+		bomb_radius_box.min_value = 1
+		bomb_radius_box.max_value = maxi(1, int(bomb_timer_box.value) - 1)
+		bomb_radius_box.value = clampi(int(round(bomb_radius_box.value)), 1, int(bomb_radius_box.max_value))
+		_updating_ui = false
 		return
 	_updating_ui = true
 	if _fire_up_active():

@@ -28,6 +28,8 @@ var rematch_button: Button
 var speed_label: Label
 var slider: HSlider
 var help_label: Label
+var danger_check: CheckBox
+var plans_check: CheckBox
 
 var live := false
 var frames: Array = []
@@ -388,7 +390,10 @@ func _live_help() -> String:
 		var m1 := "ABCD"[humans[1]] if humans[1] < 4 else str(humans[1] + 1)
 		lines.append("%s: WSAD + Spacja    %s: strzałki + Enter" % [m0, m1])
 	if realtime:
-		lines.append("Rzut bombą (po zdobyciu): E lub Shift (B: Shift lub /)")
+		if humans.size() == 2:
+			lines.append("Rzut bombą (po zdobyciu): A = E, B = Shift lub /")
+		else:
+			lines.append("Rzut bombą (po zdobyciu): E lub Shift")
 		lines.append("P: pauza   R: rewanż   Esc: menu")
 	else:
 		lines.append("P: pauza   N: krok   +/-: prędkość   R: rewanż   Esc: menu")
@@ -498,6 +503,10 @@ func _toggle_overlay(overlay: String) -> void:
 
 func _set_overlay(overlay: String, enabled: bool) -> void:
 	board.set_overlay(overlay, enabled)
+	if overlay == "danger" and danger_check != null and danger_check.button_pressed != enabled:
+		danger_check.set_pressed_no_signal(enabled)
+	elif overlay == "plans" and plans_check != null and plans_check.button_pressed != enabled:
+		plans_check.set_pressed_no_signal(enabled)
 	if realtime:
 		_send_overlays()
 
@@ -548,6 +557,10 @@ func _format_action(act: String) -> String:
 		"STAY": return "— Czeka"
 		"BOMB": return "💣 Bomba"
 		"THROW": return "🎯 Rzut"
+		"BOMB_UP": return "💣↑ Bomba + Góra"
+		"BOMB_DOWN": return "💣↓ Bomba + Dół"
+		"BOMB_LEFT": return "💣← Bomba + Lewo"
+		"BOMB_RIGHT": return "💣→ Bomba + Prawo"
 		_: return act
 
 
@@ -560,6 +573,10 @@ func _format_action_short(act: String) -> String:
 		"STAY": return "—"
 		"BOMB": return "💣"
 		"THROW": return "🎯"
+		"BOMB_UP": return "💣↑"
+		"BOMB_DOWN": return "💣↓"
+		"BOMB_LEFT": return "💣←"
+		"BOMB_RIGHT": return "💣→"
 		_: return act
 
 
@@ -824,17 +841,19 @@ func _build_ui() -> void:
 	pause_button = _button("Pauza", _toggle_pause, controls)
 	if not live:
 		_button("< Krok", func() -> void: _step(-1), controls)
-	_button("Krok >", func() -> void: _step(1), controls)
-	_button("-", func() -> void: _change_speed(-1), controls)
+	if not realtime:
+		_button("Krok >", func() -> void: _step(1), controls)
+		_button("-", func() -> void: _change_speed(-1), controls)
 	speed_label = Label.new()
 	controls.add_child(speed_label)
-	_button("+", func() -> void: _change_speed(1), controls)
+	if not realtime:
+		_button("+", func() -> void: _change_speed(1), controls)
 
 	var overlays := HBoxContainer.new()
 	overlays.add_theme_constant_override("separation", 12)
 	box.add_child(overlays)
-	_check("Zagrożenia [1]", board.show_danger, func(on: bool) -> void: _set_overlay("danger", on), overlays)
-	_check("Plany AI [2]", board.show_plans, func(on: bool) -> void: _set_overlay("plans", on), overlays)
+	danger_check = _check("Zagrożenia [1]", board.show_danger, func(on: bool) -> void: _set_overlay("danger", on), overlays)
+	plans_check = _check("Plany AI [2]", board.show_plans, func(on: bool) -> void: _set_overlay("plans", on), overlays)
 
 	help_label = Label.new()
 	help_label.text = "Spacja: pauza   strzałki: krok   +/-: prędkość\n1/2: nakładki   Esc: menu"
