@@ -15,6 +15,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from bomberman.config import GameConfig
 from bomberman.engine import physics
@@ -709,7 +710,8 @@ def speed_weighted_reach(state: GameState, me: int, horizon: int, cfg: GameConfi
     floor = state.floor
 
     if start is not None:
-        opp_sources = [(start, float(speeds[0]) if speeds else base_speed)]
+        opp_speeds = [float(speeds[p.id]) for p in state.players if p.id != me and p.alive and p.id < len(speeds)]
+        opp_sources = [(start, min(opp_speeds) if opp_speeds else base_speed)]
     else:
         opp_sources = [
             (state.player_cell(p.id), float(speeds[p.id]) if p.id < len(speeds) else base_speed)
@@ -727,7 +729,12 @@ def speed_weighted_reach(state: GameState, me: int, horizon: int, cfg: GameConfi
             t_s, c = heapq.heappop(heap)
             if t_s > s_dist.get(c, 1e9) + 1e-9:
                 continue
-            for n in (c - w, c + w, c - 1, c + 1):
+            cx, cy = c % w, c // w
+            for dx, dy in DIR4:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < state.height):
+                    continue
+                n = ny * w + nx
                 if not (0 <= n < len(state.grid)) or state.grid[n] != EMPTY or bomb_at(state, n) is not None:
                     continue
                 if state.obstacles and obstacle_at(state, n):
@@ -744,7 +751,6 @@ def speed_weighted_reach(state: GameState, me: int, horizon: int, cfg: GameConfi
             if c not in best_s or t_s < best_s[c]:
                 best_s[c] = t_s
 
-    import math
     return {c: math.ceil(t_s / max(1e-6, tick_s) - 1e-9) if t_s > 1e-9 else 0 for c, t_s in best_s.items()}
 
 
@@ -772,7 +778,12 @@ def speed_weighted_reach_s(state: GameState, me: int, max_t_s: float) -> dict[Ce
             t_s, c = heapq.heappop(heap)
             if t_s > s_dist.get(c, 1e9) + 1e-9:
                 continue
-            for n in (c - w, c + w, c - 1, c + 1):
+            cx, cy = c % w, c // w
+            for dx, dy in DIR4:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < state.height):
+                    continue
+                n = ny * w + nx
                 if not (0 <= n < len(state.grid)) or state.grid[n] != EMPTY or bomb_at(state, n) is not None:
                     continue
                 if state.obstacles and obstacle_at(state, n):
@@ -814,7 +825,12 @@ def opponent_reach(state: GameState, me: int, horizon: int,
             d = s_dist[c] + 1
             if d > horizon:
                 continue
-            for n in (c - w, c + w, c - 1, c + 1):
+            cx, cy = c % w, c // w
+            for dx, dy in DIR4:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < state.height):
+                    continue
+                n = ny * w + nx
                 if n in s_dist or state.grid[n] != EMPTY or bomb_at(state, n) is not None:
                     continue
                 if state.obstacles and obstacle_at(state, n):
@@ -842,7 +858,12 @@ def kickers_reach(state: GameState, me: int, horizon: int, cfg: GameConfig) -> d
             d = s_dist[c] + 1
             if d > horizon:
                 continue
-            for n in (c - w, c + w, c - 1, c + 1):
+            cx, cy = c % w, c // w
+            for dx, dy in DIR4:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < state.height):
+                    continue
+                n = ny * w + nx
                 if n in s_dist or state.grid[n] != EMPTY or bomb_at(state, n) is not None:
                     continue
                 if state.obstacles and obstacle_at(state, n):

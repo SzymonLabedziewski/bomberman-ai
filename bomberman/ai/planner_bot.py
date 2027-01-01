@@ -886,6 +886,12 @@ class PlannerBot(BaseBot):
         step(sim, actions, step_cfg, record=False)
         if self._rt is not None:
             self._rt_new_bomb_timers(state, sim)
+            if sim.rt is not None:
+                tick_s = float(sim.rt.get('tick_seconds', 0.3))
+                sim.rt['raw_bomb_fuses'] = {b.id: float(b.timer) * tick_s for b in sim.bombs}
+                sim.rt['raw_flames'] = {c: float(v) * tick_s for c, v in sim.flames.items()}
+                p_me = sim.players[me]
+                sim.rt['me_pos'] = (p_me.x, p_me.y, p_me.vx, p_me.vy)
         return sim
 
     # --- grafy: Voronoi & Crate-Weighted Dijkstra ---
@@ -1444,10 +1450,15 @@ class PlannerBot(BaseBot):
         if best_action is None or best_score < min_score:
             return None
 
-        self._plan = list(best_path) if best_path else [here]
+        if self._rt is not None and best_action in MOVES:
+            dx, dy = DIRECTIONS[best_action]
+            adj = here + dy * w + dx
+            self._plan = [here, adj] if (0 <= adj < len(state.grid) and bomb_at(state, adj) is not None) else (list(best_path) if best_path else [here])
+        else:
+            self._plan = list(best_path) if best_path else [here]
         plan = [[c % w, c // w] for c in self._plan]
         set_debug(self, family="search", ops=self._ops, detail=f"bfs_nodes={self._ops}",
-                  mode="attack", plan=plan,
+                  mode="kick" if best_action in MOVES else "attack", plan=plan,
                   rationale=f"atak score={best_score:.1f}")
         self.debug["score"] = round(best_score, 1)
         return best_action
