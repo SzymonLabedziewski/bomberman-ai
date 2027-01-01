@@ -9,6 +9,7 @@ do jego osiągnięcia, a bomba jest kładziona na polu, dla którego bot ją wyb
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import deque
@@ -24,7 +25,7 @@ from bomberman.realtime.engine import RtGame
 from bomberman.realtime.state import RtItem
 from bomberman.realtime.terrain import terrain_of
 
-_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rt-bot")
+_LOG = logging.getLogger(__name__)
 SEEK_DEPTH = 8
 
 
@@ -48,8 +49,8 @@ def discrete_state(game: RtGame, me: int | None = None) -> GameState:
     - Pozycje graczy są rzutowane na środki komórek bez kopiowania chwilowych prędkości
       (vx=vy=0 w GameState), dzięki czemu `legal_actions` nie blokuje planowania podczas
       poślizgu na lodzie; faktycznym wyhamowaniem i centrowaniem steruje `BotDriver`.
-    - Zapalniki istniejących bomb odzwierciedlają czas fizyczny (bez skalowania piaskiem gracza).
-      Spowolnienie na piasku: custom_bomb_timer / new_bomb_fuse oraz step_cost w Plannerze.
+    - Zapalniki bomb i `custom_bomb_timer` odzwierciedlają fizyczny czas zapalnika gry
+      (bez sztucznego zawyżania ani skracania podłożem; wpływ piasku/lodu wyraża koszt ruchu).
     """
     s = game.state
     cfg = game.cfg
@@ -78,15 +79,8 @@ def discrete_state(game: RtGame, me: int | None = None) -> GameState:
             if v_base > 0 and v_eff < v_base:
                 speed_ratio = v_eff / v_base
 
-    if speed_ratio < 1.0 and me is not None and 0 <= me < len(players):
-        # Skalujemy tylko planowany zapalnik NOWEJ bomby na piasku (nie istniejących bomb na mapie)
-        min_safe_timer = players[me].effective_bomb_radius(cfg.game) + 2
-        scaled_timer = math.floor(cfg.game.bomb_timer * speed_ratio)
-        players[me].custom_bomb_timer = max(min_safe_timer, scaled_timer)
-    elif on_ice and me is not None and 0 <= me < len(players):
-        # Na lodzie uwzględnij zapas na bezwładność przy starcie i hamowaniu
-        min_safe_timer = players[me].effective_bomb_radius(cfg.game) + 2
-        players[me].custom_bomb_timer = max(min_safe_timer, cfg.game.bomb_timer - 1)
+    # Fizyczny czas zapalnika nie zależy od podłoża; spowolnienie na piasku i poślizg na lodzie
+    # są przekazywane przez `floor`, `speed_ratio` i `on_ice` do modelu ruchu (`rt_escape_path` / `step_cost`).
 
     bombs = []
     raw_bomb_fuses: dict[int, float] = {}
@@ -105,10 +99,8 @@ def discrete_state(game: RtGame, me: int | None = None) -> GameState:
     flames = {c: _flame_ticks(t, tick_s) for c, t in s.flames.items()}
     floor_copy = list(s.floor) if s.floor else None
     items_copy = list(s.items) if (cfg.powerups and s.items) else None
-    # Zapalnik, jaki bot zobaczy w kolejnym snapshocie tuż po postawieniu bomby
+    # Zapalnik, jaki bot zobaczy w kolejnym snapshocie tuż po postawieniu bomby (fizyczny, bez skracania terenem)
     new_bomb_fuse = max(1, _fuse_ticks(cfg.fuse_seconds - cfg.dt, tick_s))
-    if speed_ratio < 1.0:
-        new_bomb_fuse = max(1, math.floor(new_bomb_fuse * speed_ratio))
 
     # Jawne, publicznie widoczne metadane trybu Realtime (zero ukrytych nagród pod skrzyniami!)
     player_speeds = [float(p.stats.speed) for p in s.players]
@@ -247,7 +239,9 @@ class BotDriver:
     """Prowadzi jednego bota w silniku realtime z commitmentem do środka pola i centrowaniem przed skrętem."""
 
     def __init__(self, bot: Bot, pid: int, game: RtGame, seek_items: bool = True, sync: bool = False,
-                 min_interval: float = 0.06) -> None:
+                 min_interval: float = 0.06, executor: ThreadPoolExecutor | None = None) -> None:
+        if getattr(bot, "name", "") == "pure_ai":
+            raise ValueError("BotDriver nie obsługuje pure_ai; użyj RtPureAiDriver.")
         self.bot = bot
         self.pid = pid
         self.seek_items = seek_items
@@ -262,6 +256,8 @@ class BotDriver:
             self.min_interval = 0.08
         else:
             self.min_interval = min_interval
+        self._executor: ThreadPoolExecutor | None = executor
+        self._owns_executor: bool = False
         self.future: Future | None = None
         self.target: tuple[float, float] | None = None
         self.waypoints: deque[tuple[float, float]] = deque()
@@ -282,6 +278,23 @@ class BotDriver:
         self._last_bomb_press_t: float = -10.0
         self._last_event_sig: tuple[Any, ...] | None = None
         self._launch_gen: int = 0
+
+    def close(self, wait: bool = False) -> None:
+        """Zamyka lokalną pulę wątków (jeśli należy do tego sterownika) i anuluje bieżące zadanie."""
+        if self.future is not None:
+            self._launch_gen += 1
+            self.future.cancel()
+            self.future = None
+        if self._owns_executor and self._executor is not None:
+            self._executor.shutdown(wait=wait, cancel_futures=True)
+            self._executor = None
+            self._owns_executor = False
+
+    def __del__(self) -> None:
+        try:
+            self.close(wait=False)
+        except Exception:
+            pass
 
     # --- decyzje ---
 
@@ -333,6 +346,66 @@ class BotDriver:
         )
         return (bomb_sig, flames_sig, close_enemies, items_sig)
 
+    @staticmethod
+    def _predict_sliding_bomb_cell(game: RtGame, b: Any) -> tuple[int, int]:
+        """Przewiduje kratkę, na której ślizgająca się bomba zatrzyma się lub wybuchnie (do czasu `b.fuse`)."""
+        from bomberman.engine.physics import travel
+        from bomberman.realtime.engine import MIN_BOMB_SPEED
+
+        axis = 0 if abs(b.vx) >= abs(b.vy) else 1
+        v = float(b.vx if axis == 0 else b.vy)
+        if abs(v) < MIN_BOMB_SPEED:
+            return b.cell
+        pos = float(b.x if axis == 0 else b.y)
+        fixed = int(round(b.y if axis == 0 else b.x))
+        t_rem = max(0.0, float(b.fuse))
+        dt_step = 0.05
+        s = game.state
+        w, h = s.width, s.height
+        base_mu = float(game.cfg.bomb_friction)
+        rest = float(game.cfg.bomb_restitution)
+        steps = 0
+        while t_rem > 1e-6 and abs(v) >= MIN_BOMB_SPEED and steps < 120:
+            steps += 1
+            dt = min(dt_step, t_rem)
+            t_rem -= dt
+            sgn = 1 if v > 0 else -1
+            speed = abs(v)
+            cur_x, cur_y = (pos, float(fixed)) if axis == 0 else (float(fixed), pos)
+            mu = base_mu * game.terrain_at(cur_x, cur_y).bomb_friction_mult
+            dist, end = travel(speed, dt, mu)
+            k = int(pos + 0.5)
+            hit_kind: str | None = None
+            while True:
+                nxt = k + sgn
+                cell = (nxt, fixed) if axis == 0 else (fixed, nxt)
+                if not (0 <= cell[0] < w and 0 <= cell[1] < h) or s.grid[cell[1] * w + cell[0]] != EMPTY:
+                    hit_kind = "static"
+                elif any(o is not b and o.flight is None and o.cell == cell for o in s.bombs):
+                    hit_kind = "body"
+                if hit_kind is not None or sgn * (k - pos) > dist + 1.0:
+                    break
+                k = nxt
+            reach = sgn * (k - pos)
+            if hit_kind is None or dist <= max(0.0, reach) + 1e-9:
+                pos += sgn * dist
+                v = sgn * end
+            else:
+                if reach >= 0.0:
+                    pos = float(k)
+                else:
+                    reach = 0.0
+                at_contact = math.sqrt(max(0.0, speed * speed - 2.0 * mu * reach))
+                e = rest if hit_kind == "static" else 0.0
+                v = -sgn * e * at_contact
+            cx_now = int(pos + 0.5) if axis == 0 else fixed
+            cy_now = fixed if axis == 0 else int(pos + 0.5)
+            if 0 <= cx_now < w and 0 <= cy_now < h and (cy_now * w + cx_now) in s.flames:
+                return cx_now, cy_now
+        final_x = min(max(int(pos + 0.5) if axis == 0 else fixed, 0), w - 1)
+        final_y = min(max(fixed if axis == 0 else int(pos + 0.5), 0), h - 1)
+        return final_x, final_y
+
     def _cell_threat_fuse(self, game: RtGame, cx: int, cy: int) -> float | None:
         """Minimalny czas (w s) do ognia na kratce `(cx, cy)` z propagacją reakcji łańcuchowych; None jeśli bezpieczna."""
         s = game.state
@@ -348,10 +421,14 @@ class BotDriver:
         if not bombs:
             return None
         n_b = len(bombs)
-        cells = [
-            (int(round(b.flight[2])), int(round(b.flight[3]))) if b.flight is not None else b.cell
-            for b in bombs
-        ]
+        cells = []
+        for b in bombs:
+            if b.flight is not None:
+                cells.append((int(round(b.flight[2])), int(round(b.flight[3]))))
+            elif abs(b.vx) > 1e-6 or abs(b.vy) > 1e-6:
+                cells.append(self._predict_sliding_bomb_cell(game, b))
+            else:
+                cells.append(b.cell)
         det = [float(b.fuse) for b in bombs]
         # Propagacja łańcuchów: bomba stojąca w płomieniu wybucha natychmiast
         for i in range(n_b):
@@ -422,12 +499,9 @@ class BotDriver:
         c0 = time.process_time()
         action = self.bot.act(state, self.pid)
         mode = (self.bot.debug or {}).get("mode")
-        bot_name = getattr(self.bot, "name", "")
-        # seek_item: NIGDY dla pure_ai ani dla botów, które same decydują o nagrodach (handles_items=True).
-        # Dla pozostałych (np. random): tylko przy STAY/wait/random.
+        # seek_item: nigdy dla botów obsługujących nagrody samodzielnie (handles_items=True).
         if (self.seek_items and items and action != Action.BOMB
-                and mode not in ("escape", "survive", "attack", "kick", "pure_ai")
-                and bot_name != "pure_ai"
+                and mode not in ("escape", "survive", "attack", "kick")
                 and not getattr(self.bot, "handles_items", False)
                 and (action == Action.STAY or mode in ("wait", "random", None))
                 and state.players[self.pid].alive):
@@ -443,12 +517,6 @@ class BotDriver:
 
     def _launch(self, game: RtGame) -> None:
         state = discrete_state(game, me=self.pid)
-        # Pure AI: dokładnie ta sama obserwacja co w treningu
-        if getattr(self.bot, "name", "") == "pure_ai":
-            from bomberman.realtime.obs_rt import extract_observation_v2
-            if state.rt is None:
-                state.rt = {}
-            state.rt["raw_obs_v2"] = extract_observation_v2(game, self.pid)
         p = game.state.players[self.pid]
         items = list(game.state.items) if game.cfg.powerups else []
         launch_sig = self._local_bomb_sig(game)
@@ -463,10 +531,16 @@ class BotDriver:
         self._last_event_sig = self._event_sig(game)
         if self.sync:
             fut: Future = Future()
-            fut.set_result(self._decide(*args))
+            try:
+                fut.set_result(self._decide(*args))
+            except Exception as exc:
+                fut.set_exception(exc)
             self.future = fut
         else:
-            self.future = _POOL.submit(self._decide, *args)
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"rt-bot-{self.pid}")
+                self._owns_executor = True
+            self.future = self._executor.submit(self._decide, *args)
 
     def _cell_walkable_rt(self, game: RtGame, p: Any, cx: int, cy: int) -> bool:
         # Inny żywy gracz nie zajmuje blokującego pola; blokują tylko teren i bomby.
@@ -823,10 +897,20 @@ class BotDriver:
                         self._commit_mode = ""
 
         if self.future is not None and self.future.done():
-            dec = self.future.result()
+            fut = self.future
             self.future = None
-            if dec.launch_gen == self._launch_gen:
-                self._apply(game, dec)
+            try:
+                dec = fut.result()
+            except Exception as exc:
+                _LOG.exception("Błąd w wątku bota %s (pid=%d)", getattr(self.bot, "name", "?"), self.pid)
+                self.waypoints.clear()
+                self.move_dir = None
+                self._commit_mode = ""
+                self.target = (float(p.cell[0]), float(p.cell[1]))
+                self.debug = {"mode": "wait", "rationale": f"błąd decyzji bota: {type(exc).__name__}"}
+            else:
+                if dec.launch_gen == self._launch_gen:
+                    self._apply(game, dec)
 
         # Sterowanie zdarzeniowe (Event-Driven) w 60 FPS:
         # - pilne zdarzenia (nowa bomba, zablokowany waypoint, utknięcie) -> replan w 1 klatkę (bez min_interval)
@@ -858,9 +942,19 @@ class BotDriver:
             if should_launch:
                 self._launch(game)
                 if self.sync and self.future is not None and self.future.done():
-                    dec = self.future.result()
+                    fut = self.future
                     self.future = None
-                    self._apply(game, dec)
+                    try:
+                        dec = fut.result()
+                    except Exception as exc:
+                        _LOG.exception("Błąd bota %s (pid=%d)", getattr(self.bot, "name", "?"), self.pid)
+                        self.waypoints.clear()
+                        self.move_dir = None
+                        self._commit_mode = ""
+                        self.target = (float(p.cell[0]), float(p.cell[1]))
+                        self.debug = {"mode": "wait", "rationale": f"błąd decyzji bota: {type(exc).__name__}"}
+                    else:
+                        self._apply(game, dec)
 
         self._steer(p, ctl, game)
         self._check_throw(game, p)
@@ -978,9 +1072,13 @@ class BotDriver:
                 nxt_cy = int(p.y + d[1] * dist_p + 0.5)
                 if not (0 <= nxt_cx < w and 0 <= nxt_cy < h):
                     break
-                if (nxt_cx, nxt_cy) != (cur_cx, cur_cy) and (nxt_cy * w + nxt_cx) in game.state.flames:
-                    flame_ahead = True
-                    break
+                if (nxt_cx, nxt_cy) != (cur_cx, cur_cy):
+                    nxt_idx = nxt_cy * w + nxt_cx
+                    if game.state.grid[nxt_idx] != EMPTY:
+                        break
+                    if nxt_idx in game.state.flames:
+                        flame_ahead = True
+                        break
                 if dist_p >= max_reach - 1e-6:
                     break
                 probe += 0.5

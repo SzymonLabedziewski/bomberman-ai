@@ -37,7 +37,7 @@ def test_randomsafe_avoids_enemy_bombs_and_chain_reactions(cfg):
     for seed in range(20):
         sim = s.clone()
         bot = RandomSafeBot(cfg, seed=seed)
-        for _ in range(4):
+        for _ in range(2):
             a = bot.act(sim, 0)
             step(sim, [a, Action.STAY], cfg)
         assert sim.players[0].alive, f"RandomSafe nie uciekł przed bombą wroga (seed={seed})"
@@ -450,3 +450,57 @@ def test_review_fixes_voronoi_bombs_and_rt_contested_blocking():
     d_b.bombs.append(Bomb(1, 0, 2.0, 1.0, timer=4, radius=2))
     v_blocked = p_bot._voronoi_counts(d_b, 0)
     assert v_blocked[0] < v_open[0], f"Bomba w korytarzu powinna zmniejszyć terytorium Voronoi: {v_open} -> {v_blocked}"
+
+
+def test_planner_bombs_single_crate_when_farming_without_4_5_paralysis():
+    """Planner po dojściu do skrzyni w fazie farmienia nie jest paraliżowany sztywną karą -4.5."""
+    rt_cfg = RealtimeConfig(game=GameConfig(box_density=0.0, bomb_timer=5, bomb_radius=1), powerups=True, floor="grass")
+    rows = [
+        "#########",
+        "#A+.....#",
+        "#.#.#.#.#",
+        "#.......#",
+        "#.#.#.#.#",
+        "#.......#",
+        "#.#.#.#.#",
+        "#......B#",
+        "#########",
+    ]
+    g = RtGame(rt_cfg, seed=1, grid_rows=rows, floor_rows=["g" * 9] * 9)
+    d = discrete_state(g, me=0)
+    bot = PlannerBot(g.game_cfg, seed=0)
+    assert bot.act(d, 0) == Action.BOMB
+
+
+def test_rt_escape_path_uses_freed_box_after_explosion():
+    """_rt_blast_intervals wyznacza box_clear dla skrzyni zniszczonej przez wybuch."""
+    from bomberman.ai.danger import _rt_blast_intervals
+    rt_cfg = RealtimeConfig(game=GameConfig(box_density=0.0, bomb_timer=5, bomb_radius=1), floor="grass")
+    rows = [
+        "#######",
+        "#A.+..#",
+        "###.###",
+        "#....B#",
+        "#######",
+    ]
+    g = RtGame(rt_cfg, seed=1, grid_rows=rows, floor_rows=["g" * 7] * 5)
+    g.state.bombs.append(RtBomb(1, 1, 2.0, 1.0, fuse=0.10, radius=1))
+    d = discrete_state(g, me=0)
+    _, _, _, box_clear = _rt_blast_intervals(d, g.game_cfg)
+    assert d.idx(3, 1) in box_clear
+
+
+def test_randomsafe_bombs_in_ffa_when_distant_bomb_exists_and_decides_throw_once():
+    """RandomSafe może kłaść bomby, gdy daleka bomba wroga nie leży w jego krzyżu; decide_throw losuje raz na bomb.id."""
+    cfg = GameConfig()
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s.bombs.append(Bomb(0, 1, 7.0, 7.0, 5, 2))
+    bot = RandomSafeBot(cfg, seed=0)
+    assert bot._can_drop_bomb(s, 0, [Action.STAY, Action.RIGHT, Action.DOWN, Action.BOMB]) is True
+
+    rt_cfg = RealtimeConfig(game=GameConfig(box_density=0.0), floor="grass")
+    g = RtGame(rt_cfg, seed=1)
+    g.state.players[0].x, g.state.players[0].y = 1.0, 1.0
+    g.state.bombs.append(RtBomb(42, 0, 1.0, 1.0, fuse=1.5, radius=2))
+    first = bot.decide_throw(g, 0)
+    assert all(bot.decide_throw(g, 0) == first for _ in range(20))

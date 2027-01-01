@@ -157,14 +157,15 @@ def test_realtime_bots_use_powerups_and_survive_ice_sand():
     assert b_disc.cell == (4, 1)
     assert b_disc.timer == int(2.0 / rt_cfg.tick_seconds)
 
-    # 3. Piasek skaluje tylko new_bomb_fuse / custom_bomb_timer — nie timery istniejących bomb
+    # 3. Piasek nie zniekształca ani nie zawyża zapalników bomb (wpływ piasku wyraża speed_ratio / koszt ruchu)
     w = game.state.width
     game.state.floor[game.state.players[0].cell[1] * w + game.state.players[0].cell[0]] = "s"
     d_sand = discrete_state(game, me=0)
     b_sand = next(b for b in d_sand.bombs if b.id == 10)
     assert b_sand.timer == b_disc.timer
-    assert d_sand.rt["new_bomb_fuse"] < d_state2.rt["new_bomb_fuse"] or d_sand.rt["speed_ratio"] < 1.0
-    assert d_sand.players[0].custom_bomb_timer >= d_sand.players[0].effective_bomb_radius(game.game_cfg) + 2
+    assert d_sand.rt["speed_ratio"] < 1.0
+    assert d_sand.players[0].custom_bomb_timer == game.game_cfg.bomb_timer
+    assert d_sand.rt["new_bomb_fuse"] <= game.game_cfg.bomb_timer
 
     # 4. BotDriver i umiejętność THROW (bezpieczny rzut vs rzut w ścianę obramowania)
     game.state.players[0].stats.can_throw = True

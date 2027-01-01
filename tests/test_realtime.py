@@ -390,6 +390,42 @@ def test_flames_burn_old_items_but_not_fresh_ones():
     assert not g.state.items
 
 
+def test_second_independent_explosion_burns_newly_revealed_item():
+    """Świeża nagroda przetrwa ogień z wybuchu, który ją odsłonił, ale ginie od późniejszej niezależnej eksplozji."""
+    g = make(powerups={"enabled": True, "rate": 1.0, "kinds": ["bomb_up"]})
+    # Skrzynia na (3, 5); bomba 1 (t=0.05s) ją odsłania, a niezależna bomba 2 na (3, 3) (t=0.15s) niszczy nagrodę
+    g.state.bombs.append(RtBomb(0, 1, 4.0, 5.0, 0.05, 2))
+    g.state.bombs.append(RtBomb(1, 0, 3.0, 3.0, 0.15, 2))
+    run(g, 0.10)
+    assert [(i.x, i.y) for i in g.state.items] == [(3, 5)]
+    run(g, 0.12)
+    assert not g.state.items
+
+
+def test_land_never_stacks_two_bombs_on_same_cell():
+    """Awaryjne lądowanie rzuconej bomby przy zajętym torze i polu startowym szuka najbliższej wolnej kratki."""
+    g = make()
+    # Rzut z (1, 3) w prawo na (3, 3); wszystkie pola na linii (1,3), (2,3), (3,3) zajmują inne bomby
+    g.state.bombs.append(RtBomb(1, 0, 1.0, 3.0, 10.0, 2))
+    g.state.bombs.append(RtBomb(2, 0, 2.0, 3.0, 10.0, 2))
+    g.state.bombs.append(RtBomb(3, 0, 3.0, 3.0, 10.0, 2))
+    flying = RtBomb(4, 1, 2.0, 3.0, 10.0, 2, flight=(1.0, 3.0, 3.0, 3.0, 0.34, 0.35))
+    g.state.bombs.append(flying)
+    run(g, 0.05)
+    assert flying.flight is None
+    cells = [b.cell for b in g.state.bombs]
+    assert len(cells) == len(set(cells)), f"Dwie bomby na tej samej kratce: {cells}"
+
+
+def test_explode_due_respects_board_bounds_without_wall_border():
+    """_explode_due nie wychodzi poza tablicę nawet przy braku zewnętrznego obramowania ścian."""
+    g = make()
+    g.state.grid[0 * W + 1] = 0  # wyłom w górnym obramowaniu
+    g.state.bombs.append(RtBomb(0, 0, 1.0, 0.0, 0.01, 3))
+    run(g, 0.05)
+    assert (0 * W + 1) in g.state.flames
+
+
 def test_powerup_caps_and_registry():
     c = cfg()
     s = PlayerStats()

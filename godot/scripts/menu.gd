@@ -466,6 +466,8 @@ func _start_live_with(settings: Dictionary) -> void:
 # --- natychmiastowy lokalny podgląd planszy (0 ms opóźnienia, 100% zgodny z grą) ---
 
 func _obstacle_rows(h: int) -> Array[int]:
+	if h <= 7:
+		return [int(h / 2)]
 	var y1: int = int(h / 2) - 1
 	if y1 % 2 == 0:
 		y1 -= 1
@@ -592,7 +594,7 @@ func _draw_preview() -> void:
 			var rect := Rect2(ox + x * cs + 0.5, oy + y * cs + 0.5, cs - 1.0, cs - 1.0)
 			var ch := row[x]
 			var color: Color
-			if mov_obs and ((y == obs_rows[0] and x == obs_x1) or (y == obs_rows[1] and x == obs_x2)) and ch == ".":
+			if mov_obs and ch == "." and ((obs_rows.size() >= 1 and y == obs_rows[0] and x == obs_x1) or (obs_rows.size() >= 2 and y == obs_rows[1] and x == obs_x2)):
 				color = Color("8e44ad")
 			else:
 				match ch:

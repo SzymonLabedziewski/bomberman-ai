@@ -16,7 +16,6 @@ from bomberman.engine.state import (
     WALL,
     Action,
     Bomb,
-    BOMB_MOVE_DIRECTIONS,
     Cell,
     Event,
     GameState,
@@ -93,9 +92,12 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
         if p.alive and not (p.vx or p.vy):
             intents[p.id] = actions[p.id] if p.id < len(actions) else Action.STAY
 
+    turn_offset = state.tick % max(1, len(players))
+    turn_order = players[turn_offset:] + players[:turn_offset]
+
     placed: set[int] = set()
-    for p in players:
-        if intents[p.id] != Action.BOMB and intents[p.id] not in BOMB_MOVE_DIRECTIONS:
+    for p in turn_order:
+        if intents[p.id] != Action.BOMB:
             continue
         cx, cy = int(p.x + 0.5), int(p.y + 0.5)
         max_bombs = p.effective_max_bombs(cfg)
@@ -111,11 +113,9 @@ def step(state: GameState, actions: Sequence[Action], cfg: GameConfig, record: b
                 events.append({"type": "bomb", "x": cx, "y": cy, "player": p.id, "bomb": b.id})
 
     targets: list[tuple[int, int] | None] = [None] * len(players)
-    for p in players:
+    for p in turn_order:
         a = intents[p.id]
-        if a in (Action.STAY, Action.BOMB, Action.THROW):
-            continue
-        direction = DIRECTIONS.get(a) or BOMB_MOVE_DIRECTIONS.get(a)
+        direction = DIRECTIONS.get(a)
         if direction is None:
             continue
         dx, dy = direction
@@ -259,7 +259,8 @@ def _explode(state: GameState, cfg: GameConfig, events: list[Event] | None) -> s
     remaining = []
     for b in state.bombs:
         if b.id in exploded:
-            players[b.owner].bombs_used -= 1
+            if 0 <= b.owner < len(players):
+                players[b.owner].bombs_used = max(0, players[b.owner].bombs_used - 1)
         else:
             remaining.append(b)
     state.bombs = remaining

@@ -56,8 +56,13 @@ def test_discrete_state_reports_post_placement_fuse():
     g = _rt_game(bomb_timer=4)
     d = discrete_state(g, me=0)
     assert d.rt is not None and d.rt["new_bomb_fuse"] == 3, "pierwszy snapshot po postawieniu zaokrągla w dół"
-    sand = discrete_state(_rt_game("s", bomb_timer=4), me=0)
-    assert sand.rt["new_bomb_fuse"] < 3, "na piasku zapalnik jest dodatkowo skalowany prędkością"
+    sand = discrete_state(_rt_game("s", bomb_timer=3, bomb_radius=2), me=0)
+    assert sand.rt["speed_ratio"] < 1.0
+    assert sand.players[0].custom_bomb_timer == 3
+    assert sand.rt["new_bomb_fuse"] == 2
+    ice = discrete_state(_rt_game("i", bomb_timer=3, bomb_radius=2), me=0)
+    assert ice.rt["on_ice"] is True
+    assert ice.players[0].custom_bomb_timer == 3
 
 
 def test_classic_state_has_no_rt_metadata(cfg):

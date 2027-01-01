@@ -20,9 +20,10 @@ def render(state: GameState, names: list[str] | None = None) -> str:
         x, y = b.cell
         bomb_cells.add((x, y))
         canvas[y][x] = str(max(0, min(b.timer, 9)))
+    marks = "ABCD"
     for p in state.players:
         x, y = p.cell
-        letter = "AB"[p.id]
+        letter = marks[p.id] if 0 <= p.id < len(marks) else str(p.id + 1)
         if not p.alive:
             canvas[y][x] = "x"
         elif (x, y) in bomb_cells:
@@ -30,7 +31,12 @@ def render(state: GameState, names: list[str] | None = None) -> str:
         else:
             canvas[y][x] = letter
     lines = ["".join(row) for row in canvas]
-    labels = names or ["Gracz 1", "Gracz 2"]
-    status = "  ".join(f"{'AB'[p.id]}={labels[p.id]}{'' if p.alive else ' (martwy)'}" for p in state.players)
+    labels = names or [f"Gracz {i + 1}" for i in range(len(state.players))]
+    status = "  ".join(
+        f"{marks[p.id] if 0 <= p.id < len(marks) else p.id + 1}="
+        f"{labels[p.id] if p.id < len(labels) else f'Gracz {p.id + 1}'}"
+        f"{'' if p.alive else ' (martwy)'}"
+        for p in state.players
+    )
     lines.append(f"tick {state.tick}  {status}")
     return "\n".join(lines)

@@ -215,3 +215,66 @@ def test_death_by_enemy_not_hardcoded_to_1v1(cfg):
     death = next(e for e in events if e["type"] == "death" and e["player"] == 0)
     assert death["by_enemy"] is True
     assert death["by_self"] is False
+
+
+def test_classic_step_ignores_realtime_only_and_compound_actions(cfg):
+    for act in (Action.THROW, Action.BOMB_UP, Action.BOMB_DOWN, Action.BOMB_LEFT, Action.BOMB_RIGHT):
+        s = from_layout(put(OPEN_9, A=(3, 3), B=(7, 7)))
+        events = step(s, [act, Action.STAY], cfg)
+        assert s.players[0].cell == (3, 3)
+        assert s.bombs == []
+        assert s.players[0].bombs_used == 0
+        assert events == []
+
+    phys_cfg = cfg.with_physics({"kick": True, "knockback": False, "moving_obstacles": False})
+    s = from_layout(put(OPEN_9, A=(3, 3), B=(7, 7)))
+    s.bombs.append(Bomb(0, 1, 4.0, 3.0, 5, 2))
+    events = step(s, [Action.BOMB_RIGHT, Action.STAY], phys_cfg)
+    assert not any(e["type"] in ("bomb", "kick") for e in events)
+    assert s.players[0].cell == (3, 3)
+    assert (s.bombs[0].x, s.bombs[0].y, s.bombs[0].vx) == (4.0, 3.0, 0.0)
+
+
+def test_step_rotates_player_priority_and_clamps_bombs_used(cfg):
+    s0 = from_layout(put(OPEN_9, A=(3, 3), B=(7, 7)))
+    s0.players[1].x, s0.players[1].y = 3.0, 3.0
+    s0.tick = 0
+    step(s0, [B, B], cfg)
+    assert len(s0.bombs) == 1 and s0.bombs[0].owner == 0
+
+    s1 = from_layout(put(OPEN_9, A=(3, 3), B=(7, 7)))
+    s1.players[1].x, s1.players[1].y = 3.0, 3.0
+    s1.tick = 1
+    step(s1, [B, B], cfg)
+    assert len(s1.bombs) == 1 and s1.bombs[0].owner == 1
+
+    # Zabezpieczenie przed ujemnym bombs_used po ręcznym wstrzyknięciu bomby
+    s2 = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s2.bombs.append(Bomb(0, 0, 3.0, 3.0, 1, 2))
+    assert s2.players[0].bombs_used == 0
+    step(s2, [S, S], cfg)
+    assert s2.players[0].bombs_used == 0
+
+
+def test_ascii_render_supports_four_players(cfg):
+    text = render(new_game(cfg, 1, n_players=4))
+    assert all(ch in text for ch in "ABCD")
+
+
+def test_serialize_round_trip_preserves_metadata(cfg):
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s.players[0].knocked_tick = 12
+    s.players[0].custom_max_bombs = 3
+    s.players[0].custom_bomb_radius = 4
+    s.players[0].can_kick = True
+    s.players[0].can_throw = True
+    s.bombs.append(Bomb(0, 0, 3.0, 3.0, 4, 2, moved=True))
+    s.flames[s.idx(5, 5)] = 3
+    restored = state_from_dict(json.loads(json.dumps(state_to_dict(s))))
+    assert restored.bombs[0].moved is True
+    assert restored.players[0].knocked_tick == 12
+    assert restored.players[0].custom_max_bombs == 3
+    assert restored.players[0].custom_bomb_radius == 4
+    assert restored.players[0].can_kick is True
+    assert restored.players[0].can_throw is True
+    assert restored.flames[s.idx(5, 5)] == 3

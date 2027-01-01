@@ -77,7 +77,8 @@ class RtItem:
     kind: str
     x: int
     y: int
-    protect: float = 0.0  # tyle sekund nagroda jest odporna na ogień (nowa nagroda ze skrzyni)
+    protect: float = 0.0  # opcjonalna ochrona czasowa (domyślnie 0; własny wybuch omija spawn_step)
+    spawn_step: int = -1  # krok symulacji, w którym nagroda została odsłonięta ze skrzyni
 
 
 @dataclass(slots=True)

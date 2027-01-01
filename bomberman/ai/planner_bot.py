@@ -1422,9 +1422,18 @@ class PlannerBot(BaseBot):
                                     best_cut_bonus = bonus_c
                     score += best_cut_bonus
                 score += chain_bonus
-                # Bomby wymagają wyraźnego zysku taktycznego albo gospodarczego; sama dostępność
-                # akcji nie wystarcza do przerwania zbierania przewagi i marszu.
-                score -= 4.5
+                # Kontekstowy koszt alternatywny bomby: spójny z fazą farmienia w _approach.
+                if threat_score > 0.0 or has_plant_setup:
+                    bomb_cost = 4.0
+                elif boxes > 0:
+                    farming_now = self._should_farm(state, me, enemies, self._distances_to(state, me, {here}), cfg)
+                    if farming_now or not opp_reachable or bt_hits > 0:
+                        bomb_cost = 0.10 if own_bombs_before == 0 else 0.50
+                    else:
+                        bomb_cost = 1.20
+                else:
+                    bomb_cost = 4.5
+                score -= bomb_cost
 
             end_mob = _cell_mobility(sim, mine[-1]) if mine else 0
             tie = (end_mob, -len(mine), -_CANONICAL_ACTION_ORDER[a])
@@ -1545,6 +1554,58 @@ class PlannerBot(BaseBot):
                 break
         return res
 
+    def _should_farm(
+        self,
+        state: GameState,
+        me: int,
+        enemies: list[Player],
+        dist_me: dict[Cell, int],
+        cfg: GameConfig,
+    ) -> bool:
+        """Wspólna decyzja gospodarcza dla _approach i _best_attack: czy priorytetem jest niszczenie skrzyń."""
+        boxes = box_neighbours(state)
+        if not boxes:
+            return False
+        p_me = state.players[me]
+        radius = p_me.effective_bomb_radius(cfg)
+        pu_on = bool(self._rt and self._rt.get("powerups_enabled", False))
+        endgame = (
+            float(self._rt.get("time_remaining_s", 999.0)) < min(30.0, 0.30 * float(self._rt.get("match_seconds", 180.0)))
+            if self._rt
+            else (state.tick > 0.65 * cfg.max_ticks)
+        )
+        if endgame:
+            return False
+        primary_opp = self._find_primary_opponent(state, me)
+        opp_dist_now = 999
+        opp_mob_now = 4
+        if primary_opp is not None:
+            opp_c_now = state.player_cell(primary_opp.id)
+            opp_mob_now = _cell_mobility(state, opp_c_now)
+            d_direct = dist_me.get(opp_c_now)
+            if d_direct is not None:
+                opp_dist_now = d_direct
+            else:
+                atk_now = attack_cells(state, opp_c_now, radius)
+                opp_dist_now = min((dist_me.get(c, 999) for c in atk_now), default=999)
+        my_power = _player_power_score(state, p_me, cfg)
+        max_opp_power = max((_player_power_score(state, e, cfg) for e in enemies), default=0.0)
+        power_diff = my_power - max_opp_power
+        headroom = _upgrade_headroom(state, p_me, cfg) if pu_on else 0
+        underpowered = (power_diff < -0.1) or (
+            pu_on and p_me.effective_max_bombs(cfg) == 1 and radius == 1
+        )
+        return bool(
+            power_diff < 1.5 and (
+                (pu_on and (
+                    underpowered
+                    or (power_diff < 1.2 and headroom >= 2 and opp_dist_now > 4 and opp_mob_now >= 2)
+                    or (opp_dist_now > 6 and opp_mob_now >= 2)
+                ))
+                or (not pu_on and len(dist_me) < 10)
+            )
+        )
+
     def _approach(self, state: GameState, me: int, timeline: list[TickInfo], legal: list[Action],
                   step_cfg: GameConfig, opp_reach: dict[Cell, int]) -> Action:
         cfg = step_cfg
@@ -1628,45 +1689,10 @@ class PlannerBot(BaseBot):
             if pincer_cells:
                 dist = self._distances_to(state, me, pincer_cells)
 
-        # 3. Strategiczne farmienie (Crate Efficiency Ratio) vs pościg:
-        #    Używa wyłącznie jawnych ustawień meczu (`powerups_enabled`, `powerup_kinds`, czas do końca).
+        # 3. Strategiczne farmienie (Crate Efficiency Ratio) vs pościg (wspólne z _best_attack):
         radius = p_me.effective_bomb_radius(cfg)
         boxes = box_neighbours(state)
-        pu_on = bool(self._rt and self._rt.get("powerups_enabled", False))
-        endgame = (
-            float(self._rt.get("time_remaining_s", 999.0)) < min(30.0, 0.30 * float(self._rt.get("match_seconds", 180.0)))
-            if self._rt
-            else (state.tick > 0.65 * cfg.max_ticks)
-        )
-        opp_dist_now = 999
-        opp_mob_now = 4
-        if primary_opp is not None:
-            opp_c_now = state.player_cell(primary_opp.id)
-            opp_mob_now = _cell_mobility(state, opp_c_now)
-            d_direct = dist_me.get(opp_c_now)
-            if d_direct is not None:
-                opp_dist_now = d_direct
-            else:
-                atk_now = attack_cells(state, opp_c_now, radius)
-                opp_dist_now = min((dist_me.get(c, 999) for c in atk_now), default=999)
-
-        my_power = _player_power_score(state, p_me, cfg)
-        max_opp_power = max((_player_power_score(state, e, cfg) for e in enemies), default=0.0)
-        power_diff = my_power - max_opp_power
-        headroom = _upgrade_headroom(state, p_me, cfg) if pu_on else 0
-        underpowered = (power_diff < -0.1) or (
-            pu_on and p_me.effective_max_bombs(cfg) == 1 and radius == 1
-        )
-        should_farm = bool(
-            boxes and not endgame and power_diff < 1.5 and (
-                (pu_on and (
-                    underpowered
-                    or (power_diff < 1.2 and headroom >= 2 and opp_dist_now > 4 and opp_mob_now >= 2)
-                    or (opp_dist_now > 6 and opp_mob_now >= 2)
-                ))
-                or (not pu_on and len(dist_me) < 10)
-            )
-        )
+        should_farm = self._should_farm(state, me, enemies, dist_me, cfg)
 
         if here not in dist and should_farm:
             _, bt_boxes_farm = self._crate_dijkstra_to_opponents(state, me, opp_cells)

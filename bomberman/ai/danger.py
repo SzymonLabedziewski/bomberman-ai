@@ -14,7 +14,7 @@ import heapq
 import math
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from bomberman.config import GameConfig
 from bomberman.engine import physics
@@ -38,6 +38,7 @@ class TickInfo:
     occupied: set[Cell]                          # bomby i ruchome przeszkody na końcu ticku
     players: tuple[Cell, ...]                    # pola graczy (-1, gdy gracz nie żyje)
     knocks: dict[Cell, tuple[int, int, float]]   # pole -> (dx, dy, J): odrzut w tym ticku
+    obstacles: set[Cell] = field(default_factory=set)  # ruchome przeszkody (bez bomb)
 
 
 @dataclass(slots=True)
@@ -473,16 +474,17 @@ def _rt_step_cfg_for_bombs(cfg: GameConfig, sim: GameState) -> GameConfig:
 def _snapshot(sim: GameState, knocks: dict[Cell, tuple[int, int, float]],
               extra_flames: set[Cell] | None = None) -> TickInfo:
     w = sim.width
-    occupied = {int(b.y + 0.5) * w + int(b.x + 0.5) for b in sim.bombs}
+    obs_cells: set[Cell] = set()
     for o in sim.obstacles:
-        occupied.update(physics.obstacle_cells(o, w))
+        obs_cells.update(physics.obstacle_cells(o, w))
+    occupied = {int(b.y + 0.5) * w + int(b.x + 0.5) for b in sim.bombs} | obs_cells
     players = tuple(
         sim.player_cell(i) if sim.players[i].alive else -1 for i in range(len(sim.players))
     )
     flames = set(sim.flames)
     if extra_flames:
         flames |= extra_flames
-    return TickInfo(sim.grid[:], flames, occupied, players, knocks)
+    return TickInfo(sim.grid[:], flames, occupied, players, knocks, obs_cells)
 
 
 def _unshielded_cross(grid: list[int], w: int, x: int, y: int, radius: int) -> set[Cell]:
@@ -1135,13 +1137,14 @@ def _rt_blast_intervals(
     cfg: GameConfig,
     extra_bombs: list[tuple[int, int, float, int]] | None = None,
     fire_margin_s: float = 0.0,
-) -> tuple[dict[Cell, list[tuple[float, float]]], dict[Cell, float], set[Cell]]:
+) -> tuple[dict[Cell, list[tuple[float, float]]], dict[Cell, float], dict[Cell, float], dict[Cell, float]]:
     """Wyznacza dokładne przedziały czasowe ognia `[t_start, t_end]` w sekundach dla każdej komórki.
 
     Zwraca:
-    - `intervals`: komórka -> posortowana lista rozłącznych lub nakładających się przedziałów `(t0, t1)`
+    - `intervals`: komórka -> posortowana lista przedziałów `(t0, t1)`
     - `last_end`: komórka -> maksymalny czas wygaśnięcia ognia (w s)
-    - `bomb_cells`: komórki zajęte przez nieruchome bomby
+    - `bomb_clear`: komórka z bombą -> czas jej detonacji (po nim bomba nie blokuje ruchu)
+    - `box_clear`: zniszczona skrzynia -> czas jej zniszczenia (po nim pole jest przechodnie)
     """
     rt = getattr(state, "rt", None) or {}
     w = state.width
@@ -1159,17 +1162,20 @@ def _rt_blast_intervals(
 
     # Zbierz bomby: (id, x, y, fuse_s, radius)
     bomb_list: list[tuple[int, int, int, float, int]] = []
-    bomb_cells: set[Cell] = set()
+    bomb_clear: dict[Cell, float] = {}
+    box_clear: dict[Cell, float] = {}
     for b in state.bombs:
         bx, by = int(b.x + 0.5), int(b.y + 0.5)
         fuse = float(raw_fuses[b.id]) if b.id in raw_fuses else float(b.timer) * tick_s
         bomb_list.append((b.id, bx, by, max(0.0, fuse), int(b.radius)))
-        bomb_cells.add(by * w + bx)
+        c = by * w + bx
+        bomb_clear[c] = max(bomb_clear.get(c, 0.0), max(0.0, fuse))
     if extra_bombs:
         next_id = -1
         for ex, ey, efuse, erad in extra_bombs:
             bomb_list.append((next_id, ex, ey, max(0.0, float(efuse)), int(erad)))
-            bomb_cells.add(ey * w + ex)
+            c = ey * w + ex
+            bomb_clear[c] = max(bomb_clear.get(c, 0.0), max(0.0, float(efuse)))
             next_id -= 1
 
     if bomb_list:
@@ -1199,6 +1205,7 @@ def _rt_blast_intervals(
             t0 = max(0.0, t_exp - fire_margin_s)
             t1 = t_exp + flame_s + max(0.05, fire_margin_s * 0.5)
             intervals.setdefault(center, []).append((t0, t1))
+            bomb_clear[center] = min(bomb_clear.get(center, t_exp), t_exp)
             for other_i in by_cell.get(center, ()):
                 if not processed[other_i] and t_exp < det_time[other_i] - 1e-9:
                     det_time[other_i] = t_exp
@@ -1211,6 +1218,8 @@ def _rt_blast_intervals(
                         break
                     intervals.setdefault(c, []).append((t0, t1))
                     if grid[c] == BOX:
+                        if c not in box_clear or t_exp < box_clear[c]:
+                            box_clear[c] = t_exp
                         break
                     hit = by_cell.get(c)
                     if hit:
@@ -1224,7 +1233,7 @@ def _rt_blast_intervals(
     for c, ivs in intervals.items():
         ivs.sort()
         last_end[c] = max(t1 for _, t1 in ivs)
-    return intervals, last_end, bomb_cells
+    return intervals, last_end, bomb_clear, box_clear
 
 
 def _rt_is_burning(intervals: dict[Cell, list[tuple[float, float]]], cell: Cell, t0: float, t1: float) -> bool:
@@ -1279,10 +1288,11 @@ def rt_escape_path(
     base_speed = float(rt.get("base_speed", 4.0))
     speeds = rt.get("player_speeds") or []
     p_speed = max(0.5, float(speeds[pid]) if pid < len(speeds) else base_speed)
-    ice_start_s, ice_turn_s = rt_ice_penalties(p_speed)
     src = state.player_cell(pid) if start is None else start
 
-    intervals, last_end, bomb_cells = _rt_blast_intervals(state, cfg, extra_bombs=extra_bombs, fire_margin_s=fire_margin_s)
+    intervals, last_end, bomb_clear, box_clear = _rt_blast_intervals(
+        state, cfg, extra_bombs=extra_bombs, fire_margin_s=fire_margin_s,
+    )
     # Bezpieczne pola to takie, na których po czasie t nie wybuchnie już żaden płomień
     if src not in last_end or start_t_s > last_end[src] + 1e-9:
         if collect is None:
@@ -1358,7 +1368,15 @@ def rt_escape_path(
 
         for dx, dy in DIR4:
             n = c + dy * w + dx
-            if not (0 <= n < len(grid)) or grid[n] != EMPTY or n in bomb_cells:
+            if not (0 <= n < len(grid)) or grid[n] == WALL:
+                continue
+            if grid[n] == BOX:
+                clear_t = box_clear.get(n)
+                if clear_t is None or t < clear_t - 1e-6:
+                    continue
+            elif grid[n] != EMPTY:
+                continue
+            if n in bomb_clear and t < bomb_clear[n] - 1e-6:
                 continue
             n_dir = _VEC_TO_DIR[(dx, dy)]
             n_terr = terrain_of(floor[n]) if (floor is not None and 0 <= n < len(floor)) else terrain_of("g")

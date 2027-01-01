@@ -40,12 +40,14 @@ def start_zone(positions: list[tuple[int, int]]) -> set[tuple[int, int]]:
     return keep
 
 
-def obstacle_rows(cfg: GameConfig) -> tuple[int, int]:
-    """Wiersze torów ruchomych przeszkód: nieparzyste (bez filarów), symetryczne względem środka."""
+def obstacle_rows(cfg: GameConfig) -> tuple[int, ...]:
+    """Wiersze torów ruchomych przeszkód: nieparzyste (bez filarów i bez wierszy startowych)."""
+    if cfg.height <= 7:
+        return (cfg.height // 2,)
     y1 = cfg.height // 2 - 1
     if y1 % 2 == 0:
         y1 -= 1
-    return y1, cfg.height - 1 - y1
+    return (y1, cfg.height - 1 - y1)
 
 
 def generate_grid(cfg: GameConfig, rng: random.Random, n_players: int = 2) -> list[int]:
@@ -98,6 +100,8 @@ def from_layout(rows: list[str], cfg: GameConfig | None = None, seed: int | None
                 grid[y * w + x] = BOX
                 has_boxes = True
             elif ch in PLAYER_MARKS:
+                if ch in found:
+                    raise ValueError(f"Zduplikowany gracz {ch!r} na pozycji ({x}, {y}).")
                 found[ch] = (x, y)
             elif ch != ".":
                 raise ValueError(f"Nieznany znak {ch!r}")
@@ -114,12 +118,34 @@ def from_layout(rows: list[str], cfg: GameConfig | None = None, seed: int | None
         if cfg.physics.moving_obstacles:
             for obs_row in obstacle_rows(cfg):
                 keep_free.update((x, obs_row) for x in range(w))
+        walls_sym = all(
+            grid[y * w + x] == grid[(h - 1 - y) * w + (w - 1 - x)]
+            for y in range(1, h - 1)
+            for x in range(1, w - 1)
+        )
         for y in range(1, h - 1):
             for x in range(1, w - 1):
-                if (x, y) in keep_free or grid[y * w + x] != EMPTY:
+                i = y * w + x
+                mx, my = w - 1 - x, h - 1 - y
+                j = my * w + mx
+                if i > j:
                     continue
-                if rng.random() < cfg.box_density:
-                    grid[y * w + x] = BOX
+                ok_i = grid[i] == EMPTY and (x, y) not in keep_free
+                ok_j = grid[j] == EMPTY and (mx, my) not in keep_free
+                if walls_sym:
+                    if ok_i and ok_j and rng.random() < cfg.box_density:
+                        grid[i] = BOX
+                        grid[j] = BOX
+                else:
+                    if ok_i and ok_j:
+                        if rng.random() < cfg.box_density:
+                            grid[i] = BOX
+                            grid[j] = BOX
+                    else:
+                        if ok_i and rng.random() < cfg.box_density:
+                            grid[i] = BOX
+                        if j != i and ok_j and rng.random() < cfg.box_density:
+                            grid[j] = BOX
 
     players = []
     for pid, ch in enumerate(marks):
@@ -135,16 +161,13 @@ def from_layout(rows: list[str], cfg: GameConfig | None = None, seed: int | None
 
     obstacles: list[Obstacle] = []
     if cfg is not None and cfg.physics.moving_obstacles:
-        y1, y2 = obstacle_rows(cfg)
         u = cfg.physics.obstacle_speed
-        x1 = w // 2
-        x2 = w - 1 - x1
-        if 0 < y1 < h - 1 and grid[y1 * w + x1] != WALL:
-            grid[y1 * w + x1] = EMPTY
-            obstacles.append(Obstacle(0, float(x1), float(y1), u, 0.0))
-        if 0 < y2 < h - 1 and grid[y2 * w + x2] != WALL:
-            grid[y2 * w + x2] = EMPTY
-            obstacles.append(Obstacle(len(obstacles), float(x2), float(y2), -u, 0.0))
+        for idx, row_y in enumerate(obstacle_rows(cfg)):
+            ox = w // 2 if idx % 2 == 0 else w - 1 - (w // 2)
+            vx = u if idx % 2 == 0 else -u
+            if 0 < row_y < h - 1 and grid[row_y * w + ox] != WALL:
+                grid[row_y * w + ox] = EMPTY
+                obstacles.append(Obstacle(len(obstacles), float(ox), float(row_y), vx, 0.0))
 
     return GameState(w, h, grid, players, [], obstacles, {}, {})
 
@@ -156,13 +179,11 @@ def new_game(cfg: GameConfig, seed: int, n_players: int = 2) -> GameState:
     players = [Player(pid, float(x), float(y)) for pid, (x, y) in enumerate(start_positions(cfg, n))]
     obstacles: list[Obstacle] = []
     if cfg.physics.moving_obstacles:
-        y1, y2 = obstacle_rows(cfg)
         u = cfg.physics.obstacle_speed
-        x1 = cfg.width // 2
-        obstacles = [
-            Obstacle(0, float(x1), float(y1), u, 0.0),
-            Obstacle(1, float(cfg.width - 1 - x1), float(y2), -u, 0.0),
-        ]
+        for idx, row_y in enumerate(obstacle_rows(cfg)):
+            ox = cfg.width // 2 if idx % 2 == 0 else cfg.width - 1 - (cfg.width // 2)
+            vx = u if idx % 2 == 0 else -u
+            obstacles.append(Obstacle(idx, float(ox), float(row_y), vx, 0.0))
     return GameState(cfg.width, cfg.height, grid, players, [], obstacles, {}, {})
 
 
@@ -212,6 +233,8 @@ def validate_custom_grid(rows: list[str], width: int, height: int, n_players: in
     for y, row in enumerate(rows):
         for x, ch in enumerate(row):
             if ch in PLAYER_MARKS:
+                if ch in players:
+                    return f"Zduplikowany gracz {ch} na pozycji ({x}, {y})."
                 players[ch] = (x, y)
             elif ch not in ".#+":
                 return f"Nieznany znak {ch!r} na pozycji ({x}, {y})."

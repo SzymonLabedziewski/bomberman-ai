@@ -22,20 +22,47 @@ def play(cfg, bot0, bot1, seed, max_ticks=200):
     deaths = []
     while not s.done and s.tick < max_ticks:
         acts = [bot0.act(s, 0), bot1.act(s, 1)]
+        legal_per_pid = [legal_actions(s, 0, cfg), legal_actions(s, 1, cfg)]
+        before_pos = [(p.x, p.y) for p in s.players]
+        before_stunned = [p.stunned for p in s.players]
         for pid, bot in ((0, bot0), (1, bot1)):
             if getattr(bot, "name", "") == "pure_ai":
+                assert isinstance(acts[pid], Action), f"{acts[pid]!r} nie jest Action"
+            else:
+                assert acts[pid] in legal_per_pid[pid], f"{acts[pid]} nielegalna dla gracza {pid}"
+        events = step(s, acts, cfg)
+        for pid, bot in ((0, bot0), (1, bot1)):
+            if getattr(bot, "name", "") != "pure_ai" or before_stunned[pid]:
                 continue
-            assert acts[pid] in legal_actions(s, pid, cfg), f"{acts[pid]} nielegalna dla gracza {pid}"
-        deaths += [e for e in step(s, acts, cfg) if e["type"] == "death"]
+            placed_now = any(e["type"] == "bomb" and e["player"] == pid for e in events)
+            kicked_now = any(e["type"] == "kick" and e["player"] == pid for e in events)
+            moved_now = (s.players[pid].x, s.players[pid].y) != before_pos[pid]
+            assert not (placed_now and (moved_now or kicked_now)), f"super-akcja {acts[pid]} dla gracza {pid}"
+            if acts[pid] not in legal_per_pid[pid]:
+                assert not (placed_now or kicked_now or moved_now), f"nielegalna {acts[pid]} zmieniła stan"
+        deaths += [e for e in events if e["type"] == "death"]
     return s, deaths
 
 
+def make_test_pure_ai_params(tmp_path):
+    """Zwraca parametry dla zgodnego z aktualnym kontraktem bota pure_ai (niezależnie od archiwalnych wag na dysku)."""
+    try:
+        from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
+    except ImportError:
+        if not DEFAULT_WEIGHTS_PATH.exists():
+            pytest.skip("brak zgodnych wag Pure AI oraz brak PyTorcha")
+        return {}
+    path = tmp_path / "compat_pure_ai.npz"
+    if not path.exists():
+        ActorCriticResNetGRU(n_blocks=1).export_numpy_weights(path)
+    return {"weights_path": path}
+
+
 @pytest.mark.parametrize("name", BOT_NAMES)
-def test_bots_return_legal_actions(cfg, name):
-    if name == "pure_ai" and not DEFAULT_WEIGHTS_PATH.exists():
-        pytest.skip("brak wag Pure AI (katalog models/ nie jest w repozytorium)")
+def test_bots_return_legal_actions(cfg, name, tmp_path):
+    params = make_test_pure_ai_params(tmp_path) if name == "pure_ai" else FAST_PARAMS.get(name, {})
     for seed in range(3):
-        bot = make_bot(name, cfg, seed, **FAST_PARAMS.get(name, {}))
+        bot = make_bot(name, cfg, seed, **params)
         play(cfg, bot, make_bot("randomsafe", cfg, seed + 100), seed, max_ticks=60)
 
 

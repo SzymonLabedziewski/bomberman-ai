@@ -18,7 +18,7 @@ from bomberman.ai.base import BaseBot
 from bomberman.ai.telemetry import set_debug
 from bomberman.config import GameConfig
 from bomberman.engine.rules import legal_actions, step
-from bomberman.engine.state import Action, BOX, GameState
+from bomberman.engine.state import Action, BOX, DIRECTIONS, GameState
 
 MAX_ROLLOUTS = 128
 MAX_DEPTH = 12
@@ -44,19 +44,38 @@ class MonteCarloBot(BaseBot):
         self._throw_eval_cache_time = -math.inf
         self._throw_eval_cache_result = False
 
-    def _step(self, state: GameState, me: int, actions: list[Action]) -> None:
+    @staticmethod
+    def _fast_clone(state: GameState) -> GameState:
+        """Lekka kopia stanu na potrzeby rolloutów (bez kosztownego copy.deepcopy(state.rt))."""
+        rt_copy = None
+        if state.rt is not None:
+            rt_copy = dict(state.rt)
+            if "player_speeds" in rt_copy and isinstance(rt_copy["player_speeds"], list):
+                rt_copy["player_speeds"] = list(rt_copy["player_speeds"])
+        items_copy = None
+        if state.items is not None:
+            from bomberman.realtime.state import RtItem
+            items_copy = [
+                RtItem(it.id, it.kind, it.x, it.y, getattr(it, "protect", 0.0), getattr(it, "spawn_step", -1))
+                for it in state.items
+            ]
+        return GameState(
+            state.width, state.height, state.grid[:],
+            [p.copy() for p in state.players],
+            [b.copy() for b in state.bombs],
+            [o.copy() for o in state.obstacles],
+            dict(state.flames), dict(state.flame_info),
+            state.tick, state.next_bomb_id, state.done, state.winner,
+            state.floor, items_copy, rt_copy,
+        )
+
+    def _step(self, state: GameState, me: int, actions: list[Action]) -> int:
         cfg = self.cfg
         if state.rt is not None:
-            from bomberman.ai.danger import rt_effective_cfg
-            floor = state.floor
-            cell = state.player_cell(me)
-            terrain = floor[cell] if floor is not None and 0 <= cell < len(floor) else "g"
-            cfg = rt_effective_cfg(cfg, state, terrain)
+            from bomberman.ai.danger import _rt_step_cfg_for_bombs
+            cfg = _rt_step_cfg_for_bombs(cfg, state)
         old_ids = {b.id for b in state.bombs}
-        boxes_before = (
-            {cell for cell, value in enumerate(state.grid) if value == BOX}
-            if state.rt and state.rt.get("powerups_enabled") else set()
-        )
+        boxes_before = {cell for cell, value in enumerate(state.grid) if value == BOX}
         step(state, actions, cfg, record=False)
         if state.rt:
             fuse = int(state.rt.get("new_bomb_fuse", 0))
@@ -64,9 +83,13 @@ class MonteCarloBot(BaseBot):
                 for bomb in state.bombs:
                     if bomb.id not in old_ids:
                         bomb.timer = min(bomb.timer, fuse)
-        if state.rt and state.rt.get("powerups_enabled"):
-            self._spawn_sampled_items(state, boxes_before)
+        broken = [cell for cell in boxes_before if state.grid[cell] != BOX]
+        me_bit = 1 << me
+        me_boxes = sum(1 for cell in broken if state.flame_info.get(cell, 0) & me_bit)
+        if state.rt and state.rt.get("powerups_enabled") and broken:
+            self._spawn_sampled_items(state, set(broken))
         self._advance_items(state)
+        return me_boxes
 
     def _spawn_sampled_items(self, state: GameState, boxes_before: set[int]) -> None:
         """Losuje ulepszenia dopiero po zniszczeniu skrzyni, według jawnych ustawień meczu."""
@@ -172,7 +195,7 @@ class MonteCarloBot(BaseBot):
             low_budget = min(rt_cap, RT_MIN_STEP_BUDGET)
             complexity = math.sqrt(area / 64.0)
             complexity *= 1.0 + 0.30 * max(0, alive - 2)
-            complexity *= 1.0 + 0.025 * skill_count + 0.02 * len(state.bombs)
+            complexity *= 1.0 + 0.025 * skill_count + 0.08 * len(state.bombs)
             budget = int(max(low_budget, min(rt_cap, rt_cap / max(0.5, complexity))))
         else:
             complexity = math.sqrt(area / 225.0)
@@ -188,21 +211,23 @@ class MonteCarloBot(BaseBot):
             default=self.cfg.bomb_timer,
         )
         horizon_scale = math.sqrt(225.0 / area) / math.sqrt(max(1.0, alive / 2.0))
-        depth_cap = min(MAX_DEPTH, max(self.depth, max_timer + 1))
+        min_fuse_depth = min(MAX_DEPTH, max_timer + 1)
+        depth_cap = min(MAX_DEPTH, max(self.depth, min_fuse_depth))
         depth = max(4, min(depth_cap, int(round(self.depth * min(1.25, horizon_scale)))))
-        if not self.realtime:
-            depth = max(depth, min(MAX_DEPTH, max_timer + 1))
-        depth = min(depth, max(4, budget // 6))
+        depth = max(depth, min_fuse_depth)
+        depth = min(depth, max(min_fuse_depth, budget // 6))
         rollouts = max(6, min(MAX_ROLLOUTS, budget // max(1, depth)))
         return rollouts, depth
 
     def _rollout(self, root: GameState, me: int, first: Action, depth_limit: int | None = None) -> float:
-        sim = root.clone()
+        sim = self._fast_clone(root)
         depth_limit = self.depth if depth_limit is None else depth_limit
         total = 0.0
         discount = 1.0
+        w = sim.width
         for depth in range(depth_limit):
             actions = [Action.STAY] * len(sim.players)
+            flames = sim.flames
             for pid, player in enumerate(sim.players):
                 if not player.alive:
                     continue
@@ -210,12 +235,19 @@ class MonteCarloBot(BaseBot):
                 if pid == me and depth == 0:
                     actions[pid] = first
                 elif legal:
-                    actions[pid] = self.rng.choice(legal)
+                    if flames:
+                        here = sim.player_cell(pid)
+                        non_flame = [
+                            a for a in legal
+                            if (here + DIRECTIONS[a][1] * w + DIRECTIONS[a][0] if a in DIRECTIONS else here) not in flames
+                        ]
+                        actions[pid] = self.rng.choice(non_flame or legal)
+                    else:
+                        actions[pid] = self.rng.choice(legal)
 
-            before_boxes = sum(v == BOX for v in sim.grid)
-            self._step(sim, me, actions)
-            after_boxes = sum(v == BOX for v in sim.grid)
-            total += discount * min(0.03, max(0, before_boxes - after_boxes) * 0.006)
+            me_boxes = self._step(sim, me, actions)
+            if me_boxes > 0:
+                total += discount * min(0.03, me_boxes * 0.006)
             discount *= 0.985
 
             if sim.done:
@@ -267,7 +299,7 @@ class MonteCarloBot(BaseBot):
             return self._throw_eval_cache_result
 
         state = discrete_state(game, me=pid)
-        thrown = state.clone()
+        thrown = self._fast_clone(state)
         sim_bomb = next((item for item in thrown.bombs if item.id == bomb.id), None)
         if sim_bomb is None:
             return False
@@ -276,7 +308,12 @@ class MonteCarloBot(BaseBot):
         sim_bomb.moved = True
         tick_seconds = max(1e-6, float((state.rt or {}).get("tick_seconds", 0.3)))
         flight_seconds = float((state.rt or {}).get("throw_seconds", 0.35))
-        sim_bomb.timer -= max(1, math.ceil(flight_seconds / tick_seconds))
+        flight_ticks = max(1, int(round(flight_seconds / tick_seconds)))
+        # Upływ czasu lotu dotyczy całej planszy (wszystkich bomb), nie tylko rzuconej bomby
+        for _ in range(flight_ticks):
+            if thrown.done or not thrown.players[pid].alive:
+                break
+            self._step(thrown, pid, [Action.STAY] * len(thrown.players))
 
         samples, depth = self._budget(state)
         samples = min(8, max(2, samples // 8))

@@ -99,6 +99,7 @@ def test_bot_driver_async_invalidates_inflight_on_hazard():
     g.state.bombs.append(RtBomb(id=10, owner=1, x=2.0, y=1.0, fuse=1.5, radius=2))
     drv.update(g)
     assert drv._launch_gen > 1
+    drv.close(wait=False)
 
 
 def test_bot_driver_await_own_bomb_simultaneous_enemy_bomb():
@@ -472,4 +473,57 @@ def test_bot_driver_distant_bomb_does_not_cancel_escape_and_kick_mode_preserved(
     drv.update(g)
     assert drv._commit_mode == "escape"
     assert drv.waypoints
+
+
+def test_steer_ice_does_not_brake_for_flame_behind_wall():
+    """Sonda płomieni w _steer zatrzymuje się na ścianie/skrzyni i nie hamuje przed ogniem za ścianą."""
+    rows = ["#######", "#..#..#", "#.#.#.#", "#.....#", "#.#.#.#", "#.....#", "#######"]
+    g = _make_rt_game(rows, ["i" * 7] * 7, speed=6.4)
+    p = g.state.players[0]
+    p.x, p.y, p.vx, p.vy = 1.6, 1.0, 6.4, 0.0
+    p.stats.speed = 6.4
+    g.state.players[1].x, g.state.players[1].y = 5.0, 5.0
+    # Na (3,1) stoi ściana, a na (4,1) za ścianą płonie ogień; gracz jedzie prosto do (2,1)
+    g.state.flames[1 * 7 + 4] = 0.5
+    drv = BotDriver(_DummyBot(), 0, g, sync=True)
+    drv.target = (2.0, 1.0)
+    drv.waypoints.append((3.0, 1.0))
+    drv.move_dir = (1, 0)
+    drv._steer(p, g.controls[0], g)
+    assert g.controls[0].dirs == [(1, 0)]
+
+
+def test_bot_driver_cell_threat_fuse_predicts_sliding_bomb_endpoint():
+    """_cell_threat_fuse uwzględnia docelowe pole detonacji kopniętej bomby w ślizgu."""
+    rows = ["#########" , "#.......#", "#.#.#.#.#", "#.......#", "#.#.#.#.#", "#.......#", "#########"]
+    g = _make_rt_game(rows, ["g" * 9] * 7, speed=4.0)
+    g.state.players[0].x, g.state.players[0].y = 1.0, 5.0
+    g.state.players[1].x, g.state.players[1].y = 7.0, 5.0
+    # Bomba na (1,1) kopnięta w prawo (vx=6.0) dojedzie na (4,1) przed wybuchem (fuse=1.2s, radius=1)
+    g.state.bombs.append(RtBomb(id=1, owner=1, x=1.0, y=1.0, fuse=1.2, radius=1, vx=6.0, vy=0.0))
+    drv = BotDriver(_DummyBot(), 0, g, sync=True)
+    assert drv._cell_threat_fuse(g, 4, 1) is not None
+    assert drv._cell_threat_fuse(g, 5, 1) is not None
+
+
+def test_bot_driver_worker_exception_does_not_crash_match():
+    """Wyjątek rzucony przez bota w wątku roboczym jest przechwytywany i nie przerywa meczu."""
+    class _CrashBot(_DummyBot):
+        def act(self, state, me):
+            raise RuntimeError("boom")
+
+    rows = ["#######", "#.....#", "#.#.#.#", "#.....#", "#.#.#.#", "#.....#", "#######"]
+    g = _make_rt_game(rows, ["g" * 7] * 7)
+    drv_sync = BotDriver(_CrashBot(), 0, g, sync=True)
+    drv_sync.update(g)
+    assert drv_sync.debug.get("mode") == "wait"
+    drv_sync.close()
+
+    drv_async = BotDriver(_CrashBot(), 0, g, sync=False)
+    drv_async.update(g)
+    if drv_async.future is not None:
+        drv_async.future.done() or drv_async.future.exception(timeout=2.0)
+    drv_async.update(g)
+    assert drv_async.debug.get("mode") == "wait"
+    drv_async.close(wait=True)
 

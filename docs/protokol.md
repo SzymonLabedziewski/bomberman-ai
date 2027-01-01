@@ -61,7 +61,7 @@ Przeszkodami pozostają elementy danego silnika, w tym bomby i geometria planszy
 - `values`: średnie oceny akcji Bota B z symulacji Monte Carlo.
 - Typy zdarzeń w `events`: `bomb`, `kick`, `explosion`, `box`, `knock`, `push`, `collision`, `death`.
   `collision` ma pozycję ciała w chwili kontaktu (`x`, `y` mogą być ułamkowe), `with`
-  (`static`, `anchor`, `body`, `obstacle`) oraz `bomb` albo `player`.
+  (`static`, `body`, `obstacle`) oraz `bomb` albo `player`.
 
 ## Tryb czasu rzeczywistego (`engine: "realtime"`)
 

@@ -6,6 +6,7 @@ te same wejścia i ten sam seed dają tę samą grę. Opis zasad: docs/zasady.md
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import random
 from dataclasses import dataclass, field, replace
@@ -356,16 +357,39 @@ class RtGame:
                             "player": p.id, "bomb": b.id, "level": int(p.stats.can_throw)})
         return True
 
+    def _nearest_free_bomb_spot(self, ox: int, oy: int, ignore: RtBomb) -> tuple[int, int] | None:
+        """Deterministyczny BFS szukający najbliższego wolnego pola bez bomby (dla awaryjnego lądowania)."""
+        s = self.state
+        sx = min(max(ox, 0), s.width - 1)
+        sy = min(max(oy, 0), s.height - 1)
+        visited = {(sx, sy)}
+        queue = deque([(sx, sy)])
+        while queue:
+            x, y = queue.popleft()
+            if self._free_cell(x, y) and self._bomb_in_cell(x, y, ignore) is None:
+                return x, y
+            for dx, dy in DIR4:
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < s.width and 0 <= ny < s.height and (nx, ny) not in visited:
+                    visited.add((nx, ny))
+                    queue.append((nx, ny))
+        return None
+
     def _land(self, b: RtBomb) -> None:
         assert b.flight is not None
         sx, sy, tx, ty, _, _ = b.flight
-        spot = (int(tx), int(ty))
-        if not self._free_cell(spot[0], spot[1]) or self._bomb_in_cell(spot[0], spot[1], b) is not None:
+        txi, tyi = int(round(tx)), int(round(ty))
+        spot: tuple[int, int] | None = (txi, tyi)
+        if not self._free_cell(txi, tyi) or self._bomb_in_cell(txi, tyi, b) is not None:
             dx = int(math.copysign(1, tx - sx)) if tx != sx else 0
             dy = int(math.copysign(1, ty - sy)) if ty != sy else 0
-            cx, cy = int(sx), int(sy)
-            reach = max(abs(int(tx) - cx), abs(int(ty) - cy))
-            spot = self._find_landing(cx, cy, dx, dy, reach, b) or (cx, cy)
+            cx, cy = int(round(sx)), int(round(sy))
+            reach = max(abs(txi - cx), abs(tyi - cy))
+            spot = self._find_landing(cx, cy, dx, dy, reach, b)
+            if spot is None and self._free_cell(cx, cy) and self._bomb_in_cell(cx, cy, b) is None:
+                spot = (cx, cy)
+            if spot is None:
+                spot = self._nearest_free_bomb_spot(txi, tyi, b) or (cx, cy)
         b.x, b.y = float(spot[0]), float(spot[1])
         b.flight = None
         b.ghosts = {q.id for q in self.state.players if q.alive and self._overlaps(q.x, q.y, spot[0], spot[1])}
@@ -453,7 +477,7 @@ class RtGame:
 
     def _explode_due(self) -> None:
         s = self.state
-        w = s.width
+        w, h = s.width, s.height
         for b in s.bombs:
             if b.flight is not None and b.fuse <= TIME_EPS:
                 self._land(b)
@@ -481,9 +505,13 @@ class RtGame:
             new_owners.setdefault(center, set()).add(b.owner)
             queue.extend(o for o in by_cell.get(center, ()) if o.id not in exploded)
             for dx, dy in DIR4:
-                cell = center
+                nx, ny = cx, cy
                 for _ in range(b.radius):
-                    cell += dy * w + dx
+                    nx += dx
+                    ny += dy
+                    if not (0 <= nx < w and 0 <= ny < h):
+                        break
+                    cell = ny * w + nx
                     v = s.grid[cell]
                     if v == WALL:
                         break
@@ -510,7 +538,7 @@ class RtGame:
             s.flames[c] = self.cfg.flame_seconds
             s.flame_owners[c] = s.flame_owners.get(c, set()) | new_owners.get(c, set())
         for it in list(s.items):
-            if it.protect <= TIME_EPS and it.y * w + it.x in new_flames:
+            if it.spawn_step != s.steps and it.protect <= TIME_EPS and it.y * w + it.x in new_flames:
                 s.items.remove(it)
                 self.events.append({"type": "item_burn", "x": it.x, "y": it.y, "item": it.id, "kind": it.kind})
         for c in sorted(boxes):
@@ -519,7 +547,8 @@ class RtGame:
             self.events.append({"type": "box", "x": x, "y": y, "owners": sorted(new_owners.get(c, set()))})
             kind = roll_powerup(self.rng, self.cfg)
             if kind is not None:
-                item = RtItem(s.next_item_id, kind, x, y, protect=self.cfg.flame_seconds + 0.05)
+                # Ochrona dotyczy wyłącznie fali wybuchu z tego kroku (spawn_step); każda późniejsza eksplozja ją spali.
+                item = RtItem(s.next_item_id, kind, x, y, protect=0.0, spawn_step=s.steps)
                 s.next_item_id += 1
                 s.items.append(item)
                 self.events.append({"type": "item_spawn", "x": x, "y": y, "item": item.id, "kind": kind})

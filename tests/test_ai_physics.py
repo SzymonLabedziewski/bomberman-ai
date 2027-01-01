@@ -5,7 +5,7 @@ from bomberman.ai.registry import BOT_NAMES, make_bot
 from bomberman.engine import Action, Bomb, from_layout, step
 from bomberman.engine.state import Obstacle
 from tests.conftest import OPEN_9, put
-from tests.test_bots import FAST_PARAMS, StayBot, play
+from tests.test_bots import FAST_PARAMS, StayBot, make_test_pure_ai_params, play
 
 
 def test_kick_threat_extends_danger_along_kick_line(phys_cfg):
@@ -43,9 +43,10 @@ def test_prediction_ignores_obstacle_shield(phys_cfg):
 
 
 @pytest.mark.parametrize("name", BOT_NAMES)
-def test_bots_return_legal_actions_with_physics(phys_cfg, name):
+def test_bots_return_legal_actions_with_physics(phys_cfg, name, tmp_path):
+    params = make_test_pure_ai_params(tmp_path) if name == "pure_ai" else FAST_PARAMS.get(name, {})
     for seed in range(2):
-        bot = make_bot(name, phys_cfg, seed, **FAST_PARAMS.get(name, {}))
+        bot = make_bot(name, phys_cfg, seed, **params)
         play(phys_cfg, bot, make_bot("randomsafe", phys_cfg, seed + 100), seed, max_ticks=60)
 
 

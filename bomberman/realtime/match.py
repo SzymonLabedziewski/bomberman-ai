@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +148,11 @@ class RealtimeMatch:
         await self.send(snapshot(game, [], labels))
 
         bots = await asyncio.to_thread(make_bots, self.names, cfg.game, seed)
+        n_bot_drivers = sum(1 for b in bots if b is not None and getattr(b, "name", "") != "pure_ai")
+        match_pool = (
+            ThreadPoolExecutor(max_workers=n_bot_drivers, thread_name_prefix="rt-match-bot")
+            if n_bot_drivers > 0 else None
+        )
         drivers: list[BotDriver | RtPureAiDriver | None] = []
         for pid, b in enumerate(bots):
             if b is None:
@@ -154,7 +160,7 @@ class RealtimeMatch:
             elif getattr(b, "name", "") == "pure_ai":
                 drivers.append(RtPureAiDriver(pid, policy=getattr(b, "policy", None)))
             else:
-                drivers.append(BotDriver(b, pid, game, seek_items=cfg.powerups))
+                drivers.append(BotDriver(b, pid, game, seek_items=cfg.powerups, executor=match_pool))
         families = [FAMILIES.get(n, "") if n != "human" else "human" for n in self.names]
         enable_high_resolution_timer()
         await asyncio.sleep(0.4)
@@ -216,6 +222,11 @@ class RealtimeMatch:
         finally:
             if self._danger_task is not None:
                 self._danger_task.cancel()
+            for drv in drivers:
+                if isinstance(drv, BotDriver):
+                    drv.close(wait=False)
+            if match_pool is not None:
+                match_pool.shutdown(wait=False, cancel_futures=True)
 
         frames.append(state_dict(game, rec_events, labels))
         totals = []

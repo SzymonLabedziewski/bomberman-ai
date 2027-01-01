@@ -132,3 +132,13 @@ def test_analyze_writes_summary(tmp_path, cfg):
     assert {c["id"] for c in summary["charts"]} >= {"E1_matchups", "E1_E2_winrate"}
     assert (tmp_path / "plots" / "E1_matchups.png").exists()
     assert "Random" in (tmp_path / "tables.md").read_text(encoding="utf-8")
+
+
+def test_run_escape_blocks_compound_bomb_move_actions(cfg):
+    from bomberman.engine import Bomb
+    from bomberman.experiments.scenarios import run_escape
+
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s.bombs.append(Bomb(0, 1, 1.0, 3.0, 2, 2))
+    ok, _ticks = run_escape(s, ScriptBot(cfg, [Action.BOMB_RIGHT] * 5), cfg)
+    assert ok is False

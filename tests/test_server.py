@@ -211,3 +211,22 @@ def test_server_preview_n_players(tmp_path):
     msg = asyncio.run(_session(tmp_path, script))
     flat = "".join(msg["grid"])
     assert all(ch in flat for ch in "ABCD")
+
+
+def test_tournament_realtime_engine(tmp_path):
+    async def script(ws):
+        await _recv(ws, "hello")
+        await ws.send(json.dumps({
+            "type": "tournament", "p1": "randomsafe", "p2": "random",
+            "games": 2, "engine": "realtime", "match_seconds": 5.0,
+        }))
+        msg = None
+        while msg is None or msg["done"] < 2:
+            msg = await _recv(ws, "tournament_progress")
+        return msg
+
+    msg = asyncio.run(_session(tmp_path, script))
+    stats = msg["stats"]
+    assert stats["engine"] == "realtime"
+    assert stats["out_of_domain"] is False
+    assert sum(stats["wins"]) + stats["draws"] == 2

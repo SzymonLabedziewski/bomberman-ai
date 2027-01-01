@@ -122,7 +122,22 @@ class TestValidateCustomGrid:
         )
         state = from_layout(self._valid_7x7(), cfg=cfg, seed=7, populate_boxes=True)
         assert sum(1 for v in state.grid if v == BOX) > 0
-        assert len(state.obstacles) == 2
+        # Na 7x7 pojedynczy tor przeszkody leży w środkowym wierszu 3 (nie na wierszach startowych 1 i 5)
+        assert len(state.obstacles) == 1
+        assert state.obstacles[0].y == 3.0
+        # Symetria 180° skrzyń dla symetrycznych ścian
+        w, h = state.width, state.height
+        for y in range(h):
+            for x in range(w):
+                assert state.grid[y * w + x] == state.grid[(h - 1 - y) * w + (w - 1 - x)]
+
+    def test_duplicate_player_mark_rejected(self):
+        grid = self._valid_7x7()
+        grid[3] = "#.A...#"
+        err = validate_custom_grid(grid, 7, 7)
+        assert err is not None and "Zduplikowany" in err
+        with pytest.raises(ValueError, match="Zduplikowany"):
+            from_layout(grid)
 
     def test_wrong_height(self):
         err = validate_custom_grid(self._valid_7x7()[:5], 7, 7)

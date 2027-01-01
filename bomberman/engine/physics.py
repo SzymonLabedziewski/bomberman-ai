@@ -117,9 +117,10 @@ def _blocker(state: GameState, cell: Cell, me: Body) -> tuple[str, object] | Non
     for o in state.obstacles:
         if cell in obstacle_cells(o, w):
             return ("obstacle", o)
-    for b in state.bombs:
-        if b is not me and _cell(b, w) == cell:
-            return ("body", b)
+    if isinstance(me, Bomb):
+        for b in state.bombs:
+            if b is not me and _cell(b, w) == cell:
+                return ("body", b)
     return None
 
 
@@ -153,8 +154,6 @@ def _collide(state: GameState, body: Body, axis: int, v1: float, hit: tuple, cfg
     ph = cfg.physics
     if kind == "static":
         _set_axis(body, axis, -_wall_restitution(body, cfg) * v1)
-    elif kind == "anchor":
-        _set_axis(body, axis, 0.0)
     elif kind == "obstacle":
         u = _along(other, axis)
         if (v1 - u) * s <= EPS:
@@ -341,17 +340,18 @@ def slide_cells(start: Cell, knock: tuple[int, int, float], cfg: GameConfig, inf
     """Pola, na których będzie gracz w kolejnych tickach po odrzucie z pola `start` (po jednym na tick).
 
     Przybliżenie silnika na nieruchomym otoczeniu z `info`: gracz zatrzymuje się na pierwszej
-    przeszkodzie (ściana, skrzynia, bomba lub ruchoma przeszkoda).
+    przeszkodzie (ściana, skrzynia lub ruchoma przeszkoda; nie zderza się z bombami).
     """
     dx, dy, impulse = knock
     mu = cfg.physics.friction
     speed = impulse / cfg.physics.mass_player
     step = dy * w + dx
     sx, sy = start % w, start // w
+    obs = getattr(info, "obstacles", info.occupied)
 
     def blocked(k: int) -> bool:
         cell = start + k * step
-        return info.grid[cell] != EMPTY or cell in info.occupied
+        return info.grid[cell] != EMPTY or cell in obs
 
     limit = 1
     while not blocked(limit):

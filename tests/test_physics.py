@@ -112,21 +112,34 @@ def test_equal_masses_exchange_velocity_like_newtons_cradle(phys_cfg):
     assert kinetic(state, cfg) == pytest.approx(e0)
 
 
-def test_sliding_player_hits_bomb_with_momentum_and_energy_conserved(phys_cfg):
+def test_sliding_player_passes_through_bomb_without_collision(phys_cfg):
+    """Gracz w ślizgu po odrzucie nie zderza się z bombą ani nie przekazuje jej pędu (docs/zasady.md §6.4)."""
     cfg = no_friction(phys_cfg)
     state = from_layout(put(OPEN_9, A=(1, 1)))
-    state.players[0].vx = 1.2
-    state.bombs.append(bomb(0, 3, 1))
-    ph = cfg.physics
-    p0 = ph.mass_player * 1.2
-    e0 = kinetic(state, cfg)
-    physics.update(state, cfg, None)
+    state.players[0].vx = 1.5
+    state.bombs.append(bomb(0, 2, 1))
+    events = []
+    physics.update(state, cfg, events)
     player, b = state.players[0], state.bombs[0]
-    assert player.vx == pytest.approx(1.2 / 3)
-    assert b.vx == pytest.approx(1.2 * 4 / 3)
-    assert ph.mass_player * player.vx + ph.mass_bomb * b.vx == pytest.approx(p0)
-    assert kinetic(state, cfg) == pytest.approx(e0)
-    assert b.moved
+    assert player.x == pytest.approx(2.5)
+    assert player.vx == pytest.approx(1.5)
+    assert (b.x, b.vx, b.moved) == (2.0, 0.0, False)
+    assert not any(e["type"] == "collision" for e in events)
+
+
+def test_predicted_slide_ignores_bomb_on_path(phys_cfg):
+    rows = ["#" * 13, "#" + "." * 11 + "#", "#" * 13]
+    state = from_layout(put(rows, A=(4, 1)))
+    state.bombs += [Bomb(0, 1, 1.0, 1.0, 1, 2), bomb(1, 5, 1, timer=99)]
+    step(state, STAY2, phys_cfg)
+    start = state.player_cell(0)
+    knocks = {c: (dx, dy, j) for c, dx, dy, j in physics.knock_targets(state, phys_cfg, [(1, 1, 2, [(1, 0)])])}
+    predicted = physics.slide_cells(start, knocks[start], phys_cfg, _snapshot(state, {}), state.width)
+    actual = []
+    while state.players[0].stunned:
+        step(state, STAY2, phys_cfg)
+        actual.append(state.player_cell(0))
+    assert predicted == actual
 
 
 def test_standing_player_stops_bomb(phys_cfg):

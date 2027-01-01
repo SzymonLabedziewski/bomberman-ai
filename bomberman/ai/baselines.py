@@ -32,6 +32,8 @@ class RandomSafeBot(BaseBot):
     def __init__(self, cfg: GameConfig, seed: int = 0) -> None:
         super().__init__(cfg, seed)
         self.bomb_probability = 0.12
+        self._decided_throw_bomb_id: int | None = None
+        self._decided_throw_result: bool = False
 
     @staticmethod
     def _blast_cells(state: GameState, x: int, y: int, radius: int) -> set[int]:
@@ -53,18 +55,36 @@ class RandomSafeBot(BaseBot):
 
     def _danger_cells(self, state: GameState) -> set[int]:
         danger = set(state.flames)
+        w, h = state.width, state.height
         for bomb in state.bombs:
             x, y = int(bomb.x + 0.5), int(bomb.y + 0.5)
             danger.update(self._blast_cells(state, x, y, bomb.radius))
+            if bomb.vx or bomb.vy:
+                dx = (1 if bomb.vx > 0 else -1) if abs(bomb.vx) >= abs(bomb.vy) else 0
+                dy = (1 if bomb.vy > 0 else -1) if abs(bomb.vy) > abs(bomb.vx) else 0
+                nx, ny = x, y
+                for _ in range(3):
+                    nx += dx
+                    ny += dy
+                    if not (0 <= nx < w and 0 <= ny < h) or state.grid[ny * w + nx] in (WALL, BOX):
+                        break
+                    danger.update(self._blast_cells(state, nx, ny, bomb.radius))
         return danger
 
-    def _can_drop_bomb(self, state: GameState, legal: list[Action]) -> bool:
-        # Bot nie planuje łańcuchów: nie dokłada bomby, gdy na planszy jest już inna.
-        return (
-            not state.bombs
-            and Action.BOMB in legal
-            and any(action in legal for action in MOVES)
-        )
+    def _can_drop_bomb(self, state: GameState, me: int, legal: list[Action]) -> bool:
+        # Bot nie planuje łańcuchów: sprawdza brak innych bomb wyłącznie w krzyżu rażenia nowej bomby.
+        if Action.BOMB not in legal or not any(action in legal for action in MOVES):
+            return False
+        w = state.width
+        here = state.player_cell(me)
+        hx, hy = here % w, here // w
+        rad = state.players[me].effective_bomb_radius(self.cfg)
+        my_blast = self._blast_cells(state, hx, hy, rad)
+        for bomb in state.bombs:
+            bc = int(bomb.y + 0.5) * w + int(bomb.x + 0.5)
+            if bc in my_blast:
+                return False
+        return True
 
     def _away_moves(self, state: GameState, here: int, legal: list[Action]) -> list[Action]:
         """Gdy wszystkie sąsiednie pola są w krzyżu bomby, wybiera ruchy oddalające od źródła zagrożenia."""
@@ -91,8 +111,20 @@ class RandomSafeBot(BaseBot):
         return [action for dist, action in scored if dist == best_dist]
 
     def decide_throw(self, game: object, pid: int) -> bool:
-        """Losowo wykorzystuje dostępny rzut; nie ocenia celu ani trajektorii bomby."""
-        return self.rng.random() < 0.35
+        """Losowo wykorzystuje dostępny rzut raz na identyfikator bomby (nie 60 razy na sekundę)."""
+        state = getattr(game, "state", None)
+        bomb_id: int | None = None
+        if state is not None and hasattr(game, "_bomb_in_cell"):
+            cx, cy = state.players[pid].cell
+            bomb = game._bomb_in_cell(cx, cy)
+            if bomb is not None:
+                bomb_id = int(bomb.id)
+        if bomb_id is not None and bomb_id == self._decided_throw_bomb_id:
+            return self._decided_throw_result
+        result = self.rng.random() < 0.35
+        self._decided_throw_bomb_id = bomb_id
+        self._decided_throw_result = result
+        return result
 
     def act(self, state: GameState, me: int) -> Action:
         player = state.players[me]
@@ -118,7 +150,7 @@ class RandomSafeBot(BaseBot):
             escape_moves = safe_moves or self._away_moves(state, here, legal)
             action = self.rng.choice(escape_moves) if escape_moves else Action.STAY
             mode = "escape"
-        elif self._can_drop_bomb(state, legal) and self.rng.random() < self.bomb_probability:
+        elif self._can_drop_bomb(state, me, legal) and self.rng.random() < self.bomb_probability:
             action = Action.BOMB
             mode = "bomb"
         else:
