@@ -1,7 +1,7 @@
 {
-  "generated": "2026-11-05 21:44:30",
+  "generated": "2027-01-01 22:44:56",
   "mode": "realtime",
-  "out_dir": "/home/krzysztof/Desktop/BombermanAI./results/realtime/E_rt_combined",
+  "out_dir": "/home/szymon/Dokumenty/03_Studia_AGH/IS/Przedmioty/Sem08_AI_w_Grach/Bomberman_AI/results/realtime/E_rt_combined",
   "source_files": [
     "E_rt_diag_p2_t120s.csv",
     "E_rt_diag_p2_t120s_20261105_113106.csv",
@@ -1745,24 +1745,24 @@
         {
           "name": "RandomSafe",
           "values": [
-            0.2302,
+            0.1796,
             0.2551,
-            0.1796
+            0.2302
           ]
         },
         {
           "name": "Planner",
           "values": [
-            0.9772,
             0.9932,
-            1.8269
+            1.8269,
+            0.9772
           ]
         },
         {
           "name": "MonteCarlo",
           "values": [
-            4.2289,
             3.9774,
+            4.2289,
             4.3359
           ]
         }
@@ -2591,21 +2591,21 @@
     "head_to_head_matrix": [
       {
         "bot": "RandomSafe",
-        "RandomSafe": NaN,
+        "RandomSafe": null,
         "Planner": 0.1843,
         "MonteCarlo": 0.341
       },
       {
         "bot": "Planner",
         "RandomSafe": 0.765,
-        "Planner": NaN,
+        "Planner": null,
         "MonteCarlo": 0.6725
       },
       {
         "bot": "MonteCarlo",
         "RandomSafe": 0.6117,
         "Planner": 0.2832,
-        "MonteCarlo": NaN
+        "MonteCarlo": null
       }
     ],
     "by_opponent_presence": [

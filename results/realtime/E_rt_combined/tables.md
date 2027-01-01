@@ -2,7 +2,7 @@
 
 Źródło CSV: `E_rt_diag_p2_t120s.csv, E_rt_diag_p2_t120s_20261105_113106.csv, E_rt_diag_p3_t120s.csv, E_rt_diag_p4_t120s.csv`.
 Łącznie gier: **129360**, wierszy graczy: **388080**.
-Wyniki zapisane w: `/home/krzysztof/Desktop/BombermanAI./results/realtime/E_rt_combined` (oddzielnie od klasycznego trybu).
+Wyniki zapisane w: `/home/szymon/Dokumenty/03_Studia_AGH/IS/Przedmioty/Sem08_AI_w_Grach/Bomberman_AI/results/realtime/E_rt_combined` (oddzielnie od klasycznego trybu).
 
 ## 1. Ogólny ranking botów (wszystkie rozgrywki łącznie)
 
