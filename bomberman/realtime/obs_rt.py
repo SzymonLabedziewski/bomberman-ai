@@ -69,6 +69,10 @@ def apply_action(game: RtGame, pid: int, action: int) -> None:
         game.set_dirs(pid, [])
 
 
+def _clip(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
 def _splat_bilinear(arr: np.ndarray, ch: int, x: float, y: float, val: float, additive: bool = False) -> None:
     ix0 = int(math.floor(x))
     iy0 = int(math.floor(y))
@@ -95,6 +99,9 @@ def extract_observation_v2(
     pid: int,
     target_h: int = CANONICAL_H,
     target_w: int = CANONICAL_W,
+    *,
+    out_sp: np.ndarray | None = None,
+    out_sc: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Zwraca surowy stan (spatial [25, 15, 15], scalars [93]) bez legalności akcji.
 
@@ -130,7 +137,11 @@ def extract_observation_v2(
     off_x = (target_w - w) // 2
     off_y = (target_h - h) // 2
 
-    spatial = np.zeros((OBS_SPATIAL_CH, target_h, target_w), dtype=np.float32)
+    if out_sp is None:
+        spatial = np.zeros((OBS_SPATIAL_CH, target_h, target_w), dtype=np.float32)
+    else:
+        spatial = out_sp
+        spatial.fill(0.0)
     spatial[0, :, :] = 1.0
 
     grid_arr = np.asarray(s.grid, dtype=np.int8).reshape(h, w)
@@ -138,9 +149,17 @@ def extract_observation_v2(
     spatial[1, off_y : off_y + h, off_x : off_x + w] = (grid_arr == BOX).astype(np.float32)
 
     if s.floor:
-        floor_arr = np.fromiter((ord(ch) for ch in s.floor), dtype=np.uint8, count=w * h).reshape(h, w)
-        spatial[21, off_y : off_y + h, off_x : off_x + w] = (floor_arr == ord("i")).astype(np.float32)
-        spatial[22, off_y : off_y + h, off_x : off_x + w] = (floor_arr == ord("s")).astype(np.float32)
+        floor_key = (w, h, "".join(s.floor))
+        cached = getattr(game, "_obs_floor_cache", None)
+        if cached is not None and cached[0] == floor_key:
+            ice_mask, sand_mask = cached[1], cached[2]
+        else:
+            floor_arr = np.frombuffer(floor_key[2].encode("ascii"), dtype=np.uint8).reshape(h, w)
+            ice_mask = (floor_arr == ord("i")).astype(np.float32)
+            sand_mask = (floor_arr == ord("s")).astype(np.float32)
+            game._obs_floor_cache = (floor_key, ice_mask, sand_mask)  # type: ignore[attr-defined]
+        spatial[21, off_y : off_y + h, off_x : off_x + w] = ice_mask
+        spatial[22, off_y : off_y + h, off_x : off_x + w] = sand_mask
 
     max_spd = max(1.0, float(cfg.max_speed))
     max_kick = max(1.0, float(cfg.kick_speed))
@@ -166,24 +185,24 @@ def extract_observation_v2(
             _splat_bilinear(spatial, 5, gx, gy, p.vy / max_spd, additive=True)
 
     for b in s.bombs:
-        urgency = float(np.clip(1.0 - b.fuse / FUSE_REF_S, 0.0, 1.0))
-        fuse_long = float(np.clip((b.fuse - FUSE_REF_S) / (FUSE_MAX_S - FUSE_REF_S), 0.0, 1.0))
-        rad_norm = float(np.clip(b.radius / max_rad, 0.0, 1.0))
+        urgency = _clip(1.0 - b.fuse / FUSE_REF_S, 0.0, 1.0)
+        fuse_long = _clip((b.fuse - FUSE_REF_S) / (FUSE_MAX_S - FUSE_REF_S), 0.0, 1.0)
+        rad_norm = _clip(b.radius / max_rad, 0.0, 1.0)
         if b.flight is not None:
             _, _, tx, ty, t_el, dur = b.flight
-            eta = float(np.clip(1.0 - (dur - t_el) / max(0.05, dur), 0.05, 1.0))
-            tix, tiy = int(round(off_x + tx)), int(round(off_y + ty))
+            eta = _clip(1.0 - (dur - t_el) / max(0.05, dur), 0.05, 1.0)
+            tix, tiy = int(math.floor(off_x + tx + 0.5)), int(math.floor(off_y + ty + 0.5))
             if 0 <= tiy < target_h and 0 <= tix < target_w:
                 spatial[13, tiy, tix] = max(spatial[13, tiy, tix], eta)
                 spatial[7, tiy, tix] = max(spatial[7, tiy, tix], urgency)
                 spatial[8, tiy, tix] = max(spatial[8, tiy, tix], rad_norm)
                 spatial[23, tiy, tix] = max(spatial[23, tiy, tix], fuse_long)
-            cix, ciy = int(round(off_x + b.x)), int(round(off_y + b.y))
+            cix, ciy = int(math.floor(off_x + b.x + 0.5)), int(math.floor(off_y + b.y + 0.5))
             if 0 <= ciy < target_h and 0 <= cix < target_w:
                 spatial[14, ciy, cix] = 1.0
             continue
 
-        ix, iy = int(round(off_x + b.x)), int(round(off_y + b.y))
+        ix, iy = int(math.floor(off_x + b.x + 0.5)), int(math.floor(off_y + b.y + 0.5))
         if 0 <= iy < target_h and 0 <= ix < target_w:
             spatial[6, iy, ix] = 1.0
             if urgency > spatial[7, iy, ix]:
@@ -197,14 +216,14 @@ def extract_observation_v2(
             if pid in b.ghosts:
                 spatial[10, iy, ix] = 1.0
             if b.vx != 0.0 or b.vy != 0.0:
-                spatial[11, iy, ix] = float(np.clip(b.vx / max_kick, -1.0, 1.0))
-                spatial[12, iy, ix] = float(np.clip(b.vy / max_kick, -1.0, 1.0))
+                spatial[11, iy, ix] = _clip(b.vx / max_kick, -1.0, 1.0)
+                spatial[12, iy, ix] = _clip(b.vy / max_kick, -1.0, 1.0)
 
     for cell_idx, rem in s.flames.items():
         fx = off_x + (cell_idx % w)
         fy = off_y + (cell_idx // w)
         if 0 <= fy < target_h and 0 <= fx < target_w:
-            spatial[15, fy, fx] = float(np.clip(rem / flame_max, 0.0, 1.0))
+            spatial[15, fy, fx] = _clip(rem / flame_max, 0.0, 1.0)
 
     for it in s.items:
         ch = _ITEM_CHANNEL.get(it.kind)
@@ -212,10 +231,14 @@ def extract_observation_v2(
             ix, iy = off_x + it.x, off_y + it.y
             if 0 <= iy < target_h and 0 <= ix < target_w:
                 spatial[ch, iy, ix] = 1.0
-                if getattr(it, "protect", 0.0) > 0.0:
+                if getattr(it, "protect", 0.0) > 0.0 or getattr(it, "spawn_step", -1) == s.steps:
                     spatial[24, iy, ix] = 1.0
 
-    scalars = np.zeros(OBS_SCALAR_DIM, dtype=np.float32)
+    if out_sc is None:
+        scalars = np.zeros(OBS_SCALAR_DIM, dtype=np.float32)
+    else:
+        scalars = out_sc
+        scalars.fill(0.0)
 
     if me_p is not None:
         st = me_p.stats
@@ -230,17 +253,17 @@ def extract_observation_v2(
         scalars[5] = me_p.bombs_used / max(1.0, float(st.max_bombs))
         # Historyczne sloty pozostają zerowe: legalność akcji nie jest podpowiadana sieci.
         scalars[6] = 0.0
-        scalars[7] = float(np.clip(me_p.throw_cd / throw_cd_max, 0.0, 1.0))
+        scalars[7] = _clip(me_p.throw_cd / throw_cd_max, 0.0, 1.0)
         scalars[8] = 0.0
-        scalars[9] = float(np.clip(me_p.vx / max_spd, -1.0, 1.0))
-        scalars[10] = float(np.clip(me_p.vy / max_spd, -1.0, 1.0))
+        scalars[9] = _clip(me_p.vx / max_spd, -1.0, 1.0)
+        scalars[10] = _clip(me_p.vy / max_spd, -1.0, 1.0)
         scalars[11] = float(me_p.face[0])
         scalars[12] = float(me_p.face[1])
-        scalars[13] = float(np.clip((me_p.x - cx) * 2.0, -1.0, 1.0))
-        scalars[14] = float(np.clip((me_p.y - cy) * 2.0, -1.0, 1.0))
+        scalars[13] = _clip((me_p.x - cx) * 2.0, -1.0, 1.0)
+        scalars[14] = _clip((me_p.y - cy) * 2.0, -1.0, 1.0)
         scalars[15] = float(held[0])
         scalars[16] = float(held[1])
-        scalars[17] = float(np.clip(1.0 - s.time / max(1.0, float(cfg.match_seconds)), 0.0, 1.0))
+        scalars[17] = _clip(1.0 - s.time / max(1.0, float(cfg.match_seconds)), 0.0, 1.0)
 
     me_x = me_p.x if me_p is not None else 0.0
     me_y = me_p.y if me_p is not None else 0.0
@@ -259,17 +282,16 @@ def extract_observation_v2(
         # Martwy gracz nie zajmuje pola ani nie jest przeszkodą. Nie przekazuj modelowi jego
         # ostatniej pozycji lub prędkości jako sygnału przestrzennego.
         if other.alive:
-            scalars[base + 6] = float(np.clip(other.vx / max_spd, -1.0, 1.0))
-            scalars[base + 7] = float(np.clip(other.vy / max_spd, -1.0, 1.0))
-            scalars[base + 8] = float(np.clip((other.x - me_x) / float(target_w), -1.0, 1.0))
-            scalars[base + 9] = float(np.clip((other.y - me_y) / float(target_h), -1.0, 1.0))
-        if other.alive:
+            scalars[base + 6] = _clip(other.vx / max_spd, -1.0, 1.0)
+            scalars[base + 7] = _clip(other.vy / max_spd, -1.0, 1.0)
+            scalars[base + 8] = _clip((other.x - me_x) / float(target_w), -1.0, 1.0)
+            scalars[base + 9] = _clip((other.y - me_y) / float(target_h), -1.0, 1.0)
             free = max(0, ost.max_bombs - other.bombs_used)
             scalars[OBS_SCALAR_V6 + OBS_SCALAR_RULES + slot] = free / max_bombs
             ext = OBS_SCALAR_V9 + slot * OBS_ENEMY_EXT_FEAT
             scalars[ext + 0] = float(other.face[0])
             scalars[ext + 1] = float(other.face[1])
-            scalars[ext + 2] = float(np.clip(other.throw_cd / throw_cd_max, 0.0, 1.0))
+            scalars[ext + 2] = _clip(other.throw_cd / throw_cd_max, 0.0, 1.0)
 
         role_base = OBS_SCALAR_BASE_DIM + slot * OBS_ENEMY_ID_KIND_FEAT
         scalars[role_base] = float(other.id) / 3.0
@@ -282,8 +304,8 @@ def extract_observation_v2(
             scalars[OBS_SCALAR_V6 + i] = 1.0 if kind in cfg.powerup_kinds else 0.0
     rules = OBS_SCALAR_V6 + len(POWERUP_KEYS)
     scalars[rules] = float(cfg.powerup_rate) if cfg.powerups and cfg.powerup_kinds else 0.0
-    scalars[rules + 1] = float(np.clip(cfg.fuse_seconds / FUSE_MAX_S, 0.0, 1.0))
-    scalars[rules + 2] = float(np.clip((float(cfg.match_seconds) - s.time) / MATCH_REF_S, 0.0, 1.0))
+    scalars[rules + 1] = _clip(cfg.fuse_seconds / FUSE_MAX_S, 0.0, 1.0)
+    scalars[rules + 2] = _clip((float(cfg.match_seconds) - s.time) / MATCH_REF_S, 0.0, 1.0)
     scalars[OBS_SCALAR_BOARD_W] = float(w) / CANONICAL_W
     scalars[OBS_SCALAR_BOARD_H] = float(h) / CANONICAL_H
     scalars[OBS_SCALAR_PLAYER_COUNT] = float(len(s.players)) / 4.0

@@ -144,8 +144,8 @@ def _eval_single_game(payload: tuple[int, int, str, str, str, int, bool, bool]) 
         "opponent": opp_name,
         "won": won,
         "active_win": won and (st.bombs_placed + st.kicks + st.throws) > 0,
-        # Na 3-4 osoby gra bywa nierozstrzygnięta już po śmierci bota: to jego porażka, nie remis
-        "draw": game.winner == -1 and st.placement == 1,
+        # Remis dotyczy wyłącznie gracza, który przeżył do limitu czasu (jednoczesny zgon to nie remis)
+        "draw": (not st.died) and game.winner == -1,
         "self_kill": bool(st.self_kill),
         "bombs": int(st.bombs_placed),
         "survival_s": float(st.survival_time_s),
@@ -169,7 +169,10 @@ def summarize_games(rows: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for o in opps:
         sub = [r for r in rows if r["opponent"] == o]
-        pts = [float(r["active_win"]) - 0.50 * r["self_kill"] - 0.25 * r["draw"] for r in sub]
+        pts = [
+            float(r["active_win"]) - (0.50 if r["self_kill"] else (0.25 if r["draw"] else 0.0))
+            for r in sub
+        ]
         mean = sum(pts) / len(pts)
         w = _OPP_WEIGHTS[o] / weight_sum
         score += w * mean
@@ -205,7 +208,7 @@ def summarize_games(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def run_heldout_eval(
     weights_path: str | Path,
-    games_per_opp: int = 32,
+    games_per_opp: int = 48,
     base_seed: int = 990_000,
     workers: int = 8,
     ref: str | Path | None = None,
@@ -214,6 +217,7 @@ def run_heldout_eval(
     *,
     allow_legacy: bool = False,
     allow_legacy_ref: bool = False,
+    executor: ProcessPoolExecutor | None = None,
 ) -> dict[str, Any]:
     """Ocena bota (wagi albo nazwa z `BOTS`) na mapach spoza treningu.
 
@@ -225,6 +229,12 @@ def run_heldout_eval(
         opponents = BOTS + (("ref",) if ref else ())
     if "ref" in opponents and not ref:
         raise ValueError("przeciwnik 'ref' wymaga podania wag odniesienia")
+    if games_per_opp > 0 and opponents:
+        max_seed = base_seed + (games_per_opp - 1) * 31 + max(_OPP_SEED[o] for o in opponents)
+        if base_seed < 10_000_000 and max_seed >= 10_000_000:
+            raise ValueError(f"Ziarna ewaluacji ({base_seed}..{max_seed}) kolidują z treningiem (>= 10_000_000).")
+        if base_seed < 1_000_000 and max_seed >= 1_000_000:
+            raise ValueError(f"Ziarna ewaluacji ({base_seed}..{max_seed}) kolidują z walidacją (>= 1_000_000).")
 
     subject_str = str(weights_path)
     subject_contract: dict[str, Any] | None = None
@@ -257,10 +267,17 @@ def run_heldout_eval(
     # Po jednym wątku BLAS na proces (dziedziczone przez spawn)
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ.setdefault(var, "1")
-    ctx = mp.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=max(1, min(workers, len(payloads))), mp_context=ctx) as pool:
-        futs = [pool.submit(_eval_single_game, p) for p in payloads]
+    max_w = max(1, min(workers, len(payloads))) if payloads else 1
+    if executor is not None:
+        futs = [executor.submit(_eval_single_game, p) for p in payloads]
         rows = [f.result() for f in as_completed(futs)]
+    elif max_w <= 1:
+        rows = [_eval_single_game(p) for p in payloads]
+    else:
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=max_w, mp_context=ctx) as pool:
+            futs = [pool.submit(_eval_single_game, p) for p in payloads]
+            rows = [f.result() for f in as_completed(futs)]
     summary = summarize_games(rows)
     summary["legacy_mode"] = bool(subject_contract["is_legacy"]) if subject_contract is not None else False
     summary["legacy_ref"] = ref_is_legacy
@@ -317,7 +334,7 @@ def main(argv: list[str] | None = None) -> None:
                    help=f"pliki .npz albo nazwy botów {BOTS}; wszystkie grają te same mecze")
     p.add_argument("--ref", default="", help="wagi odniesienia jako czwarty przeciwnik")
     p.add_argument("--duel", default="", help="zamiast pełnego testu: tylko 1v1 przeciwko tym wagom")
-    p.add_argument("--games", type=int, default=100, help="gry na przeciwnika")
+    p.add_argument("--games", type=int, default=96, help="gry na przeciwnika (wielokrotność 48 równoważy 2p/3p/4p)")
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--base-seed", type=int, default=5_000_000)
     p.add_argument("--out", default="", help="zapis pełnych wyników do pliku JSON")
@@ -326,7 +343,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--allow-legacy-ref", action="store_true",
                    help="zezwól na historyczne wagi wyłącznie dla przeciwnika odniesienia (--ref/--duel)")
     p.add_argument("--promote", action="store_true",
-                   help="wstaw pierwsze wagi do gry, jeśli są wyraźnie lepsze od obecnych")
+                   help="(wstrzymane do czasu pełnego benchmarku Pure AI; zwraca błąd)")
     args = p.parse_args(argv)
     if args.base_seed + args.games * 31 >= 10_000_000:
         p.error("ziarna od 10 mln należą do treningu; zmniejsz --base-seed albo --games")

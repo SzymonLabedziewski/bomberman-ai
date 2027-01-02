@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections import OrderedDict
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -16,71 +18,96 @@ _RECURRENT_NPZ_CACHE: OrderedDict[tuple[str, int], NumpyRecurrentPolicy] = Order
 _CACHE_LIMIT = 24
 
 
+_TLS = threading.local()
+_F32_ZERO = np.float32(0.0)
+_F32_ONE = np.float32(1.0)
+_F32_M30 = np.float32(-30.0)
+_F32_30 = np.float32(30.0)
+
+
 def _conv3x3_gemm(x: np.ndarray, w_mat: np.ndarray, b: np.ndarray) -> np.ndarray:
     c_in, h, w_in = x.shape
-    padded = np.pad(x, ((0, 0), (1, 1), (1, 1)), mode="constant")
-    win = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))
-    cols = win.transpose(0, 3, 4, 1, 2).reshape(c_in * 9, h * w_in)
-    return (w_mat @ cols + b[:, None]).reshape(w_mat.shape[0], h, w_in)
+    hw = h * w_in
+    bufs: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] | None = getattr(_TLS, "conv_bufs", None)
+    if bufs is None:
+        bufs = {}
+        _TLS.conv_bufs = bufs
+    key = (c_in, h, w_in)
+    pair = bufs.get(key)
+    if pair is None:
+        padded = np.zeros((c_in, h + 2, w_in + 2), dtype=np.float32)
+        cols = np.empty((c_in * 9, hw), dtype=np.float32)
+        bufs[key] = (padded, cols)
+    else:
+        padded, cols = pair
+    padded[:, 1 : h + 1, 1 : w_in + 1] = x
+    cols_3d = cols.reshape(c_in, 9, hw)
+    idx = 0
+    for dy in range(3):
+        for dx in range(3):
+            cols_3d[:, idx, :] = padded[:, dy : dy + h, dx : dx + w_in].reshape(c_in, hw)
+            idx += 1
+    out = w_mat @ cols
+    out += b[:, None]
+    return out.reshape(w_mat.shape[0], h, w_in)
 
 
 class NumpyRecurrentPolicy:
     """Czysta inferencja NumPy dla ActorCriticResNetGRU (<2 ms/decyzję, bez PyTorcha)."""
 
     def __init__(self, weights_path: str | Path | None = None, *, _data: Any = None, allow_legacy: bool = False) -> None:
-        if _data is not None:
-            data = _data
-        else:
-            if weights_path is None:
-                raise ValueError("weights_path lub _data jest wymagane")
-            data = np.load(weights_path)
-        if "meta_gru_dim" not in data:
-            raise ValueError(f"{weights_path}: to nie są wagi sieci ResNet+GRU")
-        self.n_blocks = int(data["meta_n_blocks"][0])
-        self.gru_dim = int(data["meta_gru_dim"][0])
-        self.num_actions = int(data["meta_num_actions"][0])
-        self.local_radius = int(data["meta_local_radius"][0]) if "meta_local_radius" in data else 0
-        self.local_w = data["local_fc.weight"].astype(np.float32) if self.local_radius > 0 else None
-        self.enemy_local_radius = int(data["meta_enemy_local_radius"][0]) if "meta_enemy_local_radius" in data else 0
-        self.enemy_local_w = data["enemy_local_fc.weight"].astype(np.float32) if self.enemy_local_radius > 0 else None
+        if _data is None and weights_path is None:
+            raise ValueError("weights_path lub _data jest wymagane")
+        cm = nullcontext(_data) if _data is not None else np.load(weights_path)
+        with cm as data:
+            if "meta_gru_dim" not in data:
+                raise ValueError(f"{weights_path}: to nie są wagi sieci ResNet+GRU")
+            self.n_blocks = int(data["meta_n_blocks"][0])
+            self.gru_dim = int(data["meta_gru_dim"][0])
+            self.num_actions = int(data["meta_num_actions"][0])
+            self.frame_skip = int(data["meta_frame_skip"][0]) if "meta_frame_skip" in data else 4
+            self.local_radius = int(data["meta_local_radius"][0]) if "meta_local_radius" in data else 0
+            self.local_w = data["local_fc.weight"].astype(np.float32) if self.local_radius > 0 else None
+            self.enemy_local_radius = int(data["meta_enemy_local_radius"][0]) if "meta_enemy_local_radius" in data else 0
+            self.enemy_local_w = data["enemy_local_fc.weight"].astype(np.float32) if self.enemy_local_radius > 0 else None
 
-        stem_w = data["stem.weight"].astype(np.float32)
-        self.stem_w = stem_w.reshape(stem_w.shape[0], -1)
-        self.in_channels = int(stem_w.shape[1])   # starsze wagi znają tylko początek obserwacji
-        self.stem_b = data["stem.bias"].astype(np.float32)
+            stem_w = data["stem.weight"].astype(np.float32)
+            self.stem_w = stem_w.reshape(stem_w.shape[0], -1)
+            self.in_channels = int(stem_w.shape[1])   # starsze wagi znają tylko początek obserwacji
+            self.stem_b = data["stem.bias"].astype(np.float32)
 
-        self.blocks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-        for i in range(self.n_blocks):
-            w1 = data[f"blocks.{i}.conv1.weight"].astype(np.float32)
-            b1 = data[f"blocks.{i}.conv1.bias"].astype(np.float32)
-            w2 = data[f"blocks.{i}.conv2.weight"].astype(np.float32)
-            b2 = data[f"blocks.{i}.conv2.bias"].astype(np.float32)
-            self.blocks.append((w1.reshape(w1.shape[0], -1), b1, w2.reshape(w2.shape[0], -1), b2))
+            self.blocks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            for i in range(self.n_blocks):
+                w1 = data[f"blocks.{i}.conv1.weight"].astype(np.float32)
+                b1 = data[f"blocks.{i}.conv1.bias"].astype(np.float32)
+                w2 = data[f"blocks.{i}.conv2.weight"].astype(np.float32)
+                b2 = data[f"blocks.{i}.conv2.bias"].astype(np.float32)
+                self.blocks.append((w1.reshape(w1.shape[0], -1), b1, w2.reshape(w2.shape[0], -1), b2))
 
-        comp_w = data["comp.weight"].astype(np.float32)
-        self.comp_w = comp_w[:, :, 0, 0]
-        self.comp_b = data["comp.bias"].astype(np.float32)
+            comp_w = data["comp.weight"].astype(np.float32)
+            self.comp_w = comp_w[:, :, 0, 0]
+            self.comp_b = data["comp.bias"].astype(np.float32)
 
-        self.spatial_fc_w = data["spatial_fc.weight"].astype(np.float32)
-        self.spatial_fc_b = data["spatial_fc.bias"].astype(np.float32)
-        self.scalar_fc_w = data["scalar_fc.weight"].astype(np.float32)
-        self.scalar_fc_b = data["scalar_fc.bias"].astype(np.float32)
-        self.in_scalars = int(self.scalar_fc_w.shape[1])
+            self.spatial_fc_w = data["spatial_fc.weight"].astype(np.float32)
+            self.spatial_fc_b = data["spatial_fc.bias"].astype(np.float32)
+            self.scalar_fc_w = data["scalar_fc.weight"].astype(np.float32)
+            self.scalar_fc_b = data["scalar_fc.bias"].astype(np.float32)
+            self.in_scalars = int(self.scalar_fc_w.shape[1])
 
-        self.gru_w_ih = data["gru.weight_ih"].astype(np.float32)
-        self.gru_b_ih = data["gru.bias_ih"].astype(np.float32)
-        self.gru_w_hh = data["gru.weight_hh"].astype(np.float32)
-        self.gru_b_hh = data["gru.bias_hh"].astype(np.float32)
+            self.gru_w_ih = data["gru.weight_ih"].astype(np.float32)
+            self.gru_b_ih = data["gru.bias_ih"].astype(np.float32)
+            self.gru_w_hh = data["gru.weight_hh"].astype(np.float32)
+            self.gru_b_hh = data["gru.bias_hh"].astype(np.float32)
 
-        self.actor_w = data["actor.weight"].astype(np.float32)
-        self.actor_b = data["actor.bias"].astype(np.float32)
+            self.actor_w = data["actor.weight"].astype(np.float32)
+            self.actor_b = data["actor.bias"].astype(np.float32)
 
-        self.obs_contract_version: int | None = (
-            int(data["meta_obs_contract_version"][0]) if "meta_obs_contract_version" in data else None
-        )
-        self.trained_with_mask: bool = (
-            bool(int(data["meta_trained_with_mask"][0])) if "meta_trained_with_mask" in data else True
-        )
+            self.obs_contract_version: int | None = (
+                int(data["meta_obs_contract_version"][0]) if "meta_obs_contract_version" in data else None
+            )
+            self.trained_with_mask: bool = (
+                bool(int(data["meta_trained_with_mask"][0])) if "meta_trained_with_mask" in data else True
+            )
         mismatch: list[str] = []
         if self.obs_contract_version != OBS_CONTRACT_VERSION:
             mismatch.append(f"wersja kontraktu={self.obs_contract_version!r} (oczekiwano {OBS_CONTRACT_VERSION})")
@@ -100,6 +127,7 @@ class NumpyRecurrentPolicy:
             "in_scalars": self.in_scalars,
             "num_actions": self.num_actions,
             "trained_with_mask": self.trained_with_mask,
+            "frame_skip": self.frame_skip,
             "is_legacy": self.is_legacy,
         }
         if self.is_legacy and not allow_legacy:
@@ -120,6 +148,10 @@ class NumpyRecurrentPolicy:
         for b_tuple in self.blocks:
             for arr in b_tuple:
                 arr.flags.writeable = False
+        self._ys_15 = np.arange(15, dtype=np.float32)[:, None]
+        self._xs_15 = np.arange(15, dtype=np.float32)[None, :]
+        self._ys_15.flags.writeable = False
+        self._xs_15.flags.writeable = False
 
     @classmethod
     def load(
@@ -162,48 +194,57 @@ class NumpyRecurrentPolicy:
         h: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
         spatial, scalars = spatial[: self.in_channels], scalars[: self.in_scalars]
-        z = np.maximum(_conv3x3_gemm(spatial, self.stem_w, self.stem_b), 0.0)
+        z = np.maximum(_conv3x3_gemm(spatial, self.stem_w, self.stem_b), _F32_ZERO)
         for w1, b1, w2, b2 in self.blocks:
-            res = np.maximum(_conv3x3_gemm(z, w1, b1), 0.0)
+            res = np.maximum(_conv3x3_gemm(z, w1, b1), _F32_ZERO)
             res = _conv3x3_gemm(res, w2, b2)
-            z = np.maximum(z + res, 0.0)
+            z = np.maximum(z + res, _F32_ZERO)
 
         c_hid, hh, ww = z.shape
-        comp = np.maximum(self.comp_w @ z.reshape(c_hid, hh * ww) + self.comp_b[:, None], 0.0)
+        comp = np.maximum(self.comp_w @ z.reshape(c_hid, hh * ww) + self.comp_b[:, None], _F32_ZERO)
         sp_in = self.spatial_fc_w @ comp.ravel() + self.spatial_fc_b
-        me_plane = spatial[2].astype(np.float32, copy=False)
-        mass = np.float32(np.sum(me_plane))
-        has_me = float(mass) > 1e-6
-        gy = gx = np.float32(0.0)
-        if has_me:
-            gy = np.float32(np.sum(me_plane * np.arange(hh, dtype=np.float32)[:, None]) / mass)
-            gx = np.float32(np.sum(me_plane * np.arange(ww, dtype=np.float32)[None, :]) / mass)
-        if self.local_w is not None and has_me:
-            r = self.local_radius
-            cy = max(0, min(hh - 1, int(math.floor(float(gy) + 0.5))))
-            cx = max(0, min(ww - 1, int(math.floor(float(gx) + 0.5))))
-            win = np.pad(z, ((0, 0), (r, r), (r, r)))[:, cy : cy + 2 * r + 1, cx : cx + 2 * r + 1]
-            sp_in = sp_in + self.local_w @ win.ravel()
-        if self.enemy_local_w is not None and has_me:
-            er = self.enemy_local_radius
-            z_pad = None
-            pooled_ewin = None
-            for slot in range(3):
-                base = 18 + slot * 10
-                if base + 9 >= scalars.shape[0] or scalars[base] <= 0.5:
-                    continue
-                if z_pad is None:
-                    z_pad = np.pad(z, ((0, 0), (er, er), (er, er)))
-                ey_f = np.float32(gy + np.float32(scalars[base + 9]) * np.float32(hh))
-                ex_f = np.float32(gx + np.float32(scalars[base + 8]) * np.float32(ww))
-                ey = max(0, min(hh - 1, int(math.floor(float(ey_f) + 0.5))))
-                ex = max(0, min(ww - 1, int(math.floor(float(ex_f) + 0.5))))
-                ewin = z_pad[:, ey : ey + 2 * er + 1, ex : ex + 2 * er + 1]
-                pooled_ewin = ewin if pooled_ewin is None else np.maximum(pooled_ewin, ewin)
-            if pooled_ewin is not None:
-                sp_in = sp_in + self.enemy_local_w @ pooled_ewin.ravel()
-        sp_f = np.maximum(sp_in, 0.0)
-        sc_f = np.maximum(self.scalar_fc_w @ scalars + self.scalar_fc_b, 0.0)
+        if self.local_w is not None or self.enemy_local_w is not None:
+            me_plane = spatial[2].astype(np.float32, copy=False)
+            mass = np.float32(np.sum(me_plane))
+            has_me = float(mass) > 1e-6
+            if has_me:
+                ys = self._ys_15 if hh == 15 else np.arange(hh, dtype=np.float32)[:, None]
+                xs = self._xs_15 if ww == 15 else np.arange(ww, dtype=np.float32)[None, :]
+                gy = np.float32(np.sum(me_plane * ys) / mass)
+                gx = np.float32(np.sum(me_plane * xs) / mass)
+                r_pad = max(
+                    self.local_radius if self.local_w is not None else 0,
+                    self.enemy_local_radius if self.enemy_local_w is not None else 0,
+                )
+                z_pad: np.ndarray | None = None
+                if self.local_w is not None:
+                    r = self.local_radius
+                    z_pad = np.pad(z, ((0, 0), (r_pad, r_pad), (r_pad, r_pad)))
+                    pad_off = r_pad - r
+                    cy = max(0, min(hh - 1, int(math.floor(float(gy) + 0.5))))
+                    cx = max(0, min(ww - 1, int(math.floor(float(gx) + 0.5))))
+                    win = z_pad[:, cy + pad_off : cy + pad_off + 2 * r + 1, cx + pad_off : cx + pad_off + 2 * r + 1]
+                    sp_in = sp_in + self.local_w @ win.ravel()
+                if self.enemy_local_w is not None:
+                    er = self.enemy_local_radius
+                    pad_off = r_pad - er
+                    pooled_ewin = None
+                    for slot in range(3):
+                        base = 18 + slot * 10
+                        if base + 9 >= scalars.shape[0] or scalars[base] <= 0.5:
+                            continue
+                        if z_pad is None:
+                            z_pad = np.pad(z, ((0, 0), (r_pad, r_pad), (r_pad, r_pad)))
+                        ey_f = np.float32(gy + np.float32(scalars[base + 9]) * np.float32(hh))
+                        ex_f = np.float32(gx + np.float32(scalars[base + 8]) * np.float32(ww))
+                        ey = max(0, min(hh - 1, int(math.floor(float(ey_f) + 0.5))))
+                        ex = max(0, min(ww - 1, int(math.floor(float(ex_f) + 0.5))))
+                        ewin = z_pad[:, ey + pad_off : ey + pad_off + 2 * er + 1, ex + pad_off : ex + pad_off + 2 * er + 1]
+                        pooled_ewin = ewin if pooled_ewin is None else np.maximum(pooled_ewin, ewin)
+                    if pooled_ewin is not None:
+                        sp_in = sp_in + self.enemy_local_w @ pooled_ewin.ravel()
+        sp_f = np.maximum(sp_in, _F32_ZERO)
+        sc_f = np.maximum(self.scalar_fc_w @ scalars + self.scalar_fc_b, _F32_ZERO)
         feat = np.concatenate([sp_f, sc_f])
 
         g_dim = self.gru_dim
@@ -211,10 +252,10 @@ class NumpyRecurrentPolicy:
         gh = self.gru_w_hh @ h + self.gru_b_hh
         i_r, i_z, i_n = gi[:g_dim], gi[g_dim : 2 * g_dim], gi[2 * g_dim :]
         h_r, h_z, h_n = gh[:g_dim], gh[g_dim : 2 * g_dim], gh[2 * g_dim :]
-        r = 1.0 / (1.0 + np.exp(-np.clip(i_r + h_r, -30.0, 30.0)))
-        zg = 1.0 / (1.0 + np.exp(-np.clip(i_z + h_z, -30.0, 30.0)))
+        r = _F32_ONE / (_F32_ONE + np.exp(-np.clip(i_r + h_r, _F32_M30, _F32_30)))
+        zg = _F32_ONE / (_F32_ONE + np.exp(-np.clip(i_z + h_z, _F32_M30, _F32_30)))
         n = np.tanh(i_n + r * h_n)
-        h_next = ((1.0 - zg) * n + zg * h).astype(np.float32)
+        h_next = ((_F32_ONE - zg) * n + zg * h).astype(np.float32, copy=False)
 
         logits = (self.actor_w @ h_next + self.actor_b).astype(np.float32)
         return logits, h_next

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import time
+import weakref
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -51,8 +54,14 @@ def load_pure_ai_policy(
         if not npz.exists() or npz.stat().st_mtime_ns < path.stat().st_mtime_ns:
             from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
             model, meta, _ = ActorCriticResNetGRU.load_checkpoint(path)
-            trained_with_mask = bool(model.config.get("trained_with_mask", "obs_contract_version" not in model.config))
-            model.export_numpy_weights(npz, trained_with_mask=trained_with_mask)
+            trained_with_mask = bool(model.config.get("trained_with_mask", model.config.get("obs_contract_version") is None))
+            tmp_npz = npz.with_name(f".{npz.stem}.{os.getpid()}.{uuid4().hex}.tmp.npz")
+            try:
+                model.export_numpy_weights(tmp_npz, trained_with_mask=trained_with_mask)
+                os.replace(tmp_npz, npz)
+            except Exception:
+                tmp_npz.unlink(missing_ok=True)
+                raise
         path = npz
     return NumpyRecurrentPolicy.load(path, allow_legacy=allow_legacy)
 
@@ -74,29 +83,38 @@ class PureAiBot(BaseBot):
         self.policy = model if model is not None else load_pure_ai_policy(weights_path, allow_legacy=allow_legacy)
         self._hidden: dict[int, np.ndarray] = {}
         self._last_tick: dict[int, int] = {}
-        self._last_state: dict[int, GameState] = {}
+        self._last_state_ref: dict[int, weakref.ref[GameState]] = {}
+        self._last_meta: dict[int, tuple[int, int, int]] = {}
 
     def reset_state(self, me: int | None = None) -> None:
         """Jawnie zeruje stan ukryty GRU dla wybranego gracza lub wszystkich slotów."""
         if me is None:
             self._hidden.clear()
             self._last_tick.clear()
-            self._last_state.clear()
+            self._last_state_ref.clear()
+            self._last_meta.clear()
         else:
             self._hidden.pop(me, None)
             self._last_tick.pop(me, None)
-            self._last_state.pop(me, None)
+            self._last_state_ref.pop(me, None)
+            self._last_meta.pop(me, None)
 
     def act(self, state: GameState, me: int) -> Action:
-        """Wyłącznie argmax sieci. Pamięć GRU zeruje się przy nowej instancji gry lub jawnym resecie."""
+        """Wyłącznie argmax sieci. Zachowuje pamięć GRU na kolejnych tickach (także dla kopii `state.clone()`)."""
         spatial, scalars = extract_observation_v2_discrete(state, me, self.cfg)
+        meta = (state.width, state.height, len(state.players))
+        last_tick = self._last_tick.get(me, -1)
+        last_ref = self._last_state_ref.get(me)
+        same_instance = last_ref is not None and last_ref() is state
         if (
             me not in self._hidden
-            or self._last_state.get(me) is not state
-            or state.tick < self._last_tick.get(me, 0)
+            or self._last_meta.get(me) != meta
+            or state.tick < last_tick
+            or (state.tick == last_tick and not same_instance)
         ):
             self._hidden[me] = self.policy.zero_hidden()
-        self._last_state[me] = state
+        self._last_state_ref[me] = weakref.ref(state)
+        self._last_meta[me] = meta
         self._last_tick[me] = state.tick
         idx, self._hidden[me], logits = self.policy.act(spatial, scalars, self._hidden[me])
         action = Action(idx)
@@ -123,12 +141,18 @@ class RtPureAiDriver:
         self,
         pid: int,
         policy: Any | None = None,
-        frame_skip: int = 4,             # jak w treningu: 15 decyzji na sekundę
+        frame_skip: int | None = None,   # domyślnie z metadanych polityki (4 = 15 decyzji/s)
         allow_legacy: bool = False,
     ) -> None:
+        if frame_skip is not None and (isinstance(frame_skip, bool) or not isinstance(frame_skip, int) or frame_skip < 1):
+            raise ValueError("frame_skip musi być dodatnią liczbą całkowitą.")
         self.pid = pid
         self.policy = policy if policy is not None else load_pure_ai_policy(allow_legacy=allow_legacy)
-        self.frame_skip = frame_skip
+        eff_skip = getattr(self.policy, "frame_skip", 4) if frame_skip is None else frame_skip
+        if isinstance(eff_skip, bool) or not isinstance(eff_skip, int) or eff_skip < 1:
+            raise ValueError("frame_skip musi być dodatnią liczbą całkowitą.")
+        self.frame_skip = eff_skip
+        self._phase = int(pid) % self.frame_skip
         self.step_counter = 0
         self._h: np.ndarray = self.policy.zero_hidden()
         self.traces: list[dict[str, Any]] = []
@@ -141,18 +165,22 @@ class RtPureAiDriver:
     def update(self, game: RtGame) -> None:
         p = game.state.players[self.pid] if self.pid < len(game.state.players) else None
         if not p or not p.alive:
+            if 0 <= self.pid < len(game.controls):
+                game.controls[self.pid].clear()
             return
 
-        if self.step_counter % self.frame_skip == 0:
+        if (self.step_counter - self._phase) % self.frame_skip == 0:
             t0 = time.perf_counter()
+            c0 = time.process_time()
             sp, sc = extract_observation_v2(game, self.pid)
             act_idx, self._h, logits = self.policy.act(sp, sc, self._h, deterministic=True)
             vals = {name: round(float(logits[i]), 3) for i, name in enumerate(ACTION_NAMES[: len(logits)])}
             wall_ms = (time.perf_counter() - t0) * 1000.0
+            cpu_ms = (time.process_time() - c0) * 1000.0
 
             apply_action(game, self.pid, act_idx)   # ta sama funkcja co w treningu
 
-            compute = {"ops": 1, "wall_ms": round(wall_ms, 4), "cpu_ms": round(wall_ms, 4), "rss_kb": round(rss_kb(), 1)}
+            compute = {"ops": 1, "wall_ms": round(wall_ms, 4), "cpu_ms": round(cpu_ms, 4), "rss_kb": round(rss_kb(), 1)}
             self.traces.append(compute)
             self.debug = {
                 "mode": "pure_ai",

@@ -2,7 +2,7 @@
 
 Polityka uczy się wyłącznie z przebiegu gier i wyniku meczu. Nie korzysta z demonstracji,
 etykiet nauczyciela, map zagrożeń ani plannerowych nagród. Walidacja działa na osobnych
-ziarnach, a publikacja modelu wymaga przejścia bramki wag.
+ziarnach; automatyczny awans produkcyjny jest wstrzymany do czasu pełnego benchmarku.
 """
 
 from __future__ import annotations
@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import multiprocessing as mp
 import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 for _env_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
     os.environ.setdefault(_env_var, "1")
@@ -28,7 +30,7 @@ from torch.distributions import Categorical
 
 from bomberman.config import PROJECT_ROOT
 from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
-from bomberman.realtime.obs_rt import CANONICAL_H, CANONICAL_W, NUM_ACTIONS, OBS_SCALAR_DIM, OBS_SPATIAL_CH
+from bomberman.realtime.obs_rt import CANONICAL_H, CANONICAL_W, NUM_ACTIONS, OBS_CONTRACT_VERSION, OBS_SCALAR_DIM, OBS_SPATIAL_CH
 from bomberman.realtime.rewards_rt import RewardConfig
 from bomberman.realtime.vec_env_rt import EnvContext, VecRealtimeEnv
 from bomberman.realtime.weights_gate import run_heldout_eval
@@ -73,8 +75,8 @@ class PPOConfig:
     enemy_local_radius: int = 0
     eval_every_steps: int = 500_000
     ckpt_every_steps: int = 250_000
-    eval_screen_games: int = 20
-    eval_confirm_games: int = 50
+    eval_screen_games: int = 48
+    eval_confirm_games: int = 96
     rollback_margin: float = 0.15
     seed: int = 42
     device: str = "auto"
@@ -83,6 +85,7 @@ class PPOConfig:
     league_prob: float = 0.60
     combat_drill_prob: float = 0.0
     eval_ref: str = ""
+    allow_legacy_ref: bool = False
     auto_promote: bool = False
     min_bombs: float = 0.0
 
@@ -126,6 +129,8 @@ class PPOConfig:
         for name in ("run_id", "resume", "eval_ref"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"{name} musi być tekstem.")
+        if not isinstance(self.allow_legacy_ref, bool):
+            raise ValueError("allow_legacy_ref musi być wartością logiczną.")
         if not isinstance(self.auto_promote, bool):
             raise ValueError("auto_promote musi być wartością logiczną.")
 
@@ -251,6 +256,10 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         got = (model.config["in_scalars"], model.config["in_channels"], model.num_actions)
         if got != wanted:
             raise ValueError(f"wymiary checkpointu {got} nie pasują do aktualnej obserwacji {wanted}")
+        if model.config.get("obs_contract_version") != OBS_CONTRACT_VERSION:
+            raise ValueError(f"wersja kontraktu checkpointu {model.config.get('obs_contract_version')!r} != {OBS_CONTRACT_VERSION}")
+        if bool(model.config.get("trained_with_mask", True)):
+            raise ValueError("nie można wznowić treningu bez maski z checkpointu trenowanego z maską")
         global_steps = int(meta.get("global_steps", 0))
         best_score = float(meta.get("best_score", -1.0))
         lr_scale = float(meta.get("lr_scale", 1.0))
@@ -262,12 +271,13 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         model = ActorCriticResNetGRU(n_blocks=cfg.n_blocks, gru_dim=cfg.gru_dim,
                                      local_radius=cfg.local_radius,
                                      enemy_local_radius=cfg.enemy_local_radius).to(device)
-        model.export_numpy_weights(league_dir / "ckpt_0000000000.npz")
+        model.export_numpy_weights(league_dir / "ckpt_0000000000.npz", frame_skip=cfg.frame_skip)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config.json").write_text(json.dumps({**asdict(cfg), "schedule_steps": schedule_steps}, indent=2),
                                          encoding="utf-8")
 
     on_gpu = device.type == "cuda"
+    use_bf16 = on_gpu and bool(torch.cuda.is_bf16_supported())
 
     def new_optimizer() -> torch.optim.AdamW:
         return torch.optim.AdamW(model.parameters(), lr=cfg.lr_start, eps=1e-5,
@@ -286,7 +296,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
     def save_latest(**extra: Any) -> None:
         save(run_dir / "latest.pt", **extra)
-        model.export_numpy_weights(run_dir / "latest.npz")
+        model.export_numpy_weights(run_dir / "latest.npz", frame_skip=cfg.frame_skip)
 
     reward_cfg = RewardConfig()
     env = VecRealtimeEnv(cfg.num_workers, cfg.envs_per_worker, cfg.mirror_per_worker, cfg.frame_skip,
@@ -305,11 +315,20 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         "start": torch.zeros((t_len, n), dtype=torch.bool, device=device),
     }
     buf_h = torch.zeros((n_chunks, n, model.gru_dim), device=device)
+    buf_start_cpu = np.zeros((t_len, n), dtype=np.bool_)
+    pin_sp = torch.empty((n, OBS_SPATIAL_CH, CANONICAL_H, CANONICAL_W), dtype=torch.float32, pin_memory=True) if on_gpu else None
+    pin_sc = torch.empty((n, OBS_SCALAR_DIM), dtype=torch.float32, pin_memory=True) if on_gpu else None
+    pin_rew = torch.empty((n,), dtype=torch.float32, pin_memory=True) if on_gpu else None
+    pin_done = torch.empty((n,), dtype=torch.bool, pin_memory=True) if on_gpu else None
     recent: deque[dict[str, Any]] = deque(maxlen=400)
     h = model.initial_state(n, device=device)
     done = torch.zeros(n, dtype=torch.bool, device=device)
-    next_ckpt = global_steps + cfg.ckpt_every_steps
-    next_eval = global_steps + cfg.eval_every_steps
+    done_cpu = np.zeros(n, dtype=np.bool_)
+    sp: torch.Tensor | None = None
+    sc: torch.Tensor | None = None
+    next_ckpt = ((global_steps // cfg.ckpt_every_steps) + 1) * cfg.ckpt_every_steps
+    next_eval = ((global_steps // cfg.eval_every_steps) + 1) * cfg.eval_every_steps
+    last_eval_step = -1
     bad_evals = high_kl = passive_logs = update = 0
     start_steps = global_steps
     t_start = time.perf_counter()
@@ -322,33 +341,45 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                           league_prob=cfg.league_prob, combat_drill_prob=cfg.combat_drill_prob)
 
     def obs_to_device() -> tuple[torch.Tensor, torch.Tensor]:
-        out = tuple(torch.from_numpy(env.views[key]) for key in ("sp", "sc"))
-        return tuple(item.to(device) if device.type != "cpu" else item.clone() for item in out)  # type: ignore[return-value]
+        if on_gpu:
+            assert pin_sp is not None and pin_sc is not None
+            pin_sp.copy_(torch.from_numpy(env.views["sp"]))
+            pin_sc.copy_(torch.from_numpy(env.views["sc"]))
+            return pin_sp.to(device, non_blocking=True), pin_sc.to(device, non_blocking=True)
+        return torch.from_numpy(env.views["sp"]).clone(), torch.from_numpy(env.views["sc"]).clone()
 
     def run_eval(cand: Path, games: int, **kwargs: Any) -> dict[str, Any]:
         result = run_heldout_eval(cand, games_per_opp=games, workers=min(16, cfg.num_workers),
-                                  ref=eval_ref_path, allow_legacy_ref=eval_ref_path is not None, **kwargs)
+                                  ref=eval_ref_path, allow_legacy_ref=cfg.allow_legacy_ref, **kwargs)
         return {key: value for key, value in result.items() if key != "slices"}
 
     def evaluate() -> None:
         nonlocal best_score, bad_evals, lr_scale, eval_idx, optimizer, eval_seconds
+        nonlocal h, done, sp, sc, last_eval_step
         t0 = time.perf_counter()
+        last_eval_step = global_steps
         candidate = run_dir / "candidate.npz"
-        model.export_numpy_weights(candidate)
+        model.export_numpy_weights(candidate, frame_skip=cfg.frame_skip)
         screen_seed = VAL_SCREEN_BASE_SEED + (eval_idx % VAL_SCREEN_SEED_SLOTS) * VAL_SCREEN_SEED_STRIDE
         eval_idx += 1
-        screen = run_eval(candidate, cfg.eval_screen_games, base_seed=screen_seed)
-        print(f"  [WALIDACJA N={screen['total_games']} seed={screen_seed}] {json.dumps(screen)}", flush=True)
-        row: dict[str, Any] = {"step": global_steps, "eval_seed": screen_seed, "eval": screen}
-        if screen["val_score"] > best_score - 0.02:
-            confirm = run_eval(candidate, cfg.eval_confirm_games, base_seed=VAL_CONFIRM_BASE_SEED)
-            print(f"  [POTWIERDZENIE N={confirm['total_games']} seed={VAL_CONFIRM_BASE_SEED}] {json.dumps(confirm)}", flush=True)
-            row["confirm"] = confirm
-            if confirm["val_score"] > best_score:
-                best_score = float(confirm["val_score"])
-                save(run_dir / "best.pt", eval=confirm)
-                model.export_numpy_weights(run_dir / "best.npz")
-                print(f"  [REKORD] val_score={best_score:.4f}", flush=True)
+        eval_w = min(16, cfg.num_workers)
+        pool = ProcessPoolExecutor(max_workers=eval_w, mp_context=mp.get_context("spawn")) if (eval_w > 1 and cfg.eval_screen_games > 1) else None
+        try:
+            screen = run_eval(candidate, cfg.eval_screen_games, base_seed=screen_seed, executor=pool)
+            print(f"  [WALIDACJA N={screen['total_games']} seed={screen_seed}] {json.dumps(screen)}", flush=True)
+            row: dict[str, Any] = {"step": global_steps, "eval_seed": screen_seed, "eval": screen}
+            if screen["val_score"] > best_score - 0.02:
+                confirm = run_eval(candidate, cfg.eval_confirm_games, base_seed=VAL_CONFIRM_BASE_SEED, executor=pool)
+                print(f"  [POTWIERDZENIE N={confirm['total_games']} seed={VAL_CONFIRM_BASE_SEED}] {json.dumps(confirm)}", flush=True)
+                row["confirm"] = confirm
+                if confirm["val_score"] > best_score:
+                    best_score = float(confirm["val_score"])
+                    save(run_dir / "best.pt", eval=confirm)
+                    model.export_numpy_weights(run_dir / "best.npz", frame_skip=cfg.frame_skip)
+                    print(f"  [REKORD] val_score={best_score:.4f}", flush=True)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
         bad_evals = bad_evals + 1 if screen["val_score"] < best_score - cfg.rollback_margin else 0
         if bad_evals >= 3 and best_score > 0.10 and (run_dir / "best.pt").exists():
             best, _, best_opt = ActorCriticResNetGRU.load_checkpoint(run_dir / "best.pt", map_location=str(device))
@@ -361,7 +392,13 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             else:
                 optimizer = new_optimizer()
             bad_evals = 0
-            print("  [ROLLBACK] powrót do best.pt (zachowano stan AdamW), learning rate x0.7", flush=True)
+            env.set_context(env_context())
+            env.reset()
+            h = model.initial_state(n, device=device)
+            done = torch.zeros(n, dtype=torch.bool, device=device)
+            done_cpu.fill(False)
+            sp, sc = obs_to_device()
+            print("  [ROLLBACK] powrót do best.pt (reset GRU i środowisk, zachowano AdamW), lr x0.7", flush=True)
         with log_path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(row) + "\n")
         eval_seconds += time.perf_counter() - t0
@@ -379,72 +416,99 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             env.set_context(env_context())
 
             model.eval()
+            assert sp is not None and sc is not None
             for t in range(t_len):
                 if t % cfg.seq_len == 0:
                     buf_h[t // cfg.seq_len] = h
                 h = h * (~done).float().unsqueeze(-1)
                 buf["sp"][t], buf["sc"][t] = sp, sc
                 buf["start"][t] = done
-                act, logp, val, h = model.act_batch(sp, sc, h)
+                buf_start_cpu[t] = done_cpu
+                act, logp, val, h = model.act_batch(sp, sc, h, amp=use_bf16)
                 buf["act"][t], buf["logp"][t], buf["val"][t] = act, logp, val
                 for info in env.step(act.cpu().numpy()):
                     recent.append(info)
-                    ckpts = info.get("ckpts") or ([info["ckpt"]] if info.get("ckpt") else [])
-                    for ckpt_name in ckpts:
+                    updates_pfsp = info.get("pfsp_updates")
+                    if updates_pfsp is None:
+                        ckpts = list(dict.fromkeys(info.get("ckpts") or ([info["ckpt"]] if info.get("ckpt") else [])))
+                        fb = 0.0 if info.get("won") else (0.5 if info.get("draw") else 1.0)
+                        updates_pfsp = [(c, fb) for c in ckpts]
+                    for ckpt_name, loss_credit in updates_pfsp:
                         games, losses = pfsp.get(ckpt_name, (0.0, 0.0))
                         if games >= PFSP_MEMORY:
                             games, losses = games / 2.0, losses / 2.0
-                        pfsp[ckpt_name] = (games + 1.0, losses + 1.0 - info["won"])
-                buf["rew"][t] = torch.from_numpy(env.views["rew"]).to(device)
-                done = torch.from_numpy(env.views["done"].copy()).to(device)
+                        pfsp[ckpt_name] = (games + 1.0, losses + float(loss_credit))
+                np.copyto(done_cpu, env.views["done"])
+                if on_gpu:
+                    assert pin_rew is not None and pin_done is not None
+                    pin_rew.copy_(torch.from_numpy(env.views["rew"]))
+                    buf["rew"][t].copy_(pin_rew, non_blocking=True)
+                    pin_done.copy_(torch.from_numpy(done_cpu))
+                    done = pin_done.to(device, non_blocking=True)
+                else:
+                    buf["rew"][t] = torch.from_numpy(env.views["rew"])
+                    done = torch.from_numpy(done_cpu.copy())
                 sp, sc = obs_to_device()
             global_steps += t_len * n
             update += 1
 
             with torch.no_grad():
-                _, last_val, _ = model.forward_step(sp, sc, h * (~done).float().unsqueeze(-1))
+                _, last_val, _ = model.forward_step(sp, sc, h * (~done).float().unsqueeze(-1), amp=use_bf16)
             adv, ret = compute_gae(buf["rew"], buf["val"], buf["start"], last_val, done, cfg.gamma, cfg.gae_lambda)
-            data = {key: to_chunks(value, cfg.seq_len) for key, value in {**buf, "adv": adv, "ret": ret}.items()
-                    if key != "rew"}
+            adv_norm = (adv - adv.mean()) / (adv.std(unbiased=False) + 1e-8) if adv.numel() > 1 else adv
+            views_4d = {
+                key: value.view(n_chunks, cfg.seq_len, n, *value.shape[2:])
+                for key, value in {**buf, "adv": adv_norm, "ret": ret}.items() if key != "rew"
+            }
+            chunk_has_done = buf_start_cpu.reshape(n_chunks, cfg.seq_len, n).any(axis=1).reshape(n_chunks * n)
             h0 = buf_h.reshape(n_chunks * n, model.gru_dim)
             explained = 1.0 - float((ret - buf["val"]).var()) / max(1e-8, float(ret.var()))
 
             model.train()
             logs: dict[str, list[float]] = {key: [] for key in ("pg", "vf", "ent", "kl", "clip")}
+            max_epoch_kl = 0.0
             for _ in range(cfg.ppo_epochs):
-                perm = torch.randperm(n_chunks * n, device=device)
-                epoch_kl: list[float] = []
-                for i in range(0, perm.numel(), cfg.minibatch_chunks):
-                    ix = perm[i : i + cfg.minibatch_chunks]
-                    batch = {key: value[:, ix] for key, value in data.items()}
-                    logits, vals, _ = model.forward_sequence(batch["sp"], batch["sc"], batch["start"], h0[ix],
-                                                              amp=on_gpu)
+                perm_cpu = torch.randperm(n_chunks * n)
+                ep_sums = torch.zeros(5, device=device)
+                ep_finite = torch.tensor(True, device=device)
+                ep_batches = 0
+                for i in range(0, perm_cpu.numel(), cfg.minibatch_chunks):
+                    ix_cpu = perm_cpu[i : i + cfg.minibatch_chunks]
+                    has_dones = bool(chunk_has_done[ix_cpu.numpy()].any())
+                    c_ix, a_ix, ix_dev = (ix_cpu // n).to(device), (ix_cpu % n).to(device), ix_cpu.to(device)
+                    batch = {key: value[c_ix, :, a_ix].transpose(0, 1) for key, value in views_4d.items()}
+                    logits, vals, _ = model.forward_sequence(
+                        batch["sp"], batch["sc"], batch["start"], h0[ix_dev], amp=use_bf16, has_dones=has_dones
+                    )
                     dist = Categorical(logits=logits)
                     log_ratio = dist.log_prob(batch["act"]) - batch["logp"]
                     ratio = log_ratio.exp()
-                    advantage = (batch["adv"] - batch["adv"].mean()) / (batch["adv"].std() + 1e-8)
-                    pg = -torch.min(advantage * ratio,
-                                    advantage * ratio.clamp(1 - cfg.clip_eps, 1 + cfg.clip_eps)).mean()
+                    advantage = batch["adv"]
+                    pg = -torch.min(advantage * ratio, advantage * ratio.clamp(1 - cfg.clip_eps, 1 + cfg.clip_eps)).mean()
                     vf = F.smooth_l1_loss(vals, batch["ret"])
                     ent = dist.entropy().mean()
                     loss = pg + cfg.vf_coef * vf - ent_coef * ent
-                    if not torch.isfinite(loss):
+                    ep_finite = ep_finite & torch.isfinite(loss)
+                    if not on_gpu and not bool(ep_finite.item()):
                         raise FloatingPointError(f"NaN/Inf w funkcji straty (krok {global_steps})")
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     loss.backward()
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                     optimizer.step()
                     with torch.no_grad():
                         kl = ((ratio - 1.0) - log_ratio).mean()
                         clip = ((ratio - 1.0).abs() > cfg.clip_eps).float().mean()
-                        values = torch.stack((pg, vf, ent, kl, clip)).detach().tolist()
-                    for key, value in zip(logs, values):
-                        logs[key].append(float(value))
-                    epoch_kl.append(float(values[3]))
-                if epoch_kl and float(np.mean(epoch_kl)) > cfg.target_kl:
+                        ep_sums += torch.stack((pg, vf, ent, kl, clip)).detach()
+                    ep_batches += 1
+                if not bool(ep_finite.item()):
+                    raise FloatingPointError(f"NaN/Inf w funkcji straty (krok {global_steps})")
+                ep_means = (ep_sums / max(1, ep_batches)).cpu().tolist()
+                for key, value in zip(logs, ep_means):
+                    logs[key].append(float(value))
+                max_epoch_kl = max(max_epoch_kl, float(ep_means[3]))
+                if float(ep_means[3]) > cfg.target_kl:
                     break
-            mean_kl = float(np.mean(logs["kl"]))
-            high_kl = high_kl + 1 if mean_kl > 0.08 else 0
+            high_kl = high_kl + 1 if max_epoch_kl > 0.08 else 0
             if high_kl >= 3:
                 lr_scale *= 0.5
                 high_kl = 0
@@ -473,17 +537,20 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     raise PassivePlay(f"średnio {summary['bombs']:.1f} bomb na grę, próg {cfg.min_bombs}")
 
             if global_steps >= next_ckpt:
-                model.export_numpy_weights(league_dir / f"ckpt_{global_steps:010d}.npz")
+                model.export_numpy_weights(league_dir / f"ckpt_{global_steps:010d}.npz", frame_skip=cfg.frame_skip)
                 save_latest()
-                next_ckpt += cfg.ckpt_every_steps
+                while next_ckpt <= global_steps:
+                    next_ckpt += cfg.ckpt_every_steps
             if global_steps >= next_eval:
                 model.eval()
                 evaluate()
-                next_eval += cfg.eval_every_steps
+                while next_eval <= global_steps:
+                    next_eval += cfg.eval_every_steps
         model.eval()
         save_latest()
-        evaluate()
-        save_latest()
+        if last_eval_step != global_steps:
+            evaluate()
+            save_latest()
     except KeyboardInterrupt:
         status = "interrupted"
         save_latest()

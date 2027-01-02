@@ -151,6 +151,7 @@ class EnvSlot:
         self.seats: list[int] = []
         self.drivers: list[BotDriver] = []
         self.policies: dict[int, tuple[NumpyRecurrentPolicy, np.ndarray, bool]] = {}
+        self.policy_names: dict[int, str] = {}
         self.opp_kind = ""
         self.opp_ckpt = ""
         self.opp_ckpts: list[str] = []
@@ -180,6 +181,7 @@ class EnvSlot:
                 drv.close(wait=False)
         self.drivers = []
         self.policies = {}
+        self.policy_names = {}
         self.opp_ckpt = ""
         self.opp_ckpts = []
         if self.mirror:
@@ -200,9 +202,11 @@ class EnvSlot:
                 if league is not None:
                     policy, name = league
                     self.policies[pid] = (policy, policy.zero_hidden(), rng.random() < ARGMAX_OPPONENT_PROB)
+                    self.policy_names[pid] = name
                     game.state.players[pid].kind = _observed_opponent_kind(rng, "pure_ai")
                     self.opp_kind = "league"
-                    self.opp_ckpts.append(name)
+                    if name not in self.opp_ckpts:
+                        self.opp_ckpts.append(name)
                     if n_players == 2:
                         self.opp_ckpt = name
                     continue
@@ -251,15 +255,38 @@ class EnvSlot:
             me = self.seats[0]
             tracker = self.outcome_reward.trackers[me]
             won = game.winner == me
+            is_draw = game.winner == -1 and game.state.players[me].alive
+            pfsp_updates: list[tuple[str, float]] = []
+            if len(game.state.players) == 2:
+                if self.opp_ckpt:
+                    pfsp_updates.append((self.opp_ckpt, 0.0 if won else (0.5 if is_draw else 1.0)))
+            elif self.policy_names:
+                me_death = tracker.death_step
+                per_ckpt: dict[str, float] = {}
+                for opp_pid, ckpt_name in self.policy_names.items():
+                    opp_p = game.state.players[opp_pid]
+                    opp_death = self.outcome_reward.trackers[opp_pid].death_step
+                    if won:
+                        credit: float | None = 0.0
+                    elif is_draw:
+                        credit = 0.5 if opp_p.alive else 0.0
+                    else:
+                        outlived = opp_p.alive or (me_death is not None and (opp_death is None or opp_death > me_death))
+                        credit = 1.0 if (game.winner == opp_pid or outlived) else None
+                    if credit is not None:
+                        prev = per_ckpt.get(ckpt_name)
+                        per_ckpt[ckpt_name] = credit if prev is None else max(prev, credit)
+                pfsp_updates = list(per_ckpt.items())
             info = {
                 "kind": self.opp_kind,
                 "ckpt": self.opp_ckpt,
                 "ckpts": list(self.opp_ckpts),
+                "pfsp_updates": pfsp_updates,
                 "ret": self.ep_return,
                 "len": self.ep_len,
                 "won": int(won),
                 "active_win": int(won and (tracker.real_bombs + tracker.real_kicks + tracker.real_throws) > 0),
-                "draw": int(game.winner == -1),
+                "draw": int(is_draw),
                 "self_kill": int(tracker.self_killed),
                 "bombs": tracker.real_bombs,
                 "kicks_throws": tracker.real_kicks + tracker.real_throws,
@@ -282,9 +309,10 @@ def _worker_main(conn: Any, raws: dict[str, Any], n_total: int, first_row: int, 
         def write_obs(slot: EnvSlot, row: int) -> None:
             assert slot.game is not None
             for offset, seat in enumerate(slot.seats):
-                sp, sc = extract_observation_v2(slot.game, seat)
-                views["sp"][row + offset] = sp
-                views["sc"][row + offset] = sc
+                extract_observation_v2(
+                    slot.game, seat,
+                    out_sp=views["sp"][row + offset], out_sc=views["sc"][row + offset],
+                )
 
         while True:
             cmd, payload = conn.recv()

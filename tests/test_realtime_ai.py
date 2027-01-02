@@ -202,8 +202,6 @@ def test_benchmark_pure_ai_covers_all_modes_and_rotates_seats(tmp_path):
     assert any(m["powerups_enabled"] for m in res["matches"])
     boards = {tuple(m["board"]) for m in res["matches"]}
     assert len(boards) >= 4
-    assert any(not m["powerups_enabled"] for m in res["matches"])
-    assert any(m["powerups_enabled"] for m in res["matches"])
 
 
 def test_policy_cache_and_wrong_file(tmp_path, policy):
@@ -293,8 +291,8 @@ def test_legacy_weights_rejected_by_default_and_allowed_explicitly(tmp_path):
     with pytest.raises(ValueError, match="niezgodny historyczny format"):
         NumpyRecurrentPolicy.load(raw, allow_legacy=False)
 
-    # 2. Plik o pełnych wymiarach 25/92, ale oznaczony jako trenowany z maską
-    masked = tmp_path / "masked_25_92.npz"
+    # 2. Plik o pełnych wymiarach 25/93, ale oznaczony jako trenowany z maską
+    masked = tmp_path / "masked_25_93.npz"
     ActorCriticResNetGRU(n_blocks=1).export_numpy_weights(masked, trained_with_mask=True)
     with pytest.raises(ValueError, match="maską"):
         NumpyRecurrentPolicy.load(masked)

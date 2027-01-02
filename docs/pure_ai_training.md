@@ -12,7 +12,7 @@ Historyczne skalarne pozycje 6 i 8 pozostają zerowe. Nie ujawniają, czy BOMB a
 
 ## Trening
 
-Konfiguracja `configs/train_ppo_rt.json` wskazuje świeży bieg `scratch_v1_25m`, ma puste `resume` i wyłączone `auto_promote`. Bez `--resume` model powstaje z losowych wag. Trening używa self-play oraz losowanych sparingów z RandomSafe, Plannerem i Monte Carlo. Nie używa Random ani człowieka jako wymaganych przeciwników. Checkpointy Pure AI mogą być sparingpartnerami w lidze; model nie kopiuje ich akcji ani nie dostaje ich architektury.
+Konfiguracja `configs/train_ppo_rt.json` wskazuje świeży bieg `scratch_v1_25m`, ma puste `resume` i wyłączone `auto_promote`. Bez `--resume` model powstaje z losowych wag. Trening używa self-play oraz losowanych sparingów z RandomSafe, Plannerem i Monte Carlo. Nie używa Random ani człowieka jako wymaganych przeciwników. Checkpointy Pure AI mogą być sparingpartnerami w lidze; model nie kopiuje ich akcji ani nie dostaje ich architektury. W slotach nielustrzanych trening stosuje ponadto losowe maskowanie etykiety kategorii przeciwnika (*role dropout* do `human` lub `random`), aby zapobiec wejściom spoza rozkładu i wymusić reakcję na widoczne zachowanie.
 
 ```bash
 python -m bomberman train --config-json configs/train_ppo_rt.json
