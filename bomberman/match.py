@@ -25,8 +25,10 @@ def parse_player_names(msg: dict[str, Any], *, allow_human: bool = True) -> list
     from bomberman.ai.registry import BOT_NAMES
     from bomberman.engine.board import MAX_PLAYERS, MIN_PLAYERS
 
-    raw = msg.get("players")
-    if isinstance(raw, list) and raw:
+    if "players" in msg:
+        raw = msg["players"]
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("players musi być niepustą listą")
         names = [str(n) for n in raw]
     else:
         names = [str(msg.get("p1", "human")), str(msg.get("p2", "planner"))]
@@ -51,11 +53,12 @@ def make_bots(names: Sequence[str], cfg: GameConfig, seed: int) -> list[Bot | No
 
 
 def debug_payload(state: GameState, cfg: GameConfig, bots: Sequence[Bot | None],
-                  actions: Sequence[Action] | None = None) -> dict[str, Any]:
+                  actions: Sequence[Action] | None = None, *,
+                  include_danger: bool = True) -> dict[str, Any]:
     """Dane dla nakładek AI: mapa zagrożeń z `predict()` oraz plany, oceny i tryby botów."""
     w = state.width
     danger_map: dict[str, int] = {}
-    if state.bombs or state.flames:
+    if include_danger and (state.bombs or state.flames):
         timeline = predict(state, default_horizon(cfg), cfg)
         danger_map = {f"{c % w},{c // w}": t for c, t in sorted(danger_ticks(timeline).items())}
     payload: dict[str, Any] = {
@@ -83,6 +86,7 @@ def record_game(cfg: GameConfig, names: Sequence[str], seed: int) -> dict[str, A
     Klatka k zawiera stan po k tickach, zdarzenia, które do niego doprowadziły,
     oraz decyzje botów podjęte w tym stanie (`debug`).
     """
+    names = parse_player_names({"players": list(names)}, allow_human=False)
     bots = make_bots(names, cfg, seed)
     if any(b is None for b in bots):
         raise ValueError("powtórkę można nagrać tylko dla botów")

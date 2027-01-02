@@ -2,13 +2,24 @@
 
 import pytest
 
-from bomberman.config import GameConfig
+from bomberman.config import GameConfig, PhysicsConfig, load_config
 from bomberman.engine.board import from_layout, new_game, preview_grid, start_positions, validate_custom_grid
 from bomberman.engine.rules import legal_actions, step
 from bomberman.engine.state import BOX, Action
 
 
 class TestBombRadiusValidation:
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_bombs": 0},
+            {"max_ticks": 0},
+        ],
+    )
+    def test_invalid_game_limits_raise(self, kwargs):
+        with pytest.raises(ValueError):
+            GameConfig(**kwargs)
+
     def test_radius_ge_timer_raises(self):
         with pytest.raises(ValueError, match="bomb_radius"):
             GameConfig(bomb_radius=5, bomb_timer=5)
@@ -61,6 +72,36 @@ class TestBombRadiusValidation:
         assert cfg.bomb_radius == 5
         assert cfg.physics.knockback is True
         assert cfg.physics.knock_range > cfg.bomb_radius
+
+
+class TestPhysicsConfigValidation:
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"mass_bomb": 0.0},
+            {"mass_player": -1.0},
+            {"friction": -0.1},
+            {"obstacle_speed": 5.0},
+        ],
+    )
+    def test_invalid_physics_parameters_raise(self, kwargs):
+        with pytest.raises(ValueError):
+            PhysicsConfig(**kwargs)
+
+    def test_match_overrides_reject_physics_parameters(self):
+        with pytest.raises(ValueError, match="Nieznane flagi fizyki"):
+            load_config().with_match_overrides({"physics": {"mass_bomb": 0.0}})
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"enforce_safe_bomb_limit": False},
+            {"physics": {"enforce_safe_bomb_limit": False}},
+        ],
+    )
+    def test_match_overrides_cannot_disable_safe_bomb_limit(self, overrides):
+        with pytest.raises(ValueError):
+            load_config().with_match_overrides(overrides)
 
 
 class TestPreviewGrid:

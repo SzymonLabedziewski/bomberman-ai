@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 
@@ -84,6 +85,49 @@ class PPOConfig:
     eval_ref: str = ""
     auto_promote: bool = False
     min_bombs: float = 0.0
+
+    def __post_init__(self) -> None:
+        positive_ints = (
+            "total_steps", "num_workers", "envs_per_worker", "rollout_steps", "seq_len", "ppo_epochs",
+            "minibatch_chunks", "frame_skip", "n_blocks", "gru_dim", "eval_every_steps",
+            "ckpt_every_steps", "eval_screen_games", "eval_confirm_games",
+        )
+        for name in positive_ints:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} musi być dodatnią liczbą całkowitą.")
+        for name in ("schedule_steps", "mirror_per_worker", "local_radius", "enemy_local_radius"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} musi być nieujemną liczbą całkowitą.")
+        if self.rollout_steps % self.seq_len:
+            raise ValueError("rollout_steps musi być wielokrotnością seq_len.")
+
+        bounded = ("gamma", "gae_lambda", "league_prob", "combat_drill_prob")
+        for name in bounded:
+            value = getattr(self, name)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or not 0 <= value <= 1):
+                raise ValueError(f"{name} musi być skończoną liczbą z przedziału [0, 1].")
+        nonnegative = ("vf_coef", "ent_coef_start", "ent_coef_end", "rollback_margin", "min_bombs")
+        for name in nonnegative:
+            value = getattr(self, name)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0):
+                raise ValueError(f"{name} musi być skończoną liczbą nieujemną.")
+        positive = ("clip_eps", "target_kl", "lr_start", "lr_end", "max_grad_norm")
+        for name in positive:
+            value = getattr(self, name)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{name} musi być skończoną liczbą dodatnią.")
+        if self.device not in ("auto", "cpu", "cuda"):
+            raise ValueError("device musi być jednym z: auto, cpu, cuda.")
+        for name in ("run_id", "resume", "eval_ref"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"{name} musi być tekstem.")
+        if not isinstance(self.auto_promote, bool):
+            raise ValueError("auto_promote musi być wartością logiczną.")
 
 
 class PassivePlay(Exception):
@@ -164,8 +208,6 @@ def _append_ledger(entry: dict[str, Any]) -> None:
 
 
 def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
-    if cfg.rollout_steps % cfg.seq_len:
-        raise ValueError("rollout_steps musi być wielokrotnością seq_len")
     resume_path = _resolve_repo_path(cfg.resume) if cfg.resume else None
     if resume_path is not None and not resume_path.exists():
         raise FileNotFoundError(cfg.resume)

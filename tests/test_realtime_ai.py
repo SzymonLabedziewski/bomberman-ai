@@ -44,6 +44,30 @@ def test_starting_radius_follows_fire_up():
     assert RtGame(wide, seed=1).state.players[0].stats.radius == 2
 
 
+def test_ppo_checkpoint_load_uses_weights_only(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
+
+    path = tmp_path / "checkpoint.pt"
+    model = ActorCriticResNetGRU(n_blocks=1, gru_dim=16)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    model.save_checkpoint(path, optimizer=optimizer, meta={"pfsp": {"random": (0.25, 0.75)}})
+    real_load = torch.load
+    load_options = {}
+
+    def safe_load(*args, **kwargs):
+        load_options.update(kwargs)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", safe_load)
+    loaded_model, metadata, optimizer_state = ActorCriticResNetGRU.load_checkpoint(path)
+
+    assert load_options["weights_only"] is True
+    assert isinstance(loaded_model, ActorCriticResNetGRU)
+    assert metadata["pfsp"] == {"random": (0.25, 0.75)}
+    assert optimizer_state is not None and optimizer_state["param_groups"]
+
+
 def test_pure_ai_bot_and_driver(policy):
     """PureAiBot działa przez interfejs Bot, a RtPureAiDriver bezpośrednio w grze 60 Hz."""
     cfg = load_config()
@@ -241,6 +265,7 @@ def test_missing_weights_raise_instead_of_random_play(tmp_path, monkeypatch):
 def test_legacy_weights_rejected_by_default_and_allowed_explicitly(tmp_path):
     """Historyczne wagi (mniejszy wektor wejść lub trening z maską) wymagają jawnego allow_legacy=True."""
     pytest.importorskip("torch")
+    from bomberman.ai.registry import make_bot
     from bomberman.realtime.ai_driver import load_pure_ai_policy
     from bomberman.realtime.nn_ppo import ActorCriticResNetGRU
 
@@ -256,10 +281,14 @@ def test_legacy_weights_rejected_by_default_and_allowed_explicitly(tmp_path):
         NumpyRecurrentPolicy.load(raw)
     with pytest.raises(ValueError, match="niezgodny historyczny format"):
         load_pure_ai_policy(raw)
+    with pytest.raises(ValueError, match="niezgodny historyczny format"):
+        make_bot("pure_ai", load_config(), weights_path=raw)
 
     pol_legacy = load_pure_ai_policy(raw, allow_legacy=True)
     assert pol_legacy.is_legacy is True
     assert pol_legacy.contract_info["trained_with_mask"] is True
+    legacy_bot = make_bot("pure_ai", load_config(), weights_path=raw, allow_legacy=True)
+    assert legacy_bot.policy.is_legacy is True
     # Nawet po wpisaniu do cache, późniejsze wywołanie bez allow_legacy=True musi zostać odrzucone
     with pytest.raises(ValueError, match="niezgodny historyczny format"):
         NumpyRecurrentPolicy.load(raw, allow_legacy=False)

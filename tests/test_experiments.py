@@ -10,7 +10,9 @@ from bomberman.config import GameConfig
 from bomberman.engine import Action, from_layout
 from bomberman.experiments.analyze import analyze, wilson
 from bomberman.experiments.metrics import play_measured
-from bomberman.experiments.runner import MATCH_COLUMNS, _match_task, build_tasks
+from bomberman.experiments.runner import (
+    MATCH_COLUMNS, _match_task, _write_json_atomically, build_tasks, run_experiment,
+)
 from bomberman.experiments.scenarios import make_scenario
 from tests.conftest import OPEN_9, put
 
@@ -31,6 +33,28 @@ def test_wilson_interval():
     assert wilson(0, 0) == (0.0, 0.0, 0.0)
 
 
+def test_atomic_json_write_replaces_target_after_temp_file_is_ready(tmp_path, monkeypatch):
+    import bomberman.experiments.runner as runner
+
+    target = tmp_path / "meta.json"
+    target.write_text('{"status":"old"}', encoding="utf-8")
+    original_replace = runner.os.replace
+
+    def checked_replace(source, destination):
+        source_path = tmp_path / source
+        destination_path = tmp_path / destination
+        assert source_path.parent == destination_path.parent
+        assert json.loads(source_path.read_text(encoding="utf-8")) == {"status": "new"}
+        assert json.loads(destination_path.read_text(encoding="utf-8")) == {"status": "old"}
+        original_replace(source, destination)
+
+    monkeypatch.setattr(runner.os, "replace", checked_replace)
+    _write_json_atomically(target, {"status": "new"})
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {"status": "new"}
+    assert not (tmp_path / "meta.json.tmp").exists()
+
+
 def test_tasks_share_seeds_and_swap_sides():
     config = {"name": "T", "games": 4, "seed": 100, "round_robin": ["random", "randomsafe", "planner"],
               "games_for": {"Random vs Planner": 2}}
@@ -42,6 +66,29 @@ def test_tasks_share_seeds_and_swap_sides():
     first = by_pair["Random vs RandomSafe"]
     assert [t["seed"] for t in first] == [100, 101, 102, 103]
     assert first[0]["seats"][0]["name"] == "random" and first[1]["seats"][0]["name"] == "randomsafe"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"workers": -1},
+        {"scale": 0.0},
+        {"match_seconds": 0.0},
+    ],
+)
+def test_run_experiment_rejects_non_positive_parameters(tmp_path, overrides):
+    config_path = tmp_path / "mini.json"
+    config_path.write_text(json.dumps({
+        "name": "mini",
+        "games": 2,
+        "matchups": [{"p1": "random", "p2": "randomsafe"}],
+    }), encoding="utf-8")
+    output_dir = tmp_path / "results"
+
+    with pytest.raises(ValueError):
+        run_experiment(config_path, out_dir=output_dir, **overrides)
+
+    assert not output_dir.exists()
 
 
 def test_random_seeds_and_max_ticks_in_tasks():

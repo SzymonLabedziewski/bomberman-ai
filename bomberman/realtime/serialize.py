@@ -73,11 +73,21 @@ def snapshot(game: RtGame, events: list[Event], names: list[str] | None = None,
 
 
 def state_dict(game: RtGame, events: list[Event], names: list[str] | None = None,
-               debug: dict[str, Any] | None = None) -> dict[str, Any]:
+               debug: dict[str, Any] | None = None, *, grid: list[str] | None = None,
+               floor: list[str] | None = None) -> dict[str, Any]:
     """Pełny stan (z planszą i podłożem), np. do powtórek."""
     out = snapshot(game, events, names, debug)
     out["type"] = "state"
     s = game.state
-    out.update({"width": s.width, "height": s.height, "grid": grid_rows(game),
-                "floor": floor_rows(s.floor, s.width), "debug": debug or {}})
+    out.update({"width": s.width, "height": s.height,
+                "grid": grid if grid is not None else grid_rows(game),
+                "floor": floor if floor is not None else floor_rows(s.floor, s.width),
+                "debug": debug or {}})
     return out
+
+
+def update_replay_grid(game: RtGame, events: list[Event], grid: list[str]) -> list[str]:
+    """Rebuild the replay grid only when a box was destroyed."""
+    if any(event["type"] == "box" for event in events):
+        return grid_rows(game)
+    return grid

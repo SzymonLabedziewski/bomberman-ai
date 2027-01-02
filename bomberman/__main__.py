@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
 
 from bomberman.ai.registry import BOT_NAMES
-from bomberman.config import PROJECT_ROOT, load_config
+from bomberman.config import PROJECT_ROOT, GameConfig, load_config
 
 DEMO_REPLAYS = [
     ("planner", "montecarlo", 3, True),
@@ -20,12 +21,28 @@ DEMO_REPLAYS = [
 
 
 def _physics_flags(args: argparse.Namespace) -> dict[str, bool]:
-    no_obs = getattr(args, "no_obstacles", False)
+    if getattr(args, "physics", False):
+        return {"kick": True, "knockback": True, "moving_obstacles": True}
     return {
-        "kick": bool(args.physics or getattr(args, "kick", False)),
-        "knockback": bool(args.physics or getattr(args, "knockback", False)),
-        "moving_obstacles": bool((args.physics or getattr(args, "obstacles", False)) and not no_obs),
+        key: True
+        for key, arg in (("kick", "kick"), ("knockback", "knockback"), ("moving_obstacles", "obstacles"))
+        if getattr(args, arg, False)
     }
+
+
+def _load_play_config(args: argparse.Namespace) -> GameConfig:
+    cfg = load_config(args.config)
+    physics = _physics_flags(args)
+    return cfg.with_physics(physics) if physics else cfg
+
+
+def _play_replay_path(args: argparse.Namespace, cfg: GameConfig, names: list[str]) -> Path:
+    if args.save_replay:
+        return Path(args.save_replay)
+    return (
+        PROJECT_ROOT / "results" / "replays" / f"{names[0]}_vs_{names[1]}_seed{args.seed}"
+        f"{'_fizyka' if cfg.physics.enabled else ''}.json"
+    )
 
 
 def cmd_play(args: argparse.Namespace) -> None:
@@ -35,16 +52,18 @@ def cmd_play(args: argparse.Namespace) -> None:
     from bomberman.engine.rules import step
     from bomberman.engine.serialize import save_replay, state_to_dict
     from bomberman.experiments.metrics import play_measured
-    from bomberman.match import debug_payload, labels_for, make_bots
+    from bomberman.match import debug_payload, labels_for, make_bots, record_game
 
-    cfg = load_config(args.config).with_physics(_physics_flags(args))
+    if not math.isfinite(args.delay) or args.delay < 0.0:
+        raise ValueError("--delay musi być skończoną liczbą nieujemną.")
+    cfg = _load_play_config(args)
     names = [args.p1, args.p2]
     labels = labels_for(names)
 
     if args.stats:
         bots = make_bots(names, cfg, args.seed)
         state, stats = play_measured(cfg, bots, args.seed)
-        winner = "remis" if state.winner == -1 else f"wygrywa {'AB'[state.winner]} ({labels[state.winner]})"
+        winner = "remis" if state.winner in (-1, None) else f"wygrywa {'AB'[state.winner]} ({labels[state.winner]})"
         print(f"Koniec po {state.tick} tickach: {winner}")
         for pid, st in enumerate(stats):
             tot = st.totals()
@@ -52,6 +71,11 @@ def cmd_play(args: argparse.Namespace) -> None:
                   f"decyzja śr. {tot['wall_ms_mean']:.3f} ms, "
                   f"ops śr. {tot['ops_mean']:.1f} (suma {tot['ops_sum']}), "
                   f"RSS śr. {tot['rss_kb_mean']:.0f} KiB")
+        if args.save_replay is not None:
+            replay = record_game(cfg, names, args.seed)
+            path = _play_replay_path(args, cfg, names)
+            save_replay(path, replay["frames"], replay["meta"])
+            print(f"Powtórka zapisana: {path}")
         return
 
     bots = make_bots(names, cfg, args.seed)
@@ -76,15 +100,13 @@ def cmd_play(args: argparse.Namespace) -> None:
         events = step(state, actions, cfg)
         if args.delay > 0:
             time.sleep(args.delay)
-    winner = "remis" if state.winner == -1 else f"wygrywa {'AB'[state.winner]} ({labels[state.winner]})"
+    winner = "remis" if state.winner in (-1, None) else f"wygrywa {'AB'[state.winner]} ({labels[state.winner]})"
     print(f"Koniec po {state.tick} tickach: {winner}")
     if args.save_replay is not None:
         frames.append(state_to_dict(state, events, debug_payload(state, cfg, []), labels))
-        path = Path(args.save_replay) if args.save_replay else (
-            PROJECT_ROOT / "results" / "replays" / f"{args.p1}_vs_{args.p2}_seed{args.seed}"
-            f"{'_fizyka' if cfg.physics.enabled else ''}.json")
-        meta = {"p1": labels[0], "p2": labels[1], "bots": names, "seed": args.seed, "winner": state.winner,
-                "ticks": state.tick, "config": cfg.to_dict()}
+        path = _play_replay_path(args, cfg, names)
+        meta = {"p1": labels[0], "p2": labels[1], "players": labels, "bots": names,
+                "seed": args.seed, "winner": state.winner, "ticks": state.tick, "config": cfg.to_dict()}
         save_replay(path, frames, meta)
         print(f"Powtórka zapisana: {path}")
 
@@ -100,6 +122,8 @@ def cmd_train(args: argparse.Namespace) -> None:
 def cmd_serve(args: argparse.Namespace) -> None:
     from bomberman.server import main as serve_main
 
+    if not (1 <= args.port <= 65535):
+        raise ValueError("--port musi być z przedziału 1–65535.")
     serve_main(args.host, args.port)
 
 
@@ -185,20 +209,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default=None, help="plik konfiguracji gry (domyślnie configs/default.json)")
     p.set_defaults(func=cmd_play)
 
-    p = sub.add_parser("train", help="trening wyuczonego bota Pure AI")
-    p.add_argument("--realtime", action="store_true", help="trenuj dla silnika realtime")
+    p = sub.add_parser("train", help="trening Pure AI PPO dla silnika realtime")
     p.add_argument("--config-json", default=str(PROJECT_ROOT / "configs" / "train_ppo_rt.json"), help="plik konfiguracji PPO")
     p.add_argument("--total-steps", type=int, default=None)
     p.add_argument("--envs-per-worker", type=int, default=None)
     p.add_argument("--run-id", default=None)
-    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    p.add_argument("--device", default=None, choices=["auto", "cpu", "cuda"])
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--resume", default=None, help="wznów checkpoint z tego samego katalogu biegu")
     p.set_defaults(func=cmd_train)
 
     p = sub.add_parser("serve", help="serwer WebSocket dla Godota")
-    p.add_argument("--host", default="0.0.0.0")
+    host_group = p.add_mutually_exclusive_group()
+    host_group.add_argument("--host", default="127.0.0.1",
+                            help="adres nasłuchu (domyślnie 127.0.0.1)")
+    host_group.add_argument("--network", action="store_const", const="0.0.0.0", dest="host",
+                            help="nasłuchuj na wszystkich interfejsach (niezabezpieczony dostęp sieciowy)")
     p.add_argument("--port", type=int, default=8765)
     p.set_defaults(func=cmd_serve)
 
@@ -233,7 +260,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except FileNotFoundError as exc:
+        missing = exc.filename or str(exc)
+        print(f"Błąd: nie znaleziono pliku: {missing}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except IsADirectoryError as exc:
+        target = exc.filename or str(exc)
+        print(f"Błąd: oczekiwano pliku, podano katalog: {target}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

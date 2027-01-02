@@ -13,6 +13,7 @@ import csv
 from dataclasses import replace
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -29,6 +30,19 @@ from bomberman.experiments.scenarios import is_escapable, make_scenario, run_esc
 RESULTS_DIR = PROJECT_ROOT / "results"
 EXPERIMENTS_DIR = PROJECT_ROOT / "configs" / "experiments"
 
+
+def _validate_positive_finite(name: str, value: Any) -> None:
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise ValueError(f"{name} musi być dodatnią liczbą skończoną.")
+
+
+def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
 MATCH_COLUMNS = [
     "experiment", "variant", "matchup", "game_id", "seed", "seat", "bot", "opponent", "result", "ticks",
     "suicides", "self_kill", "died", "death_physics", "escape_episodes", "escape_success",
@@ -42,7 +56,7 @@ ESCAPE_COLUMNS = ["experiment", "variant", "scenario", "seed", "bot", "escapable
 REALTIME_COLUMNS = [
     "experiment", "task_id", "n_players", "lineup", "game_id", "seed",
     "board_size", "box_density", "floor", "powerups_enabled", "powerup_rate",
-    "bomb_timer", "bomb_radius", "match_limit_s",
+    "bomb_timer", "bomb_radius", "configured_bomb_radius", "match_limit_s",
     "seat", "bot", "opponents", "result", "placement",
     "match_duration_s", "survival_time_s", "ticks",
     "died", "self_kill", "killed_by",
@@ -110,7 +124,7 @@ def _escape_task(task: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
-    from bomberman.realtime.config import POWERUP_KEYS, load_realtime_config
+    from bomberman.realtime.config import POWERUP_KEYS, load_realtime_config, starting_bomb_radius
     from bomberman.realtime.serialize import logical_tick
 
     bsize = int(task["board_size"])
@@ -145,6 +159,7 @@ def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
         },
     }
     rt_cfg = load_realtime_config().with_match_overrides(overrides)
+    effective_bomb_radius = starting_bomb_radius(rt_cfg)
     bots = [_bot(s, rt_cfg.game, seed * 8 + seat + 1) for seat, s in enumerate(specs)]
     game, stats = play_realtime_measured(rt_cfg, bots, seed)
 
@@ -166,7 +181,8 @@ def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
             "powerups_enabled": int(pu_enabled),
             "powerup_rate": pu_rate,
             "bomb_timer": bomb_timer,
-            "bomb_radius": bomb_radius,
+            "bomb_radius": effective_bomb_radius,
+            "configured_bomb_radius": bomb_radius,
             "match_limit_s": match_seconds,
             "seat": seat,
             "bot": specs[seat]["label"],
@@ -251,6 +267,7 @@ def _build_realtime_grid_tasks(
         if match_seconds_override is not None
         else config.get("match_seconds", 180.0)
     )
+    _validate_positive_finite("match_seconds", match_seconds)
     allowed_players = _parse_players_filter(players_filter or config.get("players_filter"))
 
     if "lineups" in config:
@@ -373,6 +390,9 @@ def build_tasks(
     players_filter: str | list[int] | set[int] | None = None,
     match_seconds_override: float | None = None,
 ) -> list[dict[str, Any]]:
+    _validate_positive_finite("scale", scale)
+    if match_seconds_override is not None:
+        _validate_positive_finite("match_seconds", match_seconds_override)
     name = config["name"]
     base_seed = int(config.get("seed", 0))
     kind = config.get("kind", "matches")
@@ -447,23 +467,52 @@ def load_experiment(path: str | Path) -> dict[str, Any]:
         return json.load(f)
 
 
+def _csv_header_matches(csv_path: Path, expected_columns: list[str]) -> bool:
+    """Sprawdza, czy istniejący plik CSV ma dokładnie oczekiwany schemat kolumn."""
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return True
+    try:
+        with open(csv_path, encoding="utf-8", newline="") as f:
+            header = next(csv.reader(f), None)
+        return header == expected_columns
+    except Exception:
+        return False
+
+
 def _load_completed_task_ids(csv_path: Path) -> set[str]:
-    """Odczytuje z istniejącego pliku CSV zbiór już wykonanych `task_id`, aby bezpiecznie wznowić pracę."""
+    """Odczytuje z istniejącego pliku CSV zbiór kompletnie zapisanych `task_id`."""
     if not csv_path.exists() or csv_path.stat().st_size == 0:
         return set()
-    done_ids: set[str] = set()
+    seats_by_task: dict[str, set[str]] = {}
+    expected_by_task: dict[str, int] = {}
     try:
         with open(csv_path, encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
             if not reader.fieldnames or "task_id" not in reader.fieldnames:
                 return set()
+            has_seat_meta = "n_players" in reader.fieldnames and "seat" in reader.fieldnames
             for row in reader:
                 tid = row.get("task_id")
-                if tid:
-                    done_ids.add(tid)
+                if not tid:
+                    continue
+                if not has_seat_meta:
+                    seats_by_task.setdefault(tid, set()).add("")
+                    expected_by_task[tid] = 1
+                    continue
+                seat = row.get("seat")
+                if seat is None or seat == "":
+                    continue
+                try:
+                    n_p = int(row["n_players"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if n_p < 1:
+                    continue
+                seats_by_task.setdefault(tid, set()).add(seat)
+                expected_by_task[tid] = n_p
     except Exception:
         return set()
-    return done_ids
+    return {tid for tid, seats in seats_by_task.items() if len(seats) >= expected_by_task.get(tid, 1)}
 
 
 def _resolve_output_stem(
@@ -515,6 +564,8 @@ def _resolve_output_stem(
             return stem, False
         if not resume:
             continue
+        if not _csv_header_matches(csv_p, REALTIME_COLUMNS):
+            continue
         if meta_p.exists():
             try:
                 old_meta = json.loads(meta_p.read_text(encoding="utf-8"))
@@ -546,9 +597,16 @@ def run_experiment(
     resume: bool = True,
     fresh: bool = False,
 ) -> Path:
+    _validate_positive_finite("scale", scale)
+    if match_seconds is not None:
+        _validate_positive_finite("match_seconds", match_seconds)
+    if workers is not None and (
+        isinstance(workers, bool) or not isinstance(workers, int) or workers < 1
+    ):
+        raise ValueError("workers musi być dodatnią liczbą całkowitą.")
     config = load_experiment(path)
     kind = config.get("kind", "matches")
-    workers = workers or max(1, (os.cpu_count() or 2))
+    workers = workers if workers is not None else max(1, (os.cpu_count() or 2))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tasks = build_tasks(
@@ -559,6 +617,8 @@ def run_experiment(
     )
 
     if kind == "realtime_grid":
+        if not tasks:
+            raise ValueError("Wygenerowano 0 zadań realtime_grid (zwiększ --scale albo sprawdź --players).")
         parsed_pf = sorted(_parse_players_filter(players_filter or config.get("players_filter")) or [2, 3, 4])
         eff_match_s = float(match_seconds if match_seconds is not None else config.get("match_seconds", 180.0))
         sig = {
@@ -611,8 +671,7 @@ def run_experiment(
                 "python": sys.version.split()[0],
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            with open(meta_path, "w", encoding="utf-8") as mf:
-                json.dump(meta_obj, mf, ensure_ascii=False, indent=2)
+            _write_json_atomically(meta_path, meta_obj)
 
         if not pending_tasks:
             _save_meta(0, "completed")
@@ -694,8 +753,7 @@ def run_experiment(
     elapsed = time.perf_counter() - t0
     meta = {"config": config, "scale": scale, "tasks": len(tasks), "workers": workers,
             "seconds": round(elapsed, 1), "python": sys.version.split()[0]}
-    with open(out_dir / f"{config['name']}.meta.json", "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    _write_json_atomically(out_dir / f"{config['name']}.meta.json", meta)
     print(f"[{config['name']}] zapisano {out} ({elapsed:.0f} s)", flush=True)
     return out
 

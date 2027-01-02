@@ -4,6 +4,7 @@ venv/
 __pycache__/
 *.pyc
 .pytest_cache/
+*.egg-info/
 
 # Godot (cache importu, generowany przy otwarciu projektu)
 godot/.godot/

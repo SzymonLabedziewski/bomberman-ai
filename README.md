@@ -49,21 +49,32 @@ tests/                      # testy silnika, botów i integracji
 
 ## Uruchomienie
 
+Python 3.11 lub nowszy jest wymagany. Zależności runtime są wystarczające do gry, CLI i serwera;
+analiza i testy są osobnymi dodatkami:
+
+```bash
+python -m pip install -r requirements.txt
+# analiza danych i wykresy
+python -m pip install -r requirements-analysis.txt
+# pełne środowisko testowe (w tym analiza)
+python -m pip install -r requirements-dev.txt
+```
+
 ```bash
 python -m bomberman play --p1 planner --p2 montecarlo --delay 0.1
 python -m bomberman play --p1 random --p2 randomsafe --stats
 python -m bomberman serve
 ```
 
-Trening Pure AI wymaga zależności z `requirements-train.txt`:
+Trening Pure AI wymaga zależności z `requirements-train.txt` (oprócz runtime):
 
 ```bash
-python -m bomberman train --realtime --config-json configs/train_ppo_rt.json
+python -m bomberman train --config-json configs/train_ppo_rt.json
 ```
 
 ## Pure AI i stan wag
 
-Aktualny kod treningu używa 25 kanałów mapy 15×15, 93 skalarów i pełnych 11 wyjść bez maski legalności. Skalary obejmują liczbę graczy, stałe miejsce oraz kategorię każdego przeciwnika. Plik aktywny pochodzi ze starszego formatu: v10a używa 59 skalarów, a v10b 68 i oba treningi używały maski. Stare wagi mogą być wczytane dla ciągłości, lecz nie wykorzystują nowych cech przeciwnika i nie były uczone z nielegalnymi akcjami jako doświadczeniem; zgodny Pure AI wymaga nowego treningu od losowych wag.
+Aktualny kod treningu używa 25 kanałów mapy 15×15, 93 skalarów i pełnych 11 wyjść bez maski legalności. Skalary obejmują liczbę graczy, stałe miejsce oraz kategorię każdego przeciwnika. Plik `models/rt_pure_ai/pure_ai_rt.npz` jest historycznym v10a: ma 24 kanały, 59 skalarów i nie zawiera metadanych aktualnego kontraktu. v10b miał 68 skalarów; oba formaty trenowano z maską legalności. Domyślne punkty wejścia gry (CLI i WebSocket) nie udostępniają opt-in dla starych wag, więc nie uruchomią tego pliku. Jawne `allow_legacy=True` jest trybem archiwalnym dostępnym przez API loadera/bota i narzędzia ewaluacyjne; nie czyni modelu zgodnym z aktualnym treningiem. Zgodny Pure AI wymaga nowego treningu od losowych wag.
 
 Trening v10b (25 mln kroków) wznowiono z v10a i nie przeszedł bramki `heldout_v3`. Wyniki v10b są w `results/eval_v3_v10b_vs_v7.json`. Automatyczny awans jest wyłączony; wybór modelu produkcyjnego pozostaje do późniejszego pełnego benchmarku.
 

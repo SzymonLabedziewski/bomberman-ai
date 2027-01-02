@@ -1,0 +1,33 @@
+name: Dependencies
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  runtime-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Resolve runtime dependencies
+        run: python -m pip install --dry-run -r requirements.txt
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Import server without analysis packages
+        run: |
+          python - <<'PY'
+          import importlib.abc
+          import sys
+
+          class BlockAnalysisImports(importlib.abc.MetaPathFinder):
+              def find_spec(self, fullname, path=None, target=None):
+                  if fullname.split(".", 1)[0] in {"matplotlib", "pandas"}:
+                      raise ModuleNotFoundError(f"Unexpected analysis dependency import: {fullname}")
+                  return None
+
+          sys.meta_path.insert(0, BlockAnalysisImports())
+          import bomberman.server
+          PY

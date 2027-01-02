@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bomberman-ai"
+version = "1.0.0"
+requires-python = ">=3.11"
+dependencies = [
+    "websockets==17.4",
+    "numpy>=2.0.2,<3",
+    "psutil==7.2.2",
+]
+
+[project.optional-dependencies]
+analysis = [
+    "pandas==3.1.2",
+    "matplotlib==3.11.2",
+]
+dev = [
+    "pytest==9.2.0",
+]
+train = [
+    "torch==2.16.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["bomberman*"]

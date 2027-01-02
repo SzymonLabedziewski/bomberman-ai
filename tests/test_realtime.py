@@ -12,9 +12,9 @@ from bomberman.realtime.bots import BotDriver, discrete_state
 from bomberman.realtime.config import RealtimeConfig, load_realtime_config
 from bomberman.realtime.engine import DIRS, RtGame
 from bomberman.realtime.items import POWERUPS, roll_powerup
-from bomberman.realtime.serialize import snapshot
+from bomberman.realtime.serialize import grid_rows, snapshot, state_dict, update_replay_grid
 from bomberman.realtime.state import PlayerStats, RtBomb, RtItem
-from bomberman.realtime.terrain import floor_from_rows, generate_floor
+from bomberman.realtime.terrain import floor_from_rows, floor_rows, generate_floor
 from bomberman.server import serve_forever
 
 GRID = [
@@ -382,6 +382,36 @@ def test_box_drops_item_and_player_collects_it():
     assert g.state.players[0].stats.max_bombs == 2
 
 
+def test_replay_frames_share_board_rows_until_a_box_is_destroyed():
+    g = make()
+    grid = grid_rows(g)
+    floor_rows_cache = floor_rows(g.state.floor, g.state.width)
+    frames = [state_dict(g, [], grid=grid, floor=floor_rows_cache)]
+
+    for _ in range(round(3 / DT)):
+        events = g.step()
+        grid = update_replay_grid(g, events, grid)
+        frames.append(state_dict(g, events, grid=grid, floor=floor_rows_cache))
+
+    assert frames[0]["floor"] is frames[-1]["floor"]
+    assert frames[0]["grid"] is frames[-1]["grid"]
+
+    g.state.bombs.append(RtBomb(0, 1, 4.0, 5.0, 0.05, 2))
+    for _ in range(10):
+        events = g.step()
+        grid = update_replay_grid(g, events, grid)
+        if any(event["type"] == "box" for event in events):
+            frames.append(state_dict(g, events, grid=grid, floor=floor_rows_cache))
+            break
+    else:
+        pytest.fail("the test bomb did not destroy the box")
+
+    assert frames[-1]["grid"] is not frames[-2]["grid"]
+    assert frames[-2]["grid"][5][3] == "+"
+    assert frames[-1]["grid"][5][3] == "."
+    assert frames[-1]["floor"] is frames[0]["floor"]
+
+
 def test_flames_burn_old_items_but_not_fresh_ones():
     g = make()
     g.state.items.append(RtItem(0, "fire_up", 5, 5))
@@ -492,6 +522,132 @@ def test_realtime_forces_kick_false_globally(monkeypatch):
     assert len(rows) == 2
     assert seen and seen[0][0].game.physics.kick is False
     assert all(b.cfg.physics.kick is False for b in seen[0][1])
+
+
+def test_rt_game_disables_global_kick_from_direct_config():
+    from bomberman.config import load_config
+
+    rt_cfg = RealtimeConfig(game=load_config().with_physics(True))
+    game = RtGame(rt_cfg, seed=1)
+
+    assert game.cfg.game.physics.kick is True
+    assert game.game_cfg.physics.kick is False
+    assert all(not player.stats.can_kick for player in game.state.players)
+
+
+def test_realtime_light_debug_copies_rationale_to_rationales(tmp_path):
+    from types import SimpleNamespace
+
+    from bomberman.realtime.match import RealtimeMatch
+
+    async def send(_message):
+        pass
+
+    match = RealtimeMatch(send, {"players": ["planner", "random"]}, tmp_path)
+    debug = match._light_debug([
+        SimpleNamespace(debug={"rationale": "test rationale"}),
+        None,
+    ])
+
+    assert debug["rationales"]["0"] == "test rationale"
+
+
+def test_realtime_match_sends_debug_only_when_it_changes(tmp_path):
+    from bomberman.realtime.match import RealtimeMatch
+
+    async def collect():
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        match = RealtimeMatch(
+            send, {"players": ["human", "human"], "match_seconds": 0.35}, tmp_path
+        )
+        await match.run()
+        snapshots = [message for message in messages if message["type"] == "snapshot"]
+        debug_snapshots = [message for message in snapshots if "debug" in message]
+        assert len(debug_snapshots) == 1
+
+    asyncio.run(collect())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"match_seconds": float("inf")},
+        {"match_seconds": float("nan")},
+        {"match_seconds": 0},
+        {"base_speed": -4.0, "tick_seconds": -0.3},
+        {"base_speed": float("nan")},
+    ],
+)
+def test_realtime_config_rejects_invalid_time_and_speed(overrides):
+    with pytest.raises(ValueError):
+        RealtimeConfig(**overrides)
+
+
+@pytest.mark.parametrize("match_seconds", ["inf", "nan"])
+def test_realtime_match_overrides_reject_non_finite_match_seconds(match_seconds):
+    with pytest.raises(ValueError):
+        load_realtime_config().with_match_overrides({"match_seconds": match_seconds})
+
+
+def test_realtime_overrides_leave_powerups_unchanged_when_omitted():
+    base = load_realtime_config()
+    updated = base.with_match_overrides({})
+
+    assert updated.powerups is base.powerups
+    assert updated.powerup_kinds == base.powerup_kinds
+
+
+def test_load_realtime_config_caches_default_file(monkeypatch):
+    import bomberman.realtime.config as realtime_config
+
+    monkeypatch.setattr(realtime_config, "_DEFAULT_RT_CFG_CACHE", None)
+    real_open = open
+    reads = 0
+
+    def counted_open(path, *args, **kwargs):
+        nonlocal reads
+        if path == realtime_config.DEFAULT_REALTIME_PATH:
+            reads += 1
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(realtime_config, "open", counted_open, raising=False)
+
+    for _ in range(10):
+        load_realtime_config()
+
+    assert reads == 1
+
+
+@pytest.mark.parametrize(
+    "powerups",
+    [
+        {"kinds": "kick"},
+        "true",
+    ],
+)
+def test_realtime_overrides_reject_invalid_powerups_types(powerups):
+    with pytest.raises(ValueError):
+        load_realtime_config().with_match_overrides({"powerups": powerups})
+
+
+def test_realtime_experiment_reports_effective_starting_bomb_radius():
+    from bomberman.experiments.runner import _realtime_task
+
+    seat = {"name": "randomsafe", "params": {}, "label": "RandomSafe"}
+    rows = _realtime_task({
+        "kind": "realtime", "experiment": "T", "task_id": "T1", "lineup": "RandomSafe vs RandomSafe",
+        "game_id": 0, "seed": 1, "seats": [seat, seat],
+        "board_size": 7, "box_density": 0.0, "bomb_timer": 4, "bomb_radius": 2,
+        "floor": "grass", "powerups_enabled": True, "powerup_rate": 0.1, "match_seconds": 0.1,
+    })
+
+    assert len(rows) == 2
+    assert all(row["bomb_radius"] == 1 for row in rows)
+    assert all(row["configured_bomb_radius"] == 2 for row in rows)
 
 
 def test_match_time_limit_ends_game_as_draw():
@@ -691,7 +847,7 @@ def test_server_preview_returns_floor(tmp_path):
         return await _recv(ws, "preview_board")
 
     msg = asyncio.run(_session(tmp_path, script))
-    assert msg["floor"] == generate_floor("mixed", 13, 11, 5)
+    assert msg["floor"] == floor_rows(generate_floor("mixed", 13, 11, 5), 13)
 
 
 def test_realtime_grid_experiment_combinations_and_filters():

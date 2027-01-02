@@ -30,15 +30,23 @@ SCALE="${SCALE:-1.0}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --scale)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo "Błąd: opcja --scale wymaga wartości <float>." >&2
+        exit 1
+      fi
       SCALE="$2"
       shift 2
       ;;
     --workers)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo "Błąd: opcja --workers wymaga wartości <int>." >&2
+        exit 1
+      fi
       WORKERS="$2"
       shift 2
       ;;
     *)
-      echo "Nieznana opcja: $1 (dostępne: --scale <float> --workers <int>)"
+      echo "Nieznana opcja: $1 (dostępne: --scale <float> --workers <int>)" >&2
       exit 1
       ;;
   esac

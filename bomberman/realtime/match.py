@@ -13,13 +13,15 @@ from bomberman.ai.danger import danger_ticks, default_horizon, predict
 from bomberman.ai.registry import FAMILIES
 from bomberman.ai.telemetry import compute_totals
 from bomberman.engine.board import validate_custom_grid
-from bomberman.engine.serialize import save_replay
+from bomberman.engine.serialize import live_replay_path, save_replay
 from bomberman.match import labels_for, make_bots, parse_player_names
 from bomberman.realtime.ai_driver import RtPureAiDriver
 from bomberman.realtime.bots import BotDriver, discrete_state
 from bomberman.realtime.config import RealtimeConfig, load_realtime_config
 from bomberman.realtime.engine import DIRS, RtGame
-from bomberman.realtime.serialize import logical_tick, map_message, snapshot, state_dict
+from bomberman.realtime.serialize import (
+    logical_tick, map_message, snapshot, state_dict, update_replay_grid,
+)
 from bomberman.realtime.timing import enable_high_resolution_timer
 
 REPLAY_FPS = 20
@@ -119,7 +121,6 @@ class RealtimeMatch:
     async def _danger_job(self, snap_state: Any, game_cfg: Any) -> None:
         try:
             self._last_danger = await asyncio.to_thread(self._compute_danger_from_state, snap_state, game_cfg)
-            self.debug_dirty = True
         except Exception:
             pass
 
@@ -144,7 +145,8 @@ class RealtimeMatch:
             return
         self.game = game
         labels = labels_for(self.names)
-        await self.send(map_message(game))
+        map_data = map_message(game)
+        await self.send(map_data)
         await self.send(snapshot(game, [], labels))
 
         bots = await asyncio.to_thread(make_bots, self.names, cfg.game, seed)
@@ -168,7 +170,12 @@ class RealtimeMatch:
         dt = cfg.dt
         send_every = max(1, round(cfg.hz / cfg.snapshot_hz))
         rec_every = max(1, round(cfg.hz / REPLAY_FPS))
-        frames: list[dict[str, Any]] = [state_dict(game, [], labels, self._light_debug(drivers))]
+        replay_grid = map_data["grid"]
+        replay_floor = map_data["floor"]
+        frames: list[dict[str, Any]] = [
+            state_dict(game, [], labels, self._light_debug(drivers),
+                       grid=replay_grid, floor=replay_floor)
+        ]
         events_acc: list[dict[str, Any]] = []
         rec_events: list[dict[str, Any]] = []
         since_send = 0
@@ -188,10 +195,12 @@ class RealtimeMatch:
                         if drv is not None:
                             drv.update(game)
                     ev = game.step()
+                    replay_grid = update_replay_grid(game, ev, replay_grid)
                     events_acc += ev
                     rec_events += ev
                     if game.state.steps % rec_every == 0:
-                        frames.append(state_dict(game, rec_events, labels, self._light_debug(drivers)))
+                        frames.append(state_dict(game, rec_events, labels, self._light_debug(drivers),
+                                                 grid=replay_grid, floor=replay_floor))
                         rec_events = []
                     t_next += dt
                     stepped += 1
@@ -201,8 +210,10 @@ class RealtimeMatch:
                 since_debug += stepped
                 if since_debug >= 6:
                     since_debug = 0
-                    self.debug = self._light_debug(drivers)
-                    self.debug_dirty = True
+                    new_debug = self._light_debug(drivers)
+                    if new_debug != self.debug:
+                        self.debug = new_debug
+                        self.debug_dirty = True
                     if self.overlays["danger"] and (self._danger_task is None or self._danger_task.done()):
                         # Migawka w głównym wątku (usuwa data race z mutacją game.state w pętli 60 Hz)
                         snap_state = discrete_state(game)
@@ -228,7 +239,7 @@ class RealtimeMatch:
             if match_pool is not None:
                 match_pool.shutdown(wait=False, cancel_futures=True)
 
-        frames.append(state_dict(game, rec_events, labels))
+        frames.append(state_dict(game, rec_events, labels, grid=replay_grid, floor=replay_floor))
         totals = []
         for pid in range(len(self.names)):
             drv = drivers[pid]
@@ -241,9 +252,8 @@ class RealtimeMatch:
                 "winner": game.state.winner, "ticks": ticks, "config": cfg.game.to_dict(), "live": True,
                 "engine": "realtime", "fps": cfg.hz / rec_every, "realtime": cfg.to_dict(),
                 "compute_totals": totals}
-        stamp = time.strftime("%Y%m%d_%H%M%S")
         tag = "_vs_".join(self.names)
-        path = self.results_dir / "replays" / f"live_{stamp}_{tag}_rt.json"
+        path = live_replay_path(self.results_dir / "replays", tag, "_rt")
         await asyncio.to_thread(save_replay, path, frames, meta)
         await self.send({"type": "game_over", "winner": game.state.winner, "ticks": ticks,
                          "time": round(game.state.time, 2),

@@ -49,6 +49,7 @@ Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w n
 - Tryb FFA: wygrywa ostatni żywy gracz (`winner` = jego id).
 - Gdy nie ma żywych albo minie `max_ticks` (200) ticków (w realtime: `match_seconds`), jest remis (`winner = -1`).
 - Klasyczny silnik obsługuje rozgrywki turowe; live Godot obsługuje 2–4 graczy (max 2 ludzi).
+- Konfiguracja wymaga `max_bombs >= 1` i `max_ticks >= 1`; domyślnie `max_bombs = 1`, `max_ticks = 200`.
 
 ## 5. Kolejność obliczeń w `step()`
 
@@ -167,7 +168,8 @@ Fizyka wbudowana w Godota nie pozwala na tanie skopiowanie świata i przewinięc
 
 ### 8.2. Bomby
 
-- Właściciel może zejść z własnej świeżej bomby, ale nie może na nią wrócić.
+- Żywy gracz zachodzący na bombę w chwili jej postawienia może z niej zejść, ale nie może na nią wrócić.
+  Silnik zapisuje wszystkich żywych graczy nachodzących bombę, nie tylko jej właściciela.
 - Kopnięcie (nagroda `kick`) nadaje bombie 6 pól/s, a ślizg i odbicia korzystają z tej samej funkcji
   `travel()` co w silniku dyskretnym (tarcie 6 pól/s², restytucja ściany 0,5).
 - Rzut (nagroda `throw`, klawisz E albo Shift): po pierwszym zebraniu przerzuca o 1 pole (ląduje w odległości 2 pól),
@@ -180,8 +182,8 @@ Fizyka wbudowana w Godota nie pozwala na tanie skopiowanie świata i przewinięc
 | Podłoże | Efekt |
 |---|---|
 | trawa | ruch natychmiastowy, bomby ślizgają się normalnie |
-| lód | gracz przyspiesza 14 pól/s² i hamuje 7 pól/s² (lekki ślizg, da się skręcać), bomby ślizgają się ok. 3 razy dłużej (tarcie ×0,3) |
-| piasek | prędkość gracza ×0,7 (rozpęd 30 pól/s², hamowanie 40 pól/s²), bomby ślizgają się 2 razy krócej, kopnięcie ×0,75 |
+| lód | gracz przyspiesza 14 pól/s², hamuje 7 pól/s², a przy zmianie kierunku aktywne hamowanie wynosi 26 pól/s²; bomby ślizgają się ok. 3 razy dłużej (tarcie ×0,3) |
+| piasek | prędkość gracza ×0,7 (rozpęd 30 pól/s², hamowanie 40 pól/s², aktywne hamowanie przy zmianie kierunku 50 pól/s²), bomby ślizgają się 2 razy krócej, kopnięcie ×0,75 |
 
 Presety: `grass`, `ice`, `sand`, `mixed` (losowe plamy lodu i piasku, symetryczne względem środka, strefy startowe
 zostają trawą). Własne podłoże można namalować w edytorze mapy w menu. Nowe podłoże to jeden wpis w `TERRAINS`
@@ -201,6 +203,9 @@ przed ogniem, który ją odsłonił, a późniejszy ogień ją niszczy. Podniesi
 | `throw` | rzut bombą (poziom 1: zasięg 2; poziom 2: zasięg 3) | 2 |
 
 Nowa nagroda to wpis w `POWERUPS` (`bomberman/realtime/items.py`) i jej nazwa w `POWERUP_KEYS`.
+Jeśli pula nagród zawiera `fire_up`, gracze zaczynają z promieniem 1; w przeciwnym razie wybrany promień startowy
+jest ograniczony do 1 albo 2. W raportach eksperymentów `bomb_radius` oznacza promień efektywny, a
+`configured_bomb_radius` zachowuje wartość wybraną w siatce eksperymentu.
 
 ### 8.5. Boty w czasie rzeczywistym
 

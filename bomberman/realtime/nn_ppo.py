@@ -272,7 +272,7 @@ class ActorCriticResNetGRU(nn.Module):
         path: str | Path,
         map_location: str = "cpu",
     ) -> tuple[ActorCriticResNetGRU, dict[str, Any], dict[str, Any] | None]:
-        payload = torch.load(path, map_location=map_location, weights_only=False)
+        payload = torch.load(path, map_location=map_location, weights_only=True)
         cfg = dict(payload["config"])
         cfg.pop("arch", None)
         cfg.pop("obs_contract_version", None)

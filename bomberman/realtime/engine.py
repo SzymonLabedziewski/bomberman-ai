@@ -76,7 +76,9 @@ class RtGame:
     def __init__(self, cfg: RealtimeConfig, seed: int = 1, grid_rows: list[str] | None = None,
                  floor_rows: list[str] | None = None, n_players: int = 2) -> None:
         self.cfg = cfg
-        g = replace(cfg.game, physics=replace(cfg.game.physics, moving_obstacles=False, knockback=False))
+        g = replace(cfg.game, physics=replace(
+            cfg.game.physics, moving_obstacles=False, knockback=False, kick=False,
+        ))
         self.game_cfg = g
         if grid_rows:
             base = from_layout(grid_rows, cfg=g, seed=seed, populate_boxes=True, n_players=n_players)

@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from bomberman.engine import physics
 from bomberman.engine.state import BOX, EMPTY, WALL, Bomb, Event, GameState, Obstacle, Player
 
 _CHARS = {EMPTY: ".", WALL: "#", BOX: "+"}
 _CODES = {v: k for k, v in _CHARS.items()}
+
+
+def live_replay_path(directory: str | Path, tag: str, suffix: str = "") -> Path:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    return Path(directory) / f"live_{stamp}_{tag}{suffix}_{uuid4().hex}.json"
 
 
 def _r(v: float) -> float:
@@ -113,4 +120,4 @@ def save_replay(path: str | Path, frames: list[dict[str, Any]], meta: dict[str, 
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"type": "replay", "meta": meta, "frames": frames}, f, ensure_ascii=False,
-                  separators=(",", ":"))
+                  separators=(",", ":"), allow_nan=False)

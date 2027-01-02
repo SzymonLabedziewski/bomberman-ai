@@ -7,6 +7,7 @@
   "flame_duration": 1,
   "max_bombs": 1,
   "max_ticks": 200,
+  "enforce_safe_bomb_limit": true,
   "physics": {
     "kick": false,
     "knockback": false,

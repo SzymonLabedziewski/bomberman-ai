@@ -43,7 +43,7 @@ def _flame_ticks(seconds: float, tick_s: float) -> int:
 
 
 def discrete_state(game: RtGame, me: int | None = None) -> GameState:
-    """Dyskretna kopia stanu dla botów (patrz docs/zasady.md, rozdział 8.6).
+    """Dyskretna kopia stanu dla botów (patrz docs/zasady.md, rozdział 8.5).
 
     Most classic ↔ realtime:
     - Pozycje graczy są rzutowane na środki komórek bez kopiowania chwilowych prędkości
