@@ -13,12 +13,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from bomberman.engine.board import from_layout, new_game
-from bomberman.engine.physics import travel
+from bomberman.engine.physics import time_to, travel
 from bomberman.engine.state import BOX, EMPTY, WALL
 from bomberman.realtime.config import RealtimeConfig, starting_bomb_radius
 from bomberman.realtime.items import POWERUPS, roll_powerup
 from bomberman.realtime.state import PlayerStats, RtBomb, RtItem, RtPlayer, RtState
-from bomberman.realtime.terrain import Terrain, floor_from_rows, generate_floor, terrain_of
+from bomberman.realtime.terrain import INSTANT, Terrain, floor_from_rows, generate_floor, terrain_of
 
 Dir = tuple[int, int]
 Event = dict[str, Any]
@@ -37,8 +37,8 @@ class Control:
     """Wejście jednego gracza: trzymane kierunki (od najstarszego) i kolejki akcji z terminem ważności."""
 
     dirs: list[Dir] = field(default_factory=list)
-    bombs: list[float] = field(default_factory=list)
-    throws: list[float] = field(default_factory=list)
+    bombs: list[Any] = field(default_factory=list)
+    throws: list[Any] = field(default_factory=list)
     stop_at: tuple[float, float] | None = None   # boty: nie przekraczaj tego punktu
 
     def clear(self) -> None:
@@ -76,7 +76,8 @@ class RtGame:
     def __init__(self, cfg: RealtimeConfig, seed: int = 1, grid_rows: list[str] | None = None,
                  floor_rows: list[str] | None = None, n_players: int = 2) -> None:
         self.cfg = cfg
-        g = replace(cfg.game, physics=replace(
+        eff_radius = starting_bomb_radius(cfg)
+        g = replace(cfg.game, bomb_radius=eff_radius, physics=replace(
             cfg.game.physics, moving_obstacles=False, knockback=False, kick=False,
         ))
         self.game_cfg = g
@@ -89,7 +90,7 @@ class RtGame:
             floor = floor_from_rows(floor_rows, w, h)
         else:
             floor = generate_floor("grass" if cfg.floor == "custom" else cfg.floor, w, h, seed, n_players=n_players)
-        stats = PlayerStats(max_bombs=g.max_bombs, radius=starting_bomb_radius(cfg), speed=cfg.base_speed,
+        stats = PlayerStats(max_bombs=g.max_bombs, radius=eff_radius, speed=cfg.base_speed,
                             can_kick=g.physics.kick)
         faces = [(1, 0), (-1, 0), (-1, 0), (1, 0)]
         players = [RtPlayer(p.id, p.x, p.y, stats.copy(), alive=p.alive,
@@ -113,13 +114,16 @@ class RtGame:
     def set_dirs(self, pid: int, dirs: list[Dir]) -> None:
         self.controls[pid].dirs = list(dirs)
 
-    def press(self, pid: int, action: str) -> None:
-        until = self.state.time + self.cfg.request_buffer
+    def press(self, pid: int, action: str, *, cell: tuple[int, int] | None = None,
+              ttl: float | None = None) -> None:
+        buf = self.cfg.request_buffer if ttl is None else max(0.0, float(ttl))
+        until = self.state.time + buf
+        entry: Any = until if cell is None else (until, cell)
         ctl = self.controls[pid]
         if action == "BOMB":
-            ctl.bombs = (ctl.bombs + [until])[-2:]
+            ctl.bombs = (ctl.bombs + [entry])[-2:]
         elif action == "THROW":
-            ctl.throws = (ctl.throws + [until])[-2:]
+            ctl.throws = (ctl.throws + [entry])[-2:]
 
     # --- pomocnicze ---
 
@@ -153,13 +157,25 @@ class RtGame:
         return None
 
     def _lead_block(self, p: RtPlayer, axis: int, sgn: int, px: float, py: float):
-        """Pierwsza przeszkoda w kolumnie przedniej krawędzi hitboxu: (indeks kolumny, indeks wiersza, (rodzaj, bomba))."""
+        """Najbliższa środkowi pasa przeszkoda na przedniej krawędzi hitboxu (symetryczna w obu kierunkach)."""
         h = self.half
         pos, q = (px, py) if axis == 0 else (py, px)
         li = math.floor(pos + sgn * h + 0.5 - sgn * EPS)
         j0 = math.floor(q - h + 0.5 + EPS)
         j1 = math.floor(q + h + 0.5 - EPS)
-        for j in range(j0, j1 + 1):
+        if j0 == j1:
+            cx, cy = (li, j0) if axis == 0 else (j0, li)
+            blk = self._blocker(p, cx, cy)
+            return (li, j0, blk) if blk is not None else None
+        if j1 == j0 + 1:
+            first, second = (j0, j1) if abs(j0 - q) <= abs(j1 - q) else (j1, j0)
+            for j in (first, second):
+                cx, cy = (li, j) if axis == 0 else (j, li)
+                blk = self._blocker(p, cx, cy)
+                if blk is not None:
+                    return li, j, blk
+            return None
+        for j in sorted(range(j0, j1 + 1), key=lambda jj: (abs(jj - q), jj)):
             cx, cy = (li, j) if axis == 0 else (j, li)
             blk = self._blocker(p, cx, cy)
             if blk is not None:
@@ -226,20 +242,21 @@ class RtGame:
 
         if p.vx == 0.0 and p.vy == 0.0:
             return
+        instant_stop = (terr.brake >= INSTANT)
         n = max(1, math.ceil(max(abs(p.vx), abs(p.vy)) * dt / MAX_SUBSTEP))
         sub = dt / n
         for _ in range(n):
             if p.vx:
-                self._move_axis(p, 0, p.vx * sub, ctl, want, speed * sub)
+                self._move_axis(p, 0, p.vx * sub, ctl, want, speed * sub, instant_stop=instant_stop)
             if p.vy:
-                self._move_axis(p, 1, p.vy * sub, ctl, want, speed * sub)
+                self._move_axis(p, 1, p.vy * sub, ctl, want, speed * sub, instant_stop=instant_stop)
 
     def _move_axis(self, p: RtPlayer, axis: int, delta: float, ctl: Control | None, want: Dir | None,
-                   assist_amount: float, allow_assist: bool = True) -> None:
+                   assist_amount: float, allow_assist: bool = True, instant_stop: bool = True) -> None:
         pos = p.x if axis == 0 else p.y
         new = pos + delta
         stopped = False
-        if ctl is not None and ctl.stop_at is not None:
+        if ctl is not None and ctl.stop_at is not None and instant_stop:
             tgt = ctl.stop_at[axis]
             if pos < tgt < new or new < tgt < pos:
                 new, stopped = tgt, True
@@ -275,8 +292,14 @@ class RtGame:
         if allow_assist and self._lane_open(p, axis, li, q):
             lane = int(q + 0.5)
             off = q - lane
+            # Tłum przeciwny pęd boczny odpychający gracza od wejścia w korytarz na lodzie
+            if axis == 0 and p.vy * off > 0.0:
+                p.vy = 0.0
+            elif axis == 1 and p.vx * off > 0.0:
+                p.vx = 0.0
             step = min(abs(off), assist_amount)
-            self._move_axis(p, 1 - axis, -math.copysign(step, off), ctl, None, 0.0, allow_assist=False)
+            self._move_axis(p, 1 - axis, -math.copysign(step, off), ctl, None, 0.0,
+                            allow_assist=False, instant_stop=instant_stop)
 
     def _try_kick(self, p: RtPlayer, bomb: RtBomb, d: Dir, q: float) -> bool:
         if not p.stats.can_kick or bomb.moving or bomb.flight is not None:
@@ -298,8 +321,21 @@ class RtGame:
 
     def _handle_requests(self, p: RtPlayer, ctl: Control) -> None:
         t = self.state.time
-        ctl.bombs = [u for u in ctl.bombs if u >= t]
-        ctl.throws = [u for u in ctl.throws if u >= t]
+        cur_cell = p.cell
+
+        def _prune(reqs: list[Any]) -> list[Any]:
+            out: list[Any] = []
+            for req in reqs:
+                if isinstance(req, tuple):
+                    u, req_cell = req
+                    if u >= t - TIME_EPS and (req_cell is None or req_cell == cur_cell):
+                        out.append(req)
+                elif req >= t - TIME_EPS:
+                    out.append(req)
+            return out
+
+        ctl.bombs = _prune(ctl.bombs)
+        ctl.throws = _prune(ctl.throws)
         if ctl.bombs and self._place_bomb(p):
             ctl.bombs.pop(0)
         if ctl.throws and self._throw(p):
@@ -397,6 +433,20 @@ class RtGame:
         b.ghosts = {q.id for q in self.state.players if q.alive and self._overlaps(q.x, q.y, spot[0], spot[1])}
         self.events.append({"type": "land", "x": spot[0], "y": spot[1], "bomb": b.id})
 
+    def _land_at_current(self, b: RtBomb) -> None:
+        """Lądowanie bomby, której lont wygasł w powietrzu: na bieżącej pozycji lotu bez teleportacji."""
+        assert b.flight is not None
+        sx, sy, _, _, _, _ = b.flight
+        cx, cy = int(b.x + 0.5), int(b.y + 0.5)
+        if self._free_cell(cx, cy) and self._bomb_in_cell(cx, cy, b) is None:
+            spot = (cx, cy)
+        else:
+            spot = self._nearest_free_bomb_spot(cx, cy, b) or (int(round(sx)), int(round(sy)))
+        b.x, b.y = float(spot[0]), float(spot[1])
+        b.flight = None
+        b.ghosts = {q.id for q in self.state.players if q.alive and self._overlaps(q.x, q.y, spot[0], spot[1])}
+        self.events.append({"type": "land", "x": spot[0], "y": spot[1], "bomb": b.id})
+
     # --- ruch bomb ---
 
     def _bomb_blocked(self, cell: tuple[int, int], b: RtBomb) -> str | None:
@@ -411,50 +461,67 @@ class RtGame:
 
     def _slide(self, b: RtBomb, dt: float) -> None:
         axis = 0 if b.vx else 1
-        v = b.vx if axis == 0 else b.vy
-        s = 1 if v > 0 else -1
-        speed = abs(v)
-        pos = b.x if axis == 0 else b.y
-        cx, cy = b.cell
-        mu = self.cfg.bomb_friction * self.terrain_at(b.x, b.y).bomb_friction_mult
-        dist, end = travel(speed, dt, mu)
-        k = int(pos + 0.5)
-        kind: str | None = None
-        while True:
-            nxt = k + s
-            kind = self._bomb_blocked((nxt, cy) if axis == 0 else (cx, nxt), b)
-            if kind is not None or s * (k - pos) > dist + 1.0:
+        t_left = dt
+        hits = 0
+        while t_left > EPS and (b.vx or b.vy):
+            v = b.vx if axis == 0 else b.vy
+            s = 1 if v > 0 else -1
+            speed = abs(v)
+            pos = b.x if axis == 0 else b.y
+            cx, cy = b.cell
+            mu = self.cfg.bomb_friction * self.terrain_at(b.x, b.y).bomb_friction_mult
+            dist, end = travel(speed, t_left, mu)
+            k = int(pos + 0.5)
+            kind: str | None = None
+            while True:
+                nxt = k + s
+                kind = self._bomb_blocked((nxt, cy) if axis == 0 else (cx, nxt), b)
+                if kind is not None or s * (k - pos) > dist + 1.0:
+                    break
+                k = nxt
+            reach = s * (k - pos)
+            if kind is None or dist <= max(0.0, reach) + EPS:
+                pos += s * dist
+                v_new = s * end
+                if abs(v_new) < MIN_BOMB_SPEED:
+                    v_new = 0.0
+                if axis == 0:
+                    b.x, b.vx, b.vy = pos, v_new, 0.0
+                else:
+                    b.y, b.vy, b.vx = pos, v_new, 0.0
                 break
-            k = nxt
-        reach = s * (k - pos)
-        if kind is None or dist <= max(0.0, reach) + EPS:
-            pos += s * dist
-            v = s * end
-            if abs(v) < MIN_BOMB_SPEED:
-                v = 0.0
-        else:
             if reach >= 0.0:
                 pos = float(k)
             else:
                 reach = 0.0
-            at_contact = math.sqrt(max(0.0, speed * speed - 2.0 * mu * reach))
+            tc = min(t_left, time_to(reach, speed, mu))
+            at_contact = max(0.0, speed - mu * tc)
             e = self.cfg.bomb_restitution if kind == "static" else 0.0
-            v = -s * e * at_contact
-            if abs(v) < MIN_BOMB_SPEED:
-                v = 0.0
+            v_new = -s * e * at_contact
+            if abs(v_new) < MIN_BOMB_SPEED:
+                v_new = 0.0
+            if axis == 0:
+                b.x, b.vx, b.vy = pos, v_new, 0.0
+            else:
+                b.y, b.vy, b.vx = pos, v_new, 0.0
             self.events.append({"type": "collision", "x": round(b.x, 3), "y": round(b.y, 3),
                                 "with": kind, "bomb": b.id})
-        if axis == 0:
-            b.x, b.vx, b.vy = pos, v, 0.0
-        else:
-            b.y, b.vy, b.vx = pos, v, 0.0
-        if v == 0.0:
+            t_left = max(0.0, t_left - tc)
+            hits += 1
+            if v_new == 0.0 or hits >= 4:
+                break
+        if b.vx == 0.0 and b.vy == 0.0:
             b.x, b.y = float(int(b.x + 0.5)), float(int(b.y + 0.5))
         bx, by = b.cell
         b.ghosts |= {q.id for q in self.state.players if q.alive and self._overlaps(q.x, q.y, bx, by)}
 
     def _move_bombs(self, dt: float) -> None:
-        for b in sorted(self.state.bombs, key=lambda x: x.id):
+        bombs = self.state.bombs
+        if len(bombs) > 1 and any(bombs[i].id > bombs[i + 1].id for i in range(len(bombs) - 1)):
+            iter_bombs = sorted(bombs, key=lambda x: x.id)
+        else:
+            iter_bombs = bombs
+        for b in iter_bombs:
             if b.flight is not None:
                 sx, sy, tx, ty, t, dur = b.flight
                 t += dt
@@ -482,7 +549,7 @@ class RtGame:
         w, h = s.width, s.height
         for b in s.bombs:
             if b.flight is not None and b.fuse <= TIME_EPS:
-                self._land(b)
+                self._land_at_current(b)
         due = [b for b in s.bombs
                if b.flight is None and (b.fuse <= TIME_EPS or b.cell[1] * w + b.cell[0] in s.flames)]
         if not due:
@@ -585,13 +652,17 @@ class RtGame:
             p = s.players[(s.steps + i) % n_pl]
             if not p.alive:
                 continue
-            cell = p.cell
-            for it in list(s.items):
-                if (it.x, it.y) == cell:
-                    effective = POWERUPS[it.kind].apply(p.stats, self.cfg)
-                    s.items.remove(it)
-                    self.events.append({"type": "pickup", "player": p.id, "kind": it.kind, "x": it.x,
-                                        "y": it.y, "item": it.id, "effective": effective})
+            cx, cy = p.cell
+            picked = [it for it in s.items if it.x == cx and it.y == cy]
+            if not picked:
+                continue
+            for it in picked:
+                effective = POWERUPS[it.kind].apply(p.stats, self.cfg)
+                s.items.remove(it)
+                self.events.append({"type": "pickup", "player": p.id, "kind": it.kind, "x": it.x,
+                                    "y": it.y, "item": it.id, "effective": effective})
+            if not s.items:
+                break
 
     # --- krok ---
 
@@ -628,8 +699,9 @@ class RtGame:
             if p.alive:
                 self._move_player(p, self.controls[p.id], dt)
         self._update_ghosts()
-        self._move_bombs(dt)
-        self._update_ghosts()
+        if any(b.flight is not None or b.vx or b.vy for b in s.bombs):
+            self._move_bombs(dt)
+            self._update_ghosts()
         for b in s.bombs:
             b.fuse -= dt
         self._explode_due()

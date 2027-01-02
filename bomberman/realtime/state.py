@@ -80,6 +80,9 @@ class RtItem:
     protect: float = 0.0  # opcjonalna ochrona czasowa (domyślnie 0; własny wybuch omija spawn_step)
     spawn_step: int = -1  # krok symulacji, w którym nagroda została odsłonięta ze skrzyni
 
+    def copy(self) -> RtItem:
+        return RtItem(self.id, self.kind, self.x, self.y, self.protect, self.spawn_step)
+
 
 @dataclass(slots=True)
 class RtState:

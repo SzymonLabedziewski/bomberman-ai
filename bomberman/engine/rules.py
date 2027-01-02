@@ -60,9 +60,14 @@ def legal_actions(state: GameState, pid: int, cfg: GameConfig) -> list[Action]:
         for o in state.obstacles:
             obs_cells.update(physics.obstacle_cells(o, w))
 
+    flying_ticks = state.rt.get("flying_bomb_ticks") if state.rt else None
     bombs_by_cell: dict[Cell, Bomb] | None = None
     if state.bombs:
-        bombs_by_cell = {int(b.y + 0.5) * w + int(b.x + 0.5): b for b in state.bombs}
+        bombs_by_cell = {
+            int(b.y + 0.5) * w + int(b.x + 0.5): b
+            for b in state.bombs
+            if not (flying_ticks and flying_ticks.get(b.id, 0) > 0)
+        }
 
     result = [Action.STAY]
     for a in MOVES:
@@ -172,10 +177,12 @@ def step(
 
     turn_offset = state.tick % max(1, n_players)
 
+    flying_ticks = state.rt.get("flying_bomb_ticks") if state.rt else None
     bombs_by_cell: dict[Cell, Bomb] = {}
     if state.bombs:
         for b in state.bombs:
-            bombs_by_cell[int(b.y + 0.5) * w + int(b.x + 0.5)] = b
+            if not (flying_ticks and flying_ticks.get(b.id, 0) > 0):
+                bombs_by_cell[int(b.y + 0.5) * w + int(b.x + 0.5)] = b
 
     placed: set[int] | None = None
     for i in range(n_players):
@@ -256,6 +263,13 @@ def step(
         boxes, blasts = _explode(state, cfg, events)
         if blasts_out is not None and blasts:
             blasts_out.extend(blasts)
+    if flying_ticks:
+        for bid in list(flying_ticks):
+            left = flying_ticks[bid] - 1
+            if left <= 0:
+                del flying_ticks[bid]
+            else:
+                flying_ticks[bid] = left
 
     # Śmierć w ogniu PRZED odrzutem, aby ginący gracz nie dostawał fałszywego impulsu ani death["physics"]=True.
     if flames:
@@ -310,9 +324,14 @@ def _explode(
     """
     w, h = state.width, state.height
     flames = state.flames
+    flying_ticks = state.rt.get("flying_bomb_ticks") if state.rt else None
     due = [
         b for b in state.bombs
-        if b.timer <= 0 or (flames and int(b.y + 0.5) * w + int(b.x + 0.5) in flames)
+        if b.timer <= 0 or (
+            flames
+            and not (flying_ticks and flying_ticks.get(b.id, 0) > 0)
+            and int(b.y + 0.5) * w + int(b.x + 0.5) in flames
+        )
     ]
     if not due:
         return set(), []
@@ -322,6 +341,8 @@ def _explode(
     grid = state.grid
     by_cell: dict[Cell, list[Bomb]] = {}
     for b in state.bombs:
+        if flying_ticks and flying_ticks.get(b.id, 0) > 0:
+            continue
         by_cell.setdefault(int(b.y + 0.5) * w + int(b.x + 0.5), []).append(b)
     for group in by_cell.values():
         if len(group) > 1:

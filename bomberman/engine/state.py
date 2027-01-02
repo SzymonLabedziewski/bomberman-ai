@@ -63,7 +63,7 @@ class Player:
     custom_bomb_radius: int | None = None
     can_kick: bool | None = None
     knockback_vulnerability: bool | None = None
-    can_throw: bool | None = None
+    can_throw: int | bool | None = None
     # Public role label for observations; it describes the seat occupant, not its policy internals.
     kind: str = "human"
 
@@ -165,7 +165,7 @@ def _clone_rt(rt: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class GameState:
     width: int
     height: int

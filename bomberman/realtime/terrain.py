@@ -62,10 +62,14 @@ def generate_floor(preset: str, width: int, height: int, seed: int, n_players: i
             for x in range(max(1, cx - radius), min(width - 1, cx + radius + 1)):
                 if abs(x - cx) + abs(y - cy) > radius:
                     continue
-                for px, py in ((x, y), (width - 1 - x, height - 1 - y)):
-                    if any(abs(px - sx) + abs(py - sy) <= 2 for sx, sy in starts):
-                        continue
-                    floor[py * width + px] = kind
+                mx, my = width - 1 - x, height - 1 - y
+                if any(
+                    abs(x - sx) + abs(y - sy) <= 2 or abs(mx - sx) + abs(my - sy) <= 2
+                    for sx, sy in starts
+                ):
+                    continue
+                floor[y * width + x] = kind
+                floor[my * width + mx] = kind
     return floor
 
 

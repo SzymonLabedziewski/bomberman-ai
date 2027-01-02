@@ -22,7 +22,7 @@ from bomberman.realtime.engine import DIRS, RtGame
 from bomberman.realtime.serialize import (
     logical_tick, map_message, snapshot, state_dict, update_replay_grid,
 )
-from bomberman.realtime.timing import enable_high_resolution_timer
+from bomberman.realtime.timing import disable_high_resolution_timer, enable_high_resolution_timer
 
 REPLAY_FPS = 20
 MAX_CATCHUP = 8
@@ -43,6 +43,7 @@ class RealtimeMatch:
         self.overlays = {"danger": False, "plans": False}
         self.debug: dict[str, Any] = {}
         self.debug_dirty = False
+        self._overlays_dirty = False
         self._danger_task: asyncio.Task | None = None
         self._last_danger: dict[str, int] = {}
 
@@ -80,6 +81,7 @@ class RealtimeMatch:
         elif cmd == "overlays":
             self.overlays = {"danger": bool(msg.get("danger", False)), "plans": bool(msg.get("plans", False))}
             self.debug_dirty = True
+            self._overlays_dirty = True
         self.wake.set()
 
     # --- debug (nakładki i panel) ---
@@ -151,39 +153,52 @@ class RealtimeMatch:
 
         bots = await asyncio.to_thread(make_bots, self.names, cfg.game, seed)
         n_bot_drivers = sum(1 for b in bots if b is not None and getattr(b, "name", "") != "pure_ai")
-        match_pool = (
-            ThreadPoolExecutor(max_workers=n_bot_drivers, thread_name_prefix="rt-match-bot")
-            if n_bot_drivers > 0 else None
-        )
+        match_pool: ThreadPoolExecutor | None = None
         drivers: list[BotDriver | RtPureAiDriver | None] = []
-        for pid, b in enumerate(bots):
-            if b is None:
-                drivers.append(None)
-            elif getattr(b, "name", "") == "pure_ai":
-                drivers.append(RtPureAiDriver(pid, policy=getattr(b, "policy", None)))
-            else:
-                drivers.append(BotDriver(b, pid, game, seek_items=cfg.powerups, executor=match_pool))
+        hr_timer = False
         families = [FAMILIES.get(n, "") if n != "human" else "human" for n in self.names]
-        enable_high_resolution_timer()
-        await asyncio.sleep(0.4)
-
         dt = cfg.dt
         send_every = max(1, round(cfg.hz / cfg.snapshot_hz))
         rec_every = max(1, round(cfg.hz / REPLAY_FPS))
         replay_grid = map_data["grid"]
         replay_floor = map_data["floor"]
-        frames: list[dict[str, Any]] = [
-            state_dict(game, [], labels, self._light_debug(drivers),
-                       grid=replay_grid, floor=replay_floor)
-        ]
+        frames: list[dict[str, Any]] = []
         events_acc: list[dict[str, Any]] = []
         rec_events: list[dict[str, Any]] = []
-        since_send = 0
-        since_debug = 0
-        t_next = time.perf_counter()
+        last_rec_step = 0
         try:
+            match_pool = (
+                ThreadPoolExecutor(max_workers=n_bot_drivers, thread_name_prefix="rt-match-bot")
+                if n_bot_drivers > 0 else None
+            )
+            for pid, b in enumerate(bots):
+                if b is None:
+                    drivers.append(None)
+                elif getattr(b, "name", "") == "pure_ai":
+                    drivers.append(RtPureAiDriver(pid, policy=getattr(b, "policy", None)))
+                else:
+                    drivers.append(BotDriver(b, pid, game, seek_items=cfg.powerups, executor=match_pool))
+            hr_timer = enable_high_resolution_timer()
+            await asyncio.sleep(0.4)
+
+            frames.append(
+                state_dict(game, [], labels, self._light_debug(drivers),
+                           grid=replay_grid, floor=replay_floor)
+            )
+            since_send = 0
+            since_debug = 0
+            t_next = time.perf_counter()
             while not game.done:
                 if self.paused:
+                    if self._overlays_dirty:
+                        self._overlays_dirty = False
+                        if self.overlays["danger"]:
+                            self._last_danger = await asyncio.to_thread(
+                                self._compute_danger_from_state, discrete_state(game), game.game_cfg
+                            )
+                        self.debug = self._light_debug(drivers)
+                        self.debug_dirty = False
+                        await self.send(snapshot(game, [], labels, self.debug))
                     self.wake.clear()
                     await self.wake.wait()
                     t_next = time.perf_counter()
@@ -201,6 +216,7 @@ class RealtimeMatch:
                     if game.state.steps % rec_every == 0:
                         frames.append(state_dict(game, rec_events, labels, self._light_debug(drivers),
                                                  grid=replay_grid, floor=replay_floor))
+                        last_rec_step = game.state.steps
                         rec_events = []
                     t_next += dt
                     stepped += 1
@@ -208,17 +224,20 @@ class RealtimeMatch:
                 if stepped >= MAX_CATCHUP:
                     t_next = time.perf_counter()
                 since_debug += stepped
-                if since_debug >= 6:
-                    since_debug = 0
-                    new_debug = self._light_debug(drivers)
-                    if new_debug != self.debug:
-                        self.debug = new_debug
-                        self.debug_dirty = True
+                if since_debug >= 6 or self._overlays_dirty:
+                    if since_debug >= 6:
+                        since_debug = 0
+                    overlays_changed = self._overlays_dirty
+                    self._overlays_dirty = False
                     if self.overlays["danger"] and (self._danger_task is None or self._danger_task.done()):
                         # Migawka w głównym wątku (usuwa data race z mutacją game.state w pętli 60 Hz)
                         snap_state = discrete_state(game)
                         self._danger_task = asyncio.create_task(self._danger_job(snap_state, game.game_cfg))
-                if stepped and (since_send >= send_every or game.done):
+                    new_debug = self._light_debug(drivers)
+                    if overlays_changed or new_debug != self.debug:
+                        self.debug = new_debug
+                        self.debug_dirty = True
+                if (stepped and (since_send >= send_every or game.done)) or (self.debug_dirty and since_send >= send_every):
                     boxes = [[e["x"], e["y"], "."] for e in events_acc if e["type"] == "box"]
                     if boxes:
                         await self.send({"type": "map_delta", "cells": boxes})
@@ -238,8 +257,12 @@ class RealtimeMatch:
                     drv.close(wait=False)
             if match_pool is not None:
                 match_pool.shutdown(wait=False, cancel_futures=True)
+            if hr_timer:
+                disable_high_resolution_timer()
 
-        frames.append(state_dict(game, rec_events, labels, grid=replay_grid, floor=replay_floor))
+        if game.state.steps != last_rec_step or rec_events:
+            frames.append(state_dict(game, rec_events, labels, self._light_debug(drivers),
+                                     grid=replay_grid, floor=replay_floor))
         totals = []
         for pid in range(len(self.names)):
             drv = drivers[pid]

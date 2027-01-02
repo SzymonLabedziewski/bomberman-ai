@@ -138,7 +138,10 @@ class RealtimeConfig:
                 raise ValueError("floor musi być tekstem.")
             updates["floor"] = msg["floor"]
         if "match_seconds" in msg:
-            updates["match_seconds"] = float(msg["match_seconds"])
+            ms_val = msg["match_seconds"]
+            if isinstance(ms_val, bool):
+                raise ValueError("match_seconds musi być skończoną liczbą.")
+            updates["match_seconds"] = float(ms_val)
         if "powerups" in msg:
             pu = msg["powerups"]
             if isinstance(pu, bool):
@@ -149,7 +152,10 @@ class RealtimeConfig:
                         raise ValueError("powerups.enabled musi być wartością logiczną.")
                     updates["powerups"] = pu["enabled"]
                 if "rate" in pu:
-                    updates["powerup_rate"] = float(pu["rate"])
+                    rate_val = pu["rate"]
+                    if isinstance(rate_val, bool):
+                        raise ValueError("powerups.rate musi być skończoną liczbą.")
+                    updates["powerup_rate"] = float(rate_val)
                 if "kinds" in pu:
                     kinds = pu["kinds"]
                     if not isinstance(kinds, (list, tuple)) or any(not isinstance(kind, str) for kind in kinds):

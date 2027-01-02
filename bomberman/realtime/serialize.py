@@ -11,7 +11,7 @@ import math
 from typing import Any
 
 from bomberman.engine.state import BOX, EMPTY, WALL
-from bomberman.realtime.engine import Event, RtGame
+from bomberman.realtime.engine import TIME_EPS, Event, RtGame
 from bomberman.realtime.terrain import floor_rows
 
 _CHARS = {EMPTY: ".", WALL: "#", BOX: "+"}
@@ -34,7 +34,7 @@ def map_message(game: RtGame) -> dict[str, Any]:
 
 
 def logical_tick(game: RtGame) -> int:
-    return int(game.state.time / game.cfg.tick_seconds)
+    return int((game.state.time + TIME_EPS) / game.cfg.tick_seconds)
 
 
 def snapshot(game: RtGame, events: list[Event], names: list[str] | None = None,

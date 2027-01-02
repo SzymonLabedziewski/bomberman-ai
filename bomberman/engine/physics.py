@@ -205,9 +205,11 @@ def _collide(state: GameState, body: Body, axis: int, v1: float, hit: tuple, cfg
         e = _wall_restitution(body, cfg)
         _set_axis(body, axis, (1.0 + e) * u - e * v1)
     else:
+        if state.rt is not None:
+            _set_axis(body, axis, 0.0)
         # Zderzenie prostopadłe (T-bone) z bombą w ruchu w drugiej osi: odbicie w osi ruchu
         # zachowuje ruch jednoosiowy `other` oraz energię kinetyczną przy `restitution_body == 1`.
-        if _along(other, 1 - axis) != 0.0:
+        elif _along(other, 1 - axis) != 0.0:
             _set_axis(body, axis, -ph.restitution_body * v1)
         else:
             v2 = _along(other, axis)
