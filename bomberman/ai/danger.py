@@ -17,6 +17,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from bomberman.ai.rt_physics import (
+    cell_floor_char as _cell_floor_char,
+    rt_effective_cfg,
+    rt_step_cfg_for_bombs as _rt_step_cfg_for_bombs,
+)
 from bomberman.config import GameConfig
 from bomberman.engine import physics
 from bomberman.engine.rules import bomb_at, obstacle_at, step
@@ -24,8 +29,6 @@ from bomberman.engine.state import BOX, DIR4, EMPTY, WALL, Action, Bomb, Cell, G
 from bomberman.realtime.terrain import terrain_of
 
 RT_REACTION_MARGIN_S = 0.20
-RT_ICE_TURN_PENALTY_S = 0.16
-RT_ICE_START_PENALTY_S = 0.10
 
 
 def _stay_actions(sim: GameState) -> tuple[Action, ...]:
@@ -50,13 +53,6 @@ class OpponentEscapeInfo:
     can_throw_escape: bool
     hard_trapped: bool
     kick_escape_actions: tuple[Action, ...] = ()
-
-
-def _cell_floor_char(state: GameState, cell: Cell) -> str:
-    floor = state.floor
-    if floor is not None and 0 <= cell < len(floor):
-        return floor[cell]
-    return "g"
 
 
 def rt_dir_state(dx: int, dy: int) -> int:
@@ -178,8 +174,14 @@ def rt_step_travel_time(
     me_pos = rt.get("me_pos")
     # Użyj ciągłego `me_pos` wyłącznie gdy `pid` faktycznie odpowiada `me` (jeśli podano)
     # oraz współrzędne `me_pos` zaokrąglają się do komórki `src`.
+    me_id = rt.get("me_id")
     use_me_pos = False
-    if me_pos is not None and src == state.player_cell(pid) and (me is None or pid == me):
+    if (
+        me_pos is not None
+        and src == state.player_cell(pid)
+        and (me is None or pid == me)
+        and (me_id is None or int(me_id) == pid)
+    ):
         mx, my = float(me_pos[0]), float(me_pos[1])
         if int(my + 0.5) * w + int(mx + 0.5) == src:
             use_me_pos = True
@@ -253,8 +255,17 @@ def bomb_slide_endpoint(
             # Ochrona przed zawinięciem wiersza w tablicy 1D
             if cur_dx != 0 and (nxt // w != cur // w):
                 blocked = True
+                hit_bomb = False
             else:
-                blocked = _is_blocked(nxt)
+                hit_bomb = (
+                    0 <= nxt < n_cells
+                    and grid[nxt] == EMPTY
+                    and (not ignore_bomb_cell or nxt != cell)
+                    and bomb_at(state, nxt) is not None
+                )
+                blocked = hit_bomb or _is_blocked(nxt)
+            if hit_bomb:
+                return cur, True
             if blocked:
                 hit_wall = True
                 if bounces >= max_bounces:
@@ -376,6 +387,8 @@ def tarjan_articulation_cuts(
     timer += 1
     sub[u_far] = 1
     has_opp[u_far] = (u_far == opp_cell)
+    root_children = 0
+    root_opp_subs: list[int] = []
     # Stos: (wierzchołek, indeks następnego sąsiada)
     stack: list[tuple[Cell, int]] = [(u_far, 0)]
     while stack:
@@ -385,6 +398,8 @@ def tarjan_articulation_cuts(
             stack[-1] = (u, idx + 1)
             v = nbrs[idx]
             if v not in disc:
+                if u == u_far:
+                    root_children += 1
                 parent[v] = u
                 disc[v] = low[v] = timer
                 timer += 1
@@ -403,10 +418,15 @@ def tarjan_articulation_cuts(
                 sub[pu] += sub[u]
                 if has_opp[u]:
                     has_opp[pu] = True
-                if pu != opp_cell and low[u] >= disc[pu] and has_opp[u] and sub[u] <= max_pocket:
+                if pu == u_far:
+                    if pu != opp_cell and has_opp[u] and sub[u] <= max_pocket:
+                        root_opp_subs.append(sub[u])
+                elif pu != opp_cell and low[u] >= disc[pu] and has_opp[u] and sub[u] <= max_pocket:
                     prev = art_cuts.get(pu)
                     if prev is None or sub[u] < prev:
                         art_cuts[pu] = sub[u]
+    if root_children >= 2 and root_opp_subs:
+        art_cuts[u_far] = min(root_opp_subs)
     return art_cuts
 
 
@@ -417,59 +437,24 @@ def escape_bottlenecks(state: GameState, target_area: set[Cell], opp_cell: Cell)
     cuts = tarjan_articulation_cuts(state, opp_cell, max_pocket=12)
     candidates = set(cuts.keys())
     if len(target_area) <= 6:
-        w = state.width
+        w, h = state.width, state.height
         grid = state.grid
         n_cells = len(grid)
         for c in target_area:
-            if c != opp_cell and 0 <= c < n_cells and grid[c] == EMPTY and bomb_at(state, c) is None:
+            if not (0 <= c < n_cells):
+                continue
+            if c != opp_cell and grid[c] == EMPTY and bomb_at(state, c) is None:
                 candidates.add(c)
-            for delta in (-w, w, -1, 1):
-                n = c + delta
-                if 0 <= n < n_cells and grid[n] == EMPTY and bomb_at(state, n) is None:
+            cx, cy = c % w, c // w
+            for dx, dy in DIR4:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < h):
+                    continue
+                n = ny * w + nx
+                if grid[n] == EMPTY and bomb_at(state, n) is None:
                     if not (state.obstacles and obstacle_at(state, n)):
                         candidates.add(n)
     return candidates
-
-
-def rt_effective_cfg(cfg: GameConfig, state: GameState, terrain_key: str = "g") -> GameConfig:
-    """Przelicza parametry fizyki kopnięć z trybu RT (pola/s, pola/s²) na jednostki ticka logicznego.
-
-    W trybie klasycznym (`state.rt is None`) zwraca niezmienione `cfg`.
-    """
-    rt = getattr(state, "rt", None)
-    if not rt:
-        return cfg
-    tick_s = float(rt.get("tick_seconds", 0.3))
-    terr = terrain_of(terrain_key)
-    kick_speed_rt = float(rt.get("kick_speed_rt", 6.0))
-    friction_rt = float(rt.get("bomb_friction_rt", 6.0))
-    restitution_rt = float(rt.get("bomb_restitution_rt", cfg.physics.restitution_wall))
-    eff_phys = replace(
-        cfg.physics,
-        kick_speed=kick_speed_rt * tick_s * terr.kick_mult,
-        friction=friction_rt * (tick_s * tick_s) * terr.bomb_friction_mult,
-        restitution_wall=restitution_rt,
-    )
-    return replace(cfg, physics=eff_phys)
-
-
-def _rt_step_cfg_for_bombs(cfg: GameConfig, sim: GameState) -> GameConfig:
-    """Dobiera `rt_effective_cfg` dla poruszających się bomb w `predict()`.
-
-    Przy wielu poruszających się bombach na różnych podłożach przyjmuje zachowawczo
-    najmniejsze tarcie (dłuższy ślizg), żeby nie zaniżyć zagrożenia.
-    """
-    rt = getattr(sim, "rt", None)
-    if not rt or not sim.bombs:
-        return cfg
-    w = sim.width
-    moving = [b for b in sim.bombs if b.vx or b.vy]
-    if not moving:
-        return cfg
-    terr_keys = [_cell_floor_char(sim, int(b.y + 0.5) * w + int(b.x + 0.5)) for b in moving]
-    # Wybierz teren o najmniejszym mnożniku tarcia (lód < trawa < piasek)
-    best_key = min(terr_keys, key=lambda k: terrain_of(k).bomb_friction_mult)
-    return rt_effective_cfg(cfg, sim, best_key)
 
 
 def _snapshot(sim: GameState, knocks: dict[Cell, tuple[int, int, float]],
@@ -490,12 +475,17 @@ def _snapshot(sim: GameState, knocks: dict[Cell, tuple[int, int, float]],
 
 def _unshielded_cross(grid: list[int], w: int, x: int, y: int, radius: int) -> set[Cell]:
     """Krzyż ognia bez osłony ruchomych przeszkód (zatrzymują go tylko ściany i skrzynie)."""
+    h = len(grid) // w
     center = y * w + x
     cells = {center}
-    for delta in (-w, w, -1, 1):
-        c = center
+    for dx, dy in DIR4:
+        nx, ny = x, y
         for _ in range(radius):
-            c += delta
+            nx += dx
+            ny += dy
+            if not (0 <= nx < w and 0 <= ny < h):
+                break
+            c = ny * w + nx
             if grid[c] == WALL:
                 break
             cells.add(c)
@@ -564,31 +554,42 @@ def with_kick_threats(state: GameState, me: int, timeline: list[TickInfo], cfg: 
     is_rt = bool(getattr(state, "rt", None))
     fire: list[set[Cell]] = [set() for _ in timeline]
     taken: list[set[Cell]] = [set() for _ in timeline]
+    h_grid = state.height
+    absent_modes = (False, True) if state.obstacles else (True,)
     for b in state.bombs:
         if b.vx or b.vy:
             continue
-        cell = int(b.y + 0.5) * w + int(b.x + 0.5)
+        bx, by = int(b.x + 0.5), int(b.y + 0.5)
+        cell = by * w + bx
         b_cfg = rt_effective_cfg(cfg, state, _cell_floor_char(state, cell)) if is_rt else cfg
         for dx, dy in DIR4:
-            d = reach.get(cell - dy * w - dx)
+            kx, ky = bx - dx, by - dy
+            fx, fy = bx + dx, by + dy
+            if not (0 <= kx < w and 0 <= ky < h_grid and 0 <= fx < w and 0 <= fy < h_grid):
+                continue
+            d = reach.get(ky * w + kx)
             if d is None or d >= b.timer or d >= horizon:
                 continue
-            front = cell + dy * w + dx
-            if not (0 <= front < len(state.grid)) or state.grid[front] != EMPTY or bomb_at(state, front) is not None:
+            front = fy * w + fx
+            if state.grid[front] != EMPTY or bomb_at(state, front) is not None:
                 continue
             if state.obstacles and obstacle_at(state, front):
                 continue
             base = state.clone()
             for _ in range(d):
                 step(base, _stay_actions(base), _rt_step_cfg_for_bombs(cfg, base) if is_rt else cfg, record=False)
-            for absent in (False, True):
+            for absent in absent_modes:
                 sim = base.clone()
                 target = next((x for x in sim.bombs if x.id == b.id), None)
                 if target is None or target.vx or target.vy:
                     break
-                t_cell = int(target.y + 0.5) * w + int(target.x + 0.5)
-                t_front = t_cell + dy * w + dx
-                if not (0 <= t_front < len(sim.grid)) or sim.grid[t_front] != EMPTY or bomb_at(sim, t_front) is not None:
+                tx, ty = int(target.x + 0.5), int(target.y + 0.5)
+                t_cell = ty * w + tx
+                tfx, tfy = tx + dx, ty + dy
+                if not (0 <= tfx < w and 0 <= tfy < h_grid):
+                    break
+                t_front = tfy * w + tfx
+                if sim.grid[t_front] != EMPTY or bomb_at(sim, t_front) is not None:
                     break
                 if sim.obstacles and obstacle_at(sim, t_front):
                     break
@@ -648,7 +649,7 @@ def with_throw_threats(state: GameState, me: int, timeline: list[TickInfo], cfg:
     for p in state.players:
         if p.id == me or not p.alive:
             continue
-        lv = int(throw_levels[p.id]) if p.id < len(throw_levels) else int(bool(p.can_throw))
+        lv = int(throw_levels[p.id]) if p.id < len(throw_levels) else int(p.can_throw or 0)
         if lv <= 0:
             continue
         cd = float(throw_cds[p.id]) if (throw_cds and p.id < len(throw_cds)) else 0.0
@@ -673,19 +674,27 @@ def with_throw_threats(state: GameState, me: int, timeline: list[TickInfo], cfg:
             target = next((x for x in sim.bombs if x.id == b_under.id), None)
             if target is None:
                 continue
+            sim.bombs = [x for x in sim.bombs if x.id != b_under.id]
+            land_t = min(min_land_t, horizon)
+            for _ in range(land_t):
+                step(sim, _stay_actions(sim), _rt_step_cfg_for_bombs(cfg, sim), record=False)
             target.x, target.y = float(spot[0]), float(spot[1])
             target.vx = target.vy = 0.0
             target.moved = True
-            sub = predict(sim, horizon, cfg, absent=me)
+            target.timer = max(1, target.timer - land_t)
+            sim.bombs.append(target)
             land_cell = spot[1] * w + spot[0]
-            for t in range(1, len(sub)):
-                if t >= min_land_t:
-                    taken[t].add(land_cell)
-                if sub[t].flames:
-                    fire[t] |= sub[t].flames
-                    any_added = True
-            if min_land_t < len(taken):
+            if land_t < len(taken):
+                taken[land_t].add(land_cell)
                 any_added = True
+            sub = predict(sim, max(0, horizon - land_t), cfg, absent=me)
+            for i in range(1, len(sub)):
+                tt = land_t + i
+                if tt < len(taken):
+                    taken[tt] |= sub[i].occupied
+                    if sub[i].flames:
+                        fire[tt] |= sub[i].flames
+                        any_added = True
 
     if not any_added:
         return timeline
@@ -711,7 +720,7 @@ def speed_weighted_reach(state: GameState, me: int, horizon: int, cfg: GameConfi
 
     if start is not None:
         opp_speeds = [float(speeds[p.id]) for p in state.players if p.id != me and p.alive and p.id < len(speeds)]
-        opp_sources = [(start, min(opp_speeds) if opp_speeds else base_speed)]
+        opp_sources = [(start, max(opp_speeds) if opp_speeds else base_speed)]
     else:
         opp_sources = [
             (state.player_cell(p.id), float(speeds[p.id]) if p.id < len(speeds) else base_speed)
@@ -941,7 +950,7 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
     init_cell, init_t = src, start_t
     init_prefix: list[Cell] = []
     if 0 < start_t <= last:
-        if src in flames_at[start_t]:
+        if src in flames_at[start_t] or src in timeline[start_t].obstacles:
             if stats is not None:
                 stats["nodes"] = 0
             return None
@@ -987,11 +996,17 @@ def escape_path(state: GameState, me: int, timeline: list[TickInfo], cfg: GameCo
         cur = timeline[t]
         nxt = timeline[t + 1]
         fire = flames_at[t + 1]
-        for n in (c - w, c + w, c - 1, c + 1, c):
+        cx, cy = c % w, c // w
+        h_grid = state.height
+        for dx, dy in (*DIR4, (0, 0)):
+            nx, ny = cx + dx, cy + dy
+            if not (0 <= nx < w and 0 <= ny < h_grid):
+                continue
+            n = ny * w + nx
             if n != c:
                 if cur.grid[n] != EMPTY or n in cur.occupied:
                     continue
-            if n in fire:
+            if n in fire or n in nxt.obstacles:
                 continue
             segment = [n]
             node = (n, t + 1)
@@ -1060,6 +1075,11 @@ def _timed_escape_path(state: GameState, me: int, timeline: list[TickInfo], star
     def safe_goal(cell: Cell, t: int) -> bool:
         return t >= last or t >= last_danger.get(cell, 0)
 
+    if 0 < start_t <= last and (burning(src, start_t, start_t) or src in timeline[start_t].obstacles):
+        if stats is not None:
+            stats["nodes"] = 0
+        return None
+
     first_goal = None
     if safe_goal(src, start_t):
         if collect is None or start_t >= last:
@@ -1086,15 +1106,24 @@ def _timed_escape_path(state: GameState, me: int, timeline: list[TickInfo], star
         if t >= last:
             continue
         cur = timeline[t]
-        for n in (c - w, c + w, c - 1, c + 1, c):
+        cx, cy = c % w, c // w
+        h_grid = state.height
+        for dx, dy in (*DIR4, (0, 0)):
+            nx, ny = cx + dx, cy + dy
+            if not (0 <= nx < w and 0 <= ny < h_grid):
+                continue
+            n = ny * w + nx
             k = 1 if n == c else max(1, int(step_cost(n)))
             if n != c:
                 if cur.grid[n] != EMPTY or n in cur.occupied:
                     continue
-                if k > 1 and burning(c, t + 1, t + k - 1):
+                if k > 1 and (
+                    burning(c, t + 1, t + k - 1)
+                    or any(c in timeline[tt].obstacles for tt in range(t + 1, min(last, t + k - 1) + 1))
+                ):
                     continue
             nt = min(last, t + k)
-            if burning(n, t + k, t + k):
+            if burning(n, nt, nt) or n in timeline[nt].obstacles:
                 continue
             node = (n, nt)
             if node in parent:
@@ -1174,6 +1203,7 @@ def _rt_blast_intervals(
     flame_s = float(rt.get("flame_seconds", cfg.flame_duration * tick_s))
     raw_fuses: dict[int, float] = rt.get("raw_bomb_fuses") or {}
     raw_flames: dict[int, float] = rt.get("raw_flames") or {}
+    flying_eta: dict[int, float] = rt.get("flying_bombs") or {}
 
     intervals: dict[Cell, list[tuple[float, float]]] = {}
     for c, left in (raw_flames.items() if raw_flames else state.flames.items()):
@@ -1207,11 +1237,17 @@ def _rt_blast_intervals(
             by_cell.setdefault(by * w + bx, []).append(i)
 
         det_time: list[float] = [b[3] for b in bomb_list]
-        # Bomba stojąca w już płonącym polu wybucha natychmiast (t=0)
-        for i, (_, bx, by, _, _) in enumerate(bomb_list):
+        # Bomba stojąca w płomieniu wybucha przy t=0; bomba w locie wybucha w chwili lądowania, jeśli płomień jeszcze trwa
+        for i, (bid, bx, by, _, _) in enumerate(bomb_list):
             c = by * w + bx
-            if c in intervals and any(t0 <= 1e-6 for t0, _ in intervals[c]):
-                det_time[i] = 0.0
+            if c in intervals:
+                eta = float(flying_eta.get(bid, 0.0))
+                if eta <= 1e-6:
+                    if any(t0 <= 1e-6 for t0, _ in intervals[c]):
+                        det_time[i] = 0.0
+                else:
+                    if any(t0 <= eta + 1e-6 <= t1 for t0, t1 in intervals[c]):
+                        det_time[i] = min(det_time[i], eta)
 
         heap: list[tuple[float, int]] = [(det_time[i], i) for i in range(n_b)]
         heapq.heapify(heap)
@@ -1231,24 +1267,37 @@ def _rt_blast_intervals(
                 if not processed[other_i] and t_exp < det_time[other_i] - 1e-9:
                     det_time[other_i] = t_exp
                     heapq.heappush(heap, (t_exp, other_i))
+            h_grid = state.height
             for dx, dy in DIR4:
-                c = center
+                nx, ny = bx, by
                 for _ in range(rad):
-                    c += dy * w + dx
-                    if not (0 <= c < len(grid)) or grid[c] == WALL:
+                    nx += dx
+                    ny += dy
+                    if not (0 <= nx < w and 0 <= ny < h_grid):
+                        break
+                    c = ny * w + nx
+                    if grid[c] == WALL:
                         break
                     intervals.setdefault(c, []).append((t0, t1))
                     if grid[c] == BOX:
-                        if c not in box_clear or t_exp < box_clear[c]:
-                            box_clear[c] = t_exp
-                        break
+                        prev_clear = box_clear.get(c)
+                        if prev_clear is None or prev_clear >= t_exp - 1e-9:
+                            if prev_clear is None or t_exp < prev_clear:
+                                box_clear[c] = t_exp
+                            break
                     hit = by_cell.get(c)
                     if hit:
-                        for other_i in hit:
-                            if not processed[other_i] and t_exp < det_time[other_i] - 1e-9:
-                                det_time[other_i] = t_exp
-                                heapq.heappush(heap, (t_exp, other_i))
-                        break
+                        active_others = [
+                            other_i for other_i in hit
+                            if not processed[other_i]
+                            and t_exp >= float(flying_eta.get(bomb_list[other_i][0], 0.0)) - 1e-6
+                        ]
+                        if active_others:
+                            for other_i in active_others:
+                                if t_exp < det_time[other_i] - 1e-9:
+                                    det_time[other_i] = t_exp
+                                    heapq.heappush(heap, (t_exp, other_i))
+                            break
 
     last_end: dict[Cell, float] = {}
     for c, ivs in intervals.items():
@@ -1283,6 +1332,7 @@ def rt_escape_path(
     player_id: int | None = None,
     init_axis: int | None = None,
     init_dir: int | None = None,
+    use_me_pos: bool = True,
 ) -> list[Cell] | None:
     """Dokładny ciągłoczasowy Dijkstra ucieczki dla trybu Realtime na stanie `(cell, axis)`.
 
@@ -1314,6 +1364,10 @@ def rt_escape_path(
     intervals, last_end, bomb_clear, box_clear = _rt_blast_intervals(
         state, cfg, extra_bombs=extra_bombs, fire_margin_s=fire_margin_s,
     )
+    if _rt_is_burning(intervals, src, start_t_s, start_t_s):
+        if stats is not None:
+            stats["nodes"] = 0
+        return None
     # Bezpieczne pola to takie, na których po czasie t nie wybuchnie już żaden płomień
     if src not in last_end or start_t_s > last_end[src] + 1e-9:
         if collect is None:
@@ -1322,8 +1376,15 @@ def rt_escape_path(
             return [src]
         collect.add(src)
 
-    # Sprawdź początkowe odchylenie podkomórkowe (tylko gdy start == bieżąca pozycja gracza)
-    me_pos = rt.get("me_pos") if (pid == me and start is None) else None
+    # Sprawdź początkowe odchylenie podkomórkowe (wyłącznie gdy me_pos należy do pid i zgadza się z src)
+    me_pos = None
+    me_id = rt.get("me_id")
+    if use_me_pos and pid == me and start is None and (me_id is None or int(me_id) == pid):
+        raw_me_pos = rt.get("me_pos")
+        if raw_me_pos is not None:
+            mx, my = float(raw_me_pos[0]), float(raw_me_pos[1])
+            if int(my + 0.5) * w + int(mx + 0.5) == src:
+                me_pos = raw_me_pos
     init_x, init_y = (float(me_pos[0]), float(me_pos[1])) if me_pos else (float(src % w), float(src // w))
     init_vx, init_vy = (float(me_pos[2]), float(me_pos[3])) if me_pos else (0.0, 0.0)
     # 5-stanowy kierunek ruchu: 0=STOP, 1=+X, 2=-X, 3=+Y, 4=-Y (ujemne = oczekiwanie STAY)
@@ -1363,7 +1424,8 @@ def rt_escape_path(
     deepest_node: tuple[Cell, int] = (src, resolved_dir)
     deepest_t = start_t_s
     nodes_expanded = 0
-    max_nodes = 800
+    max_nodes = max(800, len(grid) * 6)
+    h_grid = state.height
 
     def _finish(path: list[Cell] | None) -> list[Cell] | None:
         if stats is not None:
@@ -1384,12 +1446,22 @@ def rt_escape_path(
         if t > best_t.get((c, d_state), 1e9) + 1e-9:
             continue
         nodes_expanded += 1
+        if c not in last_end or t > last_end[c] + 1e-9:
+            if collect is None:
+                return _finish(_reconstruct_rt((c, d_state)))
+            collect.add(c)
+            if first_goal is None:
+                first_goal = (c, d_state)
         c_terr = terrain_of(floor[c]) if (floor is not None and 0 <= c < len(floor)) else terrain_of("g")
         is_first_step = (c == src and me_pos is not None and abs(t - start_t_s) < 1e-9)
+        cx, cy = c % w, c // w
 
         for dx, dy in DIR4:
-            n = c + dy * w + dx
-            if not (0 <= n < len(grid)) or grid[n] == WALL:
+            nx, ny = cx + dx, cy + dy
+            if not (0 <= nx < w and 0 <= ny < h_grid):
+                continue
+            n = ny * w + nx
+            if grid[n] == WALL:
                 continue
             if grid[n] == BOX:
                 clear_t = box_clear.get(n)
@@ -1437,7 +1509,12 @@ def rt_escape_path(
             if nt > max_horizon_s:
                 continue
             t_mid = t + dt_exit
-            if _rt_is_burning(intervals, c, t + 1e-4, t_mid - 1e-4):
+            if dt_exit > 1e-6:
+                c_t0 = t + 1e-4 if dt_exit > 2e-4 else t
+                c_t1 = max(c_t0, t_mid - 1e-4 if dt_exit > 2e-4 else t_mid)
+                if _rt_is_burning(intervals, c, c_t0, c_t1):
+                    continue
+            elif _rt_is_burning(intervals, c, t, t):
                 continue
             if _rt_is_burning(intervals, n, t_mid, nt):
                 continue
@@ -1448,12 +1525,6 @@ def rt_escape_path(
                 if nt > deepest_t:
                     deepest_t = nt
                     deepest_node = node
-                if n not in last_end or nt > last_end[n] + 1e-9:
-                    if collect is None:
-                        return _finish(_reconstruct_rt(node))
-                    collect.add(n)
-                    if first_goal is None:
-                        first_goal = node
                 order += 1
                 heapq.heappush(heap, (nt, order, n, n_dir))
 
@@ -1461,7 +1532,10 @@ def rt_escape_path(
         if c in last_end and not _rt_is_burning(intervals, c, t, t + 1e-4):
             wait_targets: list[float] = []
             for dx, dy in DIR4:
-                n = c + dy * w + dx
+                wnx, wny = cx + dx, cy + dy
+                if not (0 <= wnx < w and 0 <= wny < h_grid):
+                    continue
+                n = wny * w + wnx
                 ivs = intervals.get(n)
                 if ivs:
                     for _, t_end in ivs:
@@ -1512,8 +1586,13 @@ def opponent_escape_analysis(
     h = max(len(timeline) - 1, default_horizon(cfg, state))
 
     walk_area: set[Cell] = set()
-    if is_rt and "raw_bomb_fuses" in rt and "player_speeds" in rt:
-        rt_escape_path(state, opp_id, cfg, collect=walk_area, player_id=opp_id)
+    if (
+        is_rt
+        and "raw_bomb_fuses" in rt
+        and "player_speeds" in rt
+        and not any(b.moving for b in state.bombs)
+    ):
+        rt_escape_path(state, opp_id, cfg, collect=walk_area, player_id=opp_id, use_me_pos=False)
     else:
         escape_path(state, opp_id, timeline, cfg, collect=walk_area)
 
@@ -1521,16 +1600,20 @@ def opponent_escape_analysis(
     kick_actions: list[Action] = []
     if opp.has_kick(cfg) and state.bombs:
         opp_cell = state.player_cell(opp_id)
+        ocx, ocy = opp_cell % w, opp_cell // w
+        h_grid = state.height
         for a, (dx, dy) in ((Action.UP, (0, -1)), (Action.DOWN, (0, 1)),
                             (Action.LEFT, (-1, 0)), (Action.RIGHT, (1, 0))):
-            adj = opp_cell + dy * w + dx
-            if not (0 <= adj < len(state.grid)):
+            ax, ay = ocx + dx, ocy + dy
+            fx, fy = ax + dx, ay + dy
+            if not (0 <= ax < w and 0 <= ay < h_grid and 0 <= fx < w and 0 <= fy < h_grid):
                 continue
+            adj = ay * w + ax
             b_adj = bomb_at(state, adj)
             if b_adj is None or b_adj.moving:
                 continue
-            front = adj + dy * w + dx
-            if not (0 <= front < len(state.grid)) or state.grid[front] != EMPTY or bomb_at(state, front) is not None:
+            front = fy * w + fx
+            if state.grid[front] != EMPTY or bomb_at(state, front) is not None:
                 continue
             if state.obstacles and obstacle_at(state, front):
                 continue
@@ -1550,7 +1633,7 @@ def opponent_escape_analysis(
     if is_rt and opp.has_throw(cfg) and state.bombs:
         throw_levels = rt.get("player_throw_levels") or []
         throw_cds = rt.get("player_throw_cds") or []
-        lv = int(throw_levels[opp_id]) if opp_id < len(throw_levels) else int(bool(opp.can_throw))
+        lv = int(throw_levels[opp_id]) if opp_id < len(throw_levels) else int(opp.can_throw or 0)
         cd = float(throw_cds[opp_id]) if opp_id < len(throw_cds) else 0.0
         if lv > 0 and cd <= 0.35:
             ox, oy = int(opp.x + 0.5), int(opp.y + 0.5)

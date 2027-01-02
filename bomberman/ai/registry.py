@@ -34,9 +34,9 @@ def make_bot(name: str, cfg: GameConfig, seed: int = 0, **params: Any) -> Bot:
     from bomberman.ai.planner_bot import PlannerBot
 
     if name == "random":
-        return RandomBot(cfg, seed)
+        return RandomBot(cfg, seed, **params)
     if name == "randomsafe":
-        return RandomSafeBot(cfg, seed)
+        return RandomSafeBot(cfg, seed, **params)
     if name == "planner":
         return PlannerBot(cfg, seed, **params)
     if name == "montecarlo":

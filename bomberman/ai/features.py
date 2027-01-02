@@ -7,29 +7,45 @@ from bomberman.engine.state import BOX, DIR4, EMPTY, WALL, Cell, GameState
 
 def _blast_cells(state: GameState, center: Cell, radius: int) -> set[Cell]:
     """Pola krzyża wybuchu; ściana i skrzynia zatrzymują promień."""
-    width = state.width
+    w, h = state.width, state.height
+    grid = state.grid
+    if not (0 <= center < len(grid)):
+        return set()
+    cx, cy = center % w, center // w
     cells = {center}
     for dx, dy in DIR4:
-        cell = center
+        nx, ny = cx, cy
         for _ in range(radius):
-            cell += dy * width + dx
-            if state.grid[cell] == WALL:
+            nx += dx
+            ny += dy
+            if not (0 <= nx < w and 0 <= ny < h):
+                break
+            cell = ny * w + nx
+            if grid[cell] == WALL:
                 break
             cells.add(cell)
-            if state.grid[cell] == BOX:
+            if grid[cell] == BOX:
                 break
     return cells
 
 
 def attack_cells(state: GameState, target: Cell, radius: int) -> set[Cell]:
     """Pola, z których bomba może dosięgnąć celu w linii prostej."""
-    width = state.width
+    w, h = state.width, state.height
+    grid = state.grid
+    if not (0 <= target < len(grid)):
+        return set()
+    tx, ty = target % w, target // w
     cells: set[Cell] = set()
-    for delta in (-width, width, -1, 1):
-        cell = target
+    for dx, dy in DIR4:
+        nx, ny = tx, ty
         for _ in range(radius):
-            cell += delta
-            if state.grid[cell] != EMPTY:
+            nx += dx
+            ny += dy
+            if not (0 <= nx < w and 0 <= ny < h):
+                break
+            cell = ny * w + nx
+            if grid[cell] != EMPTY:
                 break
             cells.add(cell)
     return cells
@@ -37,10 +53,17 @@ def attack_cells(state: GameState, target: Cell, radius: int) -> set[Cell]:
 
 def box_neighbours(state: GameState) -> set[Cell]:
     """Puste pola sąsiadujące ze skrzyniami."""
-    width = state.width
+    w, h = state.width, state.height
+    grid = state.grid
     result: set[Cell] = set()
-    for cell, value in enumerate(state.grid):
-        if value == BOX:
-            result.update(neighbor for neighbor in (cell - width, cell + width, cell - 1, cell + 1)
-                          if state.grid[neighbor] == EMPTY)
+    for cell, value in enumerate(grid):
+        if value != BOX:
+            continue
+        cx, cy = cell % w, cell // w
+        for dx, dy in DIR4:
+            nx, ny = cx + dx, cy + dy
+            if 0 <= nx < w and 0 <= ny < h:
+                neighbor = ny * w + nx
+                if grid[neighbor] == EMPTY:
+                    result.add(neighbor)
     return result

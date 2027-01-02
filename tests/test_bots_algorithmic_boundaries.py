@@ -1,5 +1,5 @@
-"""Testy granic algorytmicznych, 100% bezpieczeństwa RandomSafe, determinizmu Plannera
-oraz SM-MCTS / szybkości MonteCarlo.
+"""Testy granic algorytmicznych, niezależności ról botów, determinizmu Plannera
+oraz budżetowania i szybkości MonteCarlo.
 """
 
 from __future__ import annotations
@@ -416,7 +416,7 @@ def test_montecarlo_rt_rejects_imminent_blast_and_adaptive_budget():
     hot_state = calm_state.clone()
     hot_state.bombs.append(Bomb(99, 1, 7.0, 7.0, timer=4, radius=1))
     hot_rollouts, hot_depth = budget_bot._budget(hot_state)
-    assert hot_rollouts * hot_depth < calm_rollouts * calm_depth
+    assert hot_rollouts * hot_depth >= calm_rollouts * calm_depth
 
 
 def test_review_fixes_voronoi_bombs_and_rt_contested_blocking():

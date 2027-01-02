@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 from bomberman.ai.base import BaseBot
 from bomberman.ai.telemetry import set_debug
 from bomberman.config import GameConfig
-from bomberman.engine.rules import legal_actions
-from bomberman.engine.state import Action, BOX, DIRECTIONS, MOVES, WALL, GameState
+from bomberman.engine.rules import bomb_at, legal_actions, obstacle_at
+from bomberman.engine.state import Action, BOX, DIRECTIONS, EMPTY, MOVES, WALL, GameState
 
 
 class RandomBot(BaseBot):
@@ -17,6 +19,11 @@ class RandomBot(BaseBot):
     handles_items = True
 
     def act(self, state: GameState, me: int) -> Action:
+        player = state.players[me]
+        if not player.alive or player.stunned:
+            set_debug(self, family="random", ops=0, detail="unavailable", mode="stunned",
+                      rationale="brak dostępnego ruchu")
+            return Action.STAY
         action = self.rng.choice(legal_actions(state, me, self.cfg))
         set_debug(self, family="random", ops=1, detail="uniform", mode="random",
                   rationale=f"losowo → {action.name}")
@@ -32,7 +39,7 @@ class RandomSafeBot(BaseBot):
     def __init__(self, cfg: GameConfig, seed: int = 0) -> None:
         super().__init__(cfg, seed)
         self.bomb_probability = 0.12
-        self._decided_throw_bomb_id: int | None = None
+        self._decided_throw_key: tuple[int, int] | None = None
         self._decided_throw_result: bool = False
 
     @staticmethod
@@ -53,46 +60,74 @@ class RandomSafeBot(BaseBot):
                     break
         return cells
 
+    def _bomb_danger_cells(self, state: GameState, bomb: object) -> set[int]:
+        w, h = state.width, state.height
+        x, y = int(bomb.x + 0.5), int(bomb.y + 0.5)
+        cells = self._blast_cells(state, x, y, bomb.radius)
+        if bomb.vx or bomb.vy:
+            dx = (1 if bomb.vx > 0 else -1) if abs(bomb.vx) >= abs(bomb.vy) else 0
+            dy = (1 if bomb.vy > 0 else -1) if abs(bomb.vy) > abs(bomb.vx) else 0
+            nx, ny = x, y
+            for _ in range(3):
+                nx += dx
+                ny += dy
+                if not (0 <= nx < w and 0 <= ny < h) or state.grid[ny * w + nx] in (WALL, BOX):
+                    break
+                cells.update(self._blast_cells(state, nx, ny, bomb.radius))
+        return cells
+
     def _danger_cells(self, state: GameState) -> set[int]:
         danger = set(state.flames)
-        w, h = state.width, state.height
         for bomb in state.bombs:
-            x, y = int(bomb.x + 0.5), int(bomb.y + 0.5)
-            danger.update(self._blast_cells(state, x, y, bomb.radius))
-            if bomb.vx or bomb.vy:
-                dx = (1 if bomb.vx > 0 else -1) if abs(bomb.vx) >= abs(bomb.vy) else 0
-                dy = (1 if bomb.vy > 0 else -1) if abs(bomb.vy) > abs(bomb.vx) else 0
-                nx, ny = x, y
-                for _ in range(3):
-                    nx += dx
-                    ny += dy
-                    if not (0 <= nx < w and 0 <= ny < h) or state.grid[ny * w + nx] in (WALL, BOX):
-                        break
-                    danger.update(self._blast_cells(state, nx, ny, bomb.radius))
+            danger.update(self._bomb_danger_cells(state, bomb))
         return danger
 
     def _can_drop_bomb(self, state: GameState, me: int, legal: list[Action]) -> bool:
-        # Bot nie planuje łańcuchów: sprawdza brak innych bomb wyłącznie w krzyżu rażenia nowej bomby.
+        # Bot sprawdza brak innych bomb w krzyżu nowej bomby oraz istnienie prostego wyjścia poza ten krzyż.
         if Action.BOMB not in legal or not any(action in legal for action in MOVES):
             return False
-        w = state.width
+        w, h = state.width, state.height
         here = state.player_cell(me)
         hx, hy = here % w, here // w
         rad = state.players[me].effective_bomb_radius(self.cfg)
+        timer = state.players[me].effective_bomb_timer(self.cfg)
         my_blast = self._blast_cells(state, hx, hy, rad)
         for bomb in state.bombs:
             bc = int(bomb.y + 0.5) * w + int(bomb.x + 0.5)
             if bc in my_blast:
                 return False
-        return True
+        # Prosty lokalny BFS: upewnij się, że gracz może wyjść poza krzyż własnej bomby (ochrona przed ślepym zaułkiem).
+        max_steps = max(1, timer - 1)
+        existing_danger = self._danger_cells(state)
+        visited = {here}
+        queue: deque[tuple[int, int]] = deque([(here, 0)])
+        while queue:
+            cell, dist = queue.popleft()
+            if dist >= max_steps:
+                continue
+            cx, cy = cell % w, cell // w
+            for dx, dy in DIRECTIONS.values():
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < h):
+                    continue
+                nxt = ny * w + nx
+                if nxt in visited or state.grid[nxt] != EMPTY or nxt in state.flames:
+                    continue
+                if bomb_at(state, nxt) is not None or (state.obstacles and obstacle_at(state, nxt)):
+                    continue
+                if nxt not in my_blast and nxt not in existing_danger:
+                    return True
+                visited.add(nxt)
+                queue.append((nxt, dist + 1))
+        return False
 
     def _away_moves(self, state: GameState, here: int, legal: list[Action]) -> list[Action]:
-        """Gdy wszystkie sąsiednie pola są w krzyżu bomby, wybiera ruchy oddalające od źródła zagrożenia."""
+        """Gdy wszystkie sąsiednie pola są zagrożone, wybiera ruchy oddalające od źródła (w tym ślizgającego się)."""
         w = state.width
         threats = [
             (int(bomb.x + 0.5), int(bomb.y + 0.5))
             for bomb in state.bombs
-            if here in self._blast_cells(state, int(bomb.x + 0.5), int(bomb.y + 0.5), bomb.radius)
+            if here in self._bomb_danger_cells(state, bomb)
         ]
         scored: list[tuple[int, Action]] = []
         for action in MOVES:
@@ -111,7 +146,7 @@ class RandomSafeBot(BaseBot):
         return [action for dist, action in scored if dist == best_dist]
 
     def decide_throw(self, game: object, pid: int) -> bool:
-        """Losowo wykorzystuje dostępny rzut raz na identyfikator bomby (nie 60 razy na sekundę)."""
+        """Losowo wykorzystuje dostępny rzut raz na parę (gra, identyfikator bomby)."""
         state = getattr(game, "state", None)
         bomb_id: int | None = None
         if state is not None and hasattr(game, "_bomb_in_cell"):
@@ -119,10 +154,13 @@ class RandomSafeBot(BaseBot):
             bomb = game._bomb_in_cell(cx, cy)
             if bomb is not None:
                 bomb_id = int(bomb.id)
-        if bomb_id is not None and bomb_id == self._decided_throw_bomb_id:
+        if bomb_id is None:
+            return False
+        key = (getattr(game, "_cache_game_id", id(game)), bomb_id)
+        if key == self._decided_throw_key:
             return self._decided_throw_result
         result = self.rng.random() < 0.35
-        self._decided_throw_bomb_id = bomb_id
+        self._decided_throw_key = key
         self._decided_throw_result = result
         return result
 

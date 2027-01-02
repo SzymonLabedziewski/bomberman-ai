@@ -12,13 +12,17 @@ akcje korzenia metodą UCB1.
 from __future__ import annotations
 
 import math
+import random
 from typing import Any
 
 from bomberman.ai.base import BaseBot
+from bomberman.ai.rt_physics import rt_step_cfg_for_bombs
 from bomberman.ai.telemetry import set_debug
 from bomberman.config import GameConfig
 from bomberman.engine.rules import legal_actions, step
 from bomberman.engine.state import Action, BOX, DIRECTIONS, GameState
+from bomberman.realtime.items import POWERUPS
+from bomberman.realtime.state import RtItem
 
 MAX_ROLLOUTS = 128
 MAX_DEPTH = 12
@@ -40,6 +44,7 @@ class MonteCarloBot(BaseBot):
         self.rollouts = int(rollouts)
         self.depth = int(depth)
         self.realtime = bool(realtime)
+        self._throw_rng = random.Random(int(seed) ^ 0x5A5A5A5A)
         self._throw_eval_cache_key: tuple | None = None
         self._throw_eval_cache_time = -math.inf
         self._throw_eval_cache_result = False
@@ -54,7 +59,6 @@ class MonteCarloBot(BaseBot):
                 rt_copy["player_speeds"] = list(rt_copy["player_speeds"])
         items_copy = None
         if state.items is not None:
-            from bomberman.realtime.state import RtItem
             items_copy = [
                 RtItem(it.id, it.kind, it.x, it.y, getattr(it, "protect", 0.0), getattr(it, "spawn_step", -1))
                 for it in state.items
@@ -69,29 +73,41 @@ class MonteCarloBot(BaseBot):
             state.floor, items_copy, rt_copy,
         )
 
-    def _step(self, state: GameState, me: int, actions: list[Action]) -> int:
-        cfg = self.cfg
-        if state.rt is not None:
-            from bomberman.ai.danger import _rt_step_cfg_for_bombs
-            cfg = _rt_step_cfg_for_bombs(cfg, state)
-        old_ids = {b.id for b in state.bombs}
-        boxes_before = {cell for cell, value in enumerate(state.grid) if value == BOX}
+    def _step(self, state: GameState, me: int, actions: list[Action], rng: random.Random | None = None) -> int:
+        cfg = rt_step_cfg_for_bombs(self.cfg, state) if state.rt is not None else self.cfg
+        need_new_fuse = bool(state.rt and int(state.rt.get("new_bomb_fuse", 0)) > 0)
+        old_ids = {b.id for b in state.bombs} if need_new_fuse else None
+        w = state.width
+        flames = state.flames
+        might_detonate = any(
+            b.timer <= 1
+            or (flames and (b.vx or b.vy or (int(b.y + 0.5) * w + int(b.x + 0.5)) in flames))
+            for b in state.bombs
+        )
+        boxes_before = {cell for cell, value in enumerate(state.grid) if value == BOX} if might_detonate else None
         step(state, actions, cfg, record=False)
-        if state.rt:
+        if need_new_fuse and old_ids is not None and state.rt:
             fuse = int(state.rt.get("new_bomb_fuse", 0))
-            if fuse > 0:
-                for bomb in state.bombs:
-                    if bomb.id not in old_ids:
-                        bomb.timer = min(bomb.timer, fuse)
-        broken = [cell for cell in boxes_before if state.grid[cell] != BOX]
-        me_bit = 1 << me
-        me_boxes = sum(1 for cell in broken if state.flame_info.get(cell, 0) & me_bit)
-        if state.rt and state.rt.get("powerups_enabled") and broken:
-            self._spawn_sampled_items(state, set(broken))
+            for bomb in state.bombs:
+                if bomb.id not in old_ids:
+                    bomb.timer = min(bomb.timer, fuse)
+        me_boxes = 0
+        if boxes_before:
+            broken = [cell for cell in boxes_before if state.grid[cell] != BOX]
+            if broken:
+                me_bit = 1 << me
+                me_boxes = sum(1 for cell in broken if state.flame_info.get(cell, 0) & me_bit)
+                if state.rt and state.rt.get("powerups_enabled"):
+                    self._spawn_sampled_items(state, set(broken), rng=rng)
         self._advance_items(state)
         return me_boxes
 
-    def _spawn_sampled_items(self, state: GameState, boxes_before: set[int]) -> None:
+    def _spawn_sampled_items(
+        self,
+        state: GameState,
+        boxes_before: set[int],
+        rng: random.Random | None = None,
+    ) -> None:
         """Losuje ulepszenia dopiero po zniszczeniu skrzyni, według jawnych ustawień meczu."""
         rt = state.rt or {}
         kinds = tuple(str(kind) for kind in (rt.get("powerup_kinds") or ()))
@@ -101,20 +117,20 @@ class MonteCarloBot(BaseBot):
         broken = sorted(cell for cell in boxes_before if state.grid[cell] != BOX)
         if not broken:
             return
-        from bomberman.realtime.state import RtItem
-
-        weights = {"bomb_up": 3.0, "fire_up": 3.0, "speed_up": 3.0, "kick": 1.5, "throw": 1.5}
+        gen = self.rng if rng is None else rng
+        kind_weights = [POWERUPS[k].weight if k in POWERUPS else 1.0 for k in kinds]
         next_id = max(
             int(rt.get("next_item_id", 0)),
             max((int(getattr(item, "id", -1)) for item in (state.items or [])), default=-1) + 1,
         )
-        protect = float(rt.get("flame_seconds", 1.0)) + 0.05
         for cell in broken:
-            if self.rng.random() >= rate:
+            if gen.random() >= rate:
                 continue
-            kind = self.rng.choices(kinds, weights=[weights.get(kind, 1.0) for kind in kinds], k=1)[0]
+            kind = gen.choices(kinds, weights=kind_weights, k=1)[0]
             state.items = list(state.items or [])
-            state.items.append(RtItem(next_id, kind, cell % state.width, cell // state.width, protect=protect))
+            state.items.append(
+                RtItem(next_id, kind, cell % state.width, cell // state.width, protect=0.0, spawn_step=state.tick)
+            )
             next_id += 1
         rt["next_item_id"] = next_id
 
@@ -133,8 +149,12 @@ class MonteCarloBot(BaseBot):
         for item in items:
             item.protect = max(0.0, float(getattr(item, "protect", 0.0)) - tick_s)
         burning = set(state.flames)
-        items = [item for item in items
-                 if item.protect > 0.0 or int(item.y) * state.width + int(item.x) not in burning]
+        items = [
+            item for item in items
+            if item.protect > 0.0
+            or getattr(item, "spawn_step", -1) == state.tick
+            or int(item.y) * state.width + int(item.x) not in burning
+        ]
 
         # Realtime obraca kolejność przy równoczesnym wejściu na ten sam kafel.
         n_players = len(state.players)
@@ -180,46 +200,56 @@ class MonteCarloBot(BaseBot):
         return min(1.0, value)
 
     def _budget(self, state: GameState) -> tuple[int, int]:
-        """Dobiera szerokość i horyzont do mapy, FFA, bomb i jawnych umiejętności."""
-        area = max(1, state.width * state.height)
-        alive = max(2, sum(player.alive for player in state.players))
-        skill_count = sum(
-            int(player.has_kick(self.cfg)) + int(player.has_throw(self.cfg))
-            + max(0, player.effective_max_bombs(self.cfg) - 1)
-            + max(0, player.effective_bomb_radius(self.cfg) - 1)
-            for player in state.players if player.alive
-        )
-        base_budget = self.rollouts * self.depth
-        if self.realtime:
-            rt_cap = min(RT_MAX_STEP_BUDGET, max(base_budget, 24))
-            low_budget = min(rt_cap, RT_MIN_STEP_BUDGET)
-            complexity = math.sqrt(area / 64.0)
-            complexity *= 1.0 + 0.30 * max(0, alive - 2)
-            complexity *= 1.0 + 0.025 * skill_count + 0.08 * len(state.bombs)
-            budget = int(max(low_budget, min(rt_cap, rt_cap / max(0.5, complexity))))
-        else:
-            complexity = math.sqrt(area / 225.0)
-            complexity *= 1.0 + 0.30 * max(0, alive - 2)
-            complexity *= 1.0 + 0.025 * skill_count + 0.02 * len(state.bombs)
-            low_budget = max(1, min(base_budget, max(24, base_budget // 3)))
-            high_budget = min(MAX_ROLLOUTS * MAX_DEPTH, max(base_budget, base_budget * 2))
-            budget = int(max(low_budget, min(high_budget, base_budget / max(0.35, complexity))))
-
+        """Dobiera szerokość i horyzont: w klasyku szanuje `rollouts`/`depth`, w RT nie głodzi UCB1."""
         max_timer = max(
             [player.effective_bomb_timer(self.cfg) for player in state.players if player.alive]
             + [bomb.timer for bomb in state.bombs],
             default=self.cfg.bomb_timer,
         )
-        horizon_scale = math.sqrt(225.0 / area) / math.sqrt(max(1.0, alive / 2.0))
+        if not self.realtime:
+            # Rozszerz horyzont ponad self.depth wyłącznie dla niestandardowego dłuższego zapalnika gracza.
+            if max_timer > self.cfg.bomb_timer and self.depth < max_timer + 1:
+                depth = min(MAX_DEPTH, max_timer + 1)
+                rollouts = max(2, min(self.rollouts, (self.rollouts * self.depth) // max(1, depth)))
+                return rollouts, depth
+            return self.rollouts, self.depth
+
+        area = max(1, state.width * state.height)
+        alive = max(2, sum(player.alive for player in state.players))
+        n_bombs = len(state.bombs)
+        has_hazard = n_bombs > 0 or bool(state.flames)
+
+        base_budget = self.rollouts * self.depth
+        rt_cap = min(RT_MAX_STEP_BUDGET, max(base_budget, 24))
+        # Większe mapy oszczędzają CPU w spokoju (<=120 ops na 15x15), ale obecność bomb ZWIĘKSZA budżet taktyczny.
+        calm_scale = math.sqrt(area / 64.0) * (1.0 + 0.12 * max(0, alive - 2))
+        calm_budget = int(max(min(rt_cap, RT_MIN_STEP_BUDGET), min(rt_cap, rt_cap / max(1.0, calm_scale))))
+        if has_hazard:
+            hazard_boost = 1.0 + min(0.65, 0.20 * n_bombs + (0.15 if state.flames else 0.0))
+            budget = int(min(rt_cap, max(calm_budget, round(calm_budget * hazard_boost))))
+        else:
+            budget = calm_budget
+
         min_fuse_depth = min(MAX_DEPTH, max_timer + 1)
         depth_cap = min(MAX_DEPTH, max(self.depth, min_fuse_depth))
-        depth = max(4, min(depth_cap, int(round(self.depth * min(1.25, horizon_scale)))))
-        depth = max(depth, min_fuse_depth)
-        depth = min(depth, max(min_fuse_depth, budget // 6))
-        rollouts = max(6, min(MAX_ROLLOUTS, budget // max(1, depth)))
+        # Zadbaj o co najmniej 12 rolloutów (gdy budżet pozwala), aby UCB1 miał realne iteracje adaptacyjne.
+        min_rollouts_target = min(self.rollouts, 12) if budget >= 48 else min(self.rollouts, 6)
+        max_depth_for_ucb = max(4, budget // max(1, min_rollouts_target))
+        depth = min(depth_cap, max(4, min(min_fuse_depth, max_depth_for_ucb)))
+        rollouts = max(min_rollouts_target, min(MAX_ROLLOUTS, budget // max(1, depth)))
+        if rollouts * depth > rt_cap:
+            rollouts = max(6, rt_cap // max(1, depth))
         return rollouts, depth
 
-    def _rollout(self, root: GameState, me: int, first: Action, depth_limit: int | None = None) -> float:
+    def _rollout(
+        self,
+        root: GameState,
+        me: int,
+        first: Action,
+        depth_limit: int | None = None,
+        rng: random.Random | None = None,
+    ) -> float:
+        gen = self.rng if rng is None else rng
         sim = self._fast_clone(root)
         depth_limit = self.depth if depth_limit is None else depth_limit
         total = 0.0
@@ -241,11 +271,11 @@ class MonteCarloBot(BaseBot):
                             a for a in legal
                             if (here + DIRECTIONS[a][1] * w + DIRECTIONS[a][0] if a in DIRECTIONS else here) not in flames
                         ]
-                        actions[pid] = self.rng.choice(non_flame or legal)
+                        actions[pid] = gen.choice(non_flame or legal)
                     else:
-                        actions[pid] = self.rng.choice(legal)
+                        actions[pid] = gen.choice(legal)
 
-            me_boxes = self._step(sim, me, actions)
+            me_boxes = self._step(sim, me, actions, rng=gen)
             if me_boxes > 0:
                 total += discount * min(0.03, me_boxes * 0.006)
             discount *= 0.985
@@ -288,14 +318,18 @@ class MonteCarloBot(BaseBot):
             return False
 
         key = (
+            getattr(game, "_cache_game_id", id(game)),
             bomb.id,
             player.cell,
             player.face,
             hash(bytes(game.state.grid)),
+            tuple((b.id, b.cell, round(b.fuse, 2), b.moving, b.flight is not None) for b in game.state.bombs),
+            tuple(sorted(game.state.flames.keys())),
             tuple((other.id, other.cell, other.alive) for other in game.state.players),
         )
         now = float(game.state.time)
-        if key == self._throw_eval_cache_key and now - self._throw_eval_cache_time < 0.15:
+        dt_cache = now - self._throw_eval_cache_time
+        if key == self._throw_eval_cache_key and 0.0 <= dt_cache < 0.15:
             return self._throw_eval_cache_result
 
         state = discrete_state(game, me=pid)
@@ -303,22 +337,31 @@ class MonteCarloBot(BaseBot):
         sim_bomb = next((item for item in thrown.bombs if item.id == bomb.id), None)
         if sim_bomb is None:
             return False
-        sim_bomb.x, sim_bomb.y = float(target[0]), float(target[1])
-        sim_bomb.vx = sim_bomb.vy = 0.0
-        sim_bomb.moved = True
         tick_seconds = max(1e-6, float((state.rt or {}).get("tick_seconds", 0.3)))
         flight_seconds = float((state.rt or {}).get("throw_seconds", 0.35))
         flight_ticks = max(1, int(round(flight_seconds / tick_seconds)))
-        # Upływ czasu lotu dotyczy całej planszy (wszystkich bomb), nie tylko rzuconej bomby
+        # Podczas lotu rzucona bomba nie blokuje pola docelowego i nie detonuje łańcuchowo przed lądowaniem.
+        thrown.bombs = [item for item in thrown.bombs if item.id != bomb.id]
         for _ in range(flight_ticks):
             if thrown.done or not thrown.players[pid].alive:
                 break
-            self._step(thrown, pid, [Action.STAY] * len(thrown.players))
+            self._step(thrown, pid, [Action.STAY] * len(thrown.players), rng=self._throw_rng)
+        sim_bomb.x, sim_bomb.y = float(target[0]), float(target[1])
+        sim_bomb.vx = sim_bomb.vy = 0.0
+        sim_bomb.moved = True
+        sim_bomb.timer = max(1, sim_bomb.timer - flight_ticks)
+        thrown.bombs.append(sim_bomb)
 
         samples, depth = self._budget(state)
-        samples = min(8, max(2, samples // 8))
-        keep_value = sum(self._rollout(state, pid, Action.STAY, depth) for _ in range(samples)) / samples
-        throw_value = sum(self._rollout(thrown, pid, Action.STAY, depth) for _ in range(samples)) / samples
+        samples = min(8, max(4, samples // 4))
+        keep_value = (
+            sum(self._rollout(state, pid, Action.STAY, depth, rng=self._throw_rng) for _ in range(samples))
+            / samples
+        )
+        throw_value = (
+            sum(self._rollout(thrown, pid, Action.STAY, depth, rng=self._throw_rng) for _ in range(samples))
+            / samples
+        )
         result = throw_value > keep_value
         self._throw_eval_cache_key = key
         self._throw_eval_cache_time = now

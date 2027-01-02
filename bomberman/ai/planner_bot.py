@@ -121,23 +121,29 @@ def _direction(a: Cell, b: Cell, w: int) -> Action:
         return Action.UP
     if d == w:
         return Action.DOWN
-    if d == -1:
+    if d == -1 and a // w == b // w:
         return Action.LEFT
-    if d == 1:
+    if d == 1 and a // w == b // w:
         return Action.RIGHT
     return Action.STAY
 
 
 def _boxes_in_blast(state: GameState, center: Cell, radius: int) -> set[Cell]:
-    w = state.width
+    w, h = state.width, state.height
     grid = state.grid
-    n_cells = len(grid)
+    if not (0 <= center < len(grid)):
+        return set()
+    cx, cy = center % w, center // w
     found: set[Cell] = set()
-    for delta in (-w, w, -1, 1):
-        c = center
+    for dx, dy in DIR4:
+        nx, ny = cx, cy
         for _ in range(radius):
-            c += delta
-            if not (0 <= c < n_cells) or grid[c] == WALL:
+            nx += dx
+            ny += dy
+            if not (0 <= nx < w and 0 <= ny < h):
+                break
+            c = ny * w + nx
+            if grid[c] == WALL:
                 break
             if grid[c] == BOX:
                 found.add(c)
@@ -199,7 +205,7 @@ def _upgrade_headroom(state: GameState, p: Player, cfg: GameConfig) -> int:
             headroom += 1
     if "throw" in kinds:
         levels = rt.get("player_throw_levels") or []
-        lv = int(levels[p.id]) if p.id < len(levels) else int(bool(p.can_throw))
+        lv = int(levels[p.id]) if p.id < len(levels) else int(p.can_throw or 0)
         if lv == 0:
             headroom += 1
     return headroom
@@ -216,10 +222,9 @@ def _best_box_cluster_cells(
     fuse_s: float = 1.5,
 ) -> set[Cell]:
     """Zwraca osiągalne bezpieczne pola maksymalizujące wydajność `E(c) = (boxes + 0.7·bt) / (t_walk + 0.35·t_fuse)`."""
-    w = state.width
+    w, h = state.width, state.height
     grid = state.grid
     floor = state.floor
-    n_cells = len(grid)
     is_rt = bool(getattr(state, "rt", None))
     best_val = -1e9
     scored: list[tuple[float, Cell]] = []
@@ -228,11 +233,16 @@ def _best_box_cluster_cells(
             continue
         cnt = 0
         bt_cnt = 0
-        for delta in (-w, w, -1, 1):
-            cur = c
+        cx, cy = c % w, c // w
+        for dx, dy in DIR4:
+            nx, ny = cx, cy
             for _ in range(radius):
-                cur += delta
-                if not (0 <= cur < n_cells) or grid[cur] == WALL:
+                nx += dx
+                ny += dy
+                if not (0 <= nx < w and 0 <= ny < h):
+                    break
+                cur = ny * w + nx
+                if grid[cur] == WALL:
                     break
                 if grid[cur] == BOX:
                     cnt += 1
@@ -276,13 +286,18 @@ def _clear_los(state: GameState, a: Cell, b: Cell) -> bool:
 
 
 def _cell_mobility(state: GameState, cell: Cell) -> int:
-    w = state.width
+    w, h = state.width, state.height
     grid = state.grid
-    n_cells = len(grid)
+    if not (0 <= cell < len(grid)):
+        return 0
+    cx, cy = cell % w, cell // w
     cnt = 0
-    for d in (-w, w, -1, 1):
-        n = cell + d
-        if 0 <= n < n_cells and grid[n] == EMPTY and bomb_at(state, n) is None:
+    for dx, dy in DIR4:
+        nx, ny = cx + dx, cy + dy
+        if not (0 <= nx < w and 0 <= ny < h):
+            continue
+        n = ny * w + nx
+        if grid[n] == EMPTY and bomb_at(state, n) is None:
             if not (state.obstacles and obstacle_at(state, n)):
                 cnt += 1
     return cnt
@@ -317,7 +332,7 @@ def _item_utility(state: GameState, p: Player, kind: str, cfg: GameConfig, my_te
         return 0.0 if p.has_kick(cfg) else 5.2
     if kind == "throw":
         levels = rt.get("player_throw_levels") or []
-        lv = int(levels[p.id]) if p.id < len(levels) else int(bool(p.can_throw))
+        lv = int(levels[p.id]) if p.id < len(levels) else int(p.can_throw or 0)
         if lv >= 2:
             return 0.0
         return 4.6 if lv == 0 else 2.6
@@ -371,7 +386,21 @@ class PlannerBot(BaseBot):
         enemies = [e for e in state.players if e.id != me and e.alive]
 
         if not enemies:
-            if in_danger(timeline, here) or (here in state.flames):
+            danger_solo = (
+                in_danger(timeline, here)
+                or (here in state.flames)
+                or (bomb_at(state, here) is not None)
+                or (step_cfg.physics.knockback and any(here in info.knocks for info in timeline[1:]))
+            )
+            if danger_solo:
+                if self._rt is not None and _has_rt_continuous(state) and not any(b.moving for b in state.bombs):
+                    rt_stats: dict = {}
+                    rt_path = rt_escape_path(state, me, step_cfg, best_effort=True, stats=rt_stats)
+                    self._ops += int(rt_stats.get("nodes", 0))
+                    if rt_path is not None:
+                        chosen = self._follow(state, rt_path, "escape", legal)
+                        self._last_action = chosen
+                        return chosen
                 path = self._escape(state, me, timeline, best_effort=True)
                 chosen = self._follow(state, path or [here], "survive", legal)
                 self._last_action = chosen
@@ -430,13 +459,13 @@ class PlannerBot(BaseBot):
                 path = self._escape(state, me, tl_be, best_effort=True)
                 chosen = self._follow(state, path or [here], "survive", legal)
         else:
-            attack = self._best_attack(state, me, legal, step_cfg)
+            attack = self._best_attack(state, me, legal, step_cfg, base_tl=timeline)
             if attack is not None:
                 chosen = attack
             else:
                 if cautious is not timeline:
                     action = self._approach(state, me, cautious, legal, step_cfg, reach)
-                    if self.debug.get("mode") != "wait":
+                    if self.debug.get("mode") != "wait" or self._escape(state, me, cautious) is not None:
                         chosen = action
                 if chosen is None:
                     chosen = self._approach(state, me, timeline, legal, step_cfg, reach)
@@ -473,18 +502,22 @@ class PlannerBot(BaseBot):
         best_act: Action | None = None
         best_plan: list[Cell] | None = None
 
+        hx, hy = here % w, here // w
+        h_grid = state.height
         for a in MOVES:
             if a not in legal:
                 continue
             dx, dy = DIRECTIONS[a]
-            adj = here + dy * w + dx
-            if not (0 <= adj < len(state.grid)):
+            ax, ay = hx + dx, hy + dy
+            fx, fy = ax + dx, ay + dy
+            if not (0 <= ax < w and 0 <= ay < h_grid and 0 <= fx < w and 0 <= fy < h_grid):
                 continue
+            adj = ay * w + ax
             b_adj = bomb_at(state, adj)
             if b_adj is None or b_adj.moving:
                 continue
-            front = adj + dy * w + dx
-            if not (0 <= front < len(state.grid)) or state.grid[front] != EMPTY or bomb_at(state, front) is not None:
+            front = fy * w + fx
+            if state.grid[front] != EMPTY or bomb_at(state, front) is not None:
                 continue
             if state.obstacles and obstacle_at(state, front):
                 continue
@@ -520,6 +553,7 @@ class PlannerBot(BaseBot):
             actions = [Action.STAY] * len(sim_k.players)
             actions[me] = a
             step(sim_k, actions, kick_cfg, record=False)
+            self._sync_rt_snapshot(state, sim_k, me)
             if not sim_k.players[me].alive:
                 continue
             h_k = max(h, default_horizon(kick_cfg, sim_k))
@@ -527,10 +561,10 @@ class PlannerBot(BaseBot):
             esc_k = self._escape(sim_k, me, sub_tl)
             if esc_k is None:
                 continue
-            # Weryfikuj także wariant `absent=None` (ochrona przed rykoszetem od ściany/przeszkody)
-            sub_tl_pres = predict(sim_k, h_k, kick_cfg, absent=None)
-            if self._escape(sim_k, me, sub_tl_pres) is None:
-                continue
+            if sim_k.obstacles:
+                sub_tl_pres = predict(sim_k, h_k, kick_cfg, absent=None)
+                if self._escape(sim_k, me, sub_tl_pres) is None:
+                    continue
 
             threat = 0.0
             for opp in enemies:
@@ -578,18 +612,22 @@ class PlannerBot(BaseBot):
         best_act: Action | None = None
         best_plan: list[Cell] | None = None
 
+        hx, hy = here % w, here // w
+        h_grid = state.height
         for a in MOVES:
             if a not in legal:
                 continue
             dx, dy = DIRECTIONS[a]
-            adj = here + dy * w + dx
-            if not (0 <= adj < len(state.grid)) or bomb_at(state, adj) is None:
+            ax, ay = hx + dx, hy + dy
+            fx, fy = ax + dx, ay + dy
+            if not (0 <= ax < w and 0 <= ay < h_grid and 0 <= fx < w and 0 <= fy < h_grid):
                 continue
+            adj = ay * w + ax
             b_adj = bomb_at(state, adj)
             if b_adj is None or b_adj.moving:
                 continue
-            front = adj + dy * w + dx
-            if not (0 <= front < len(state.grid)) or state.grid[front] != EMPTY or bomb_at(state, front) is not None:
+            front = fy * w + fx
+            if state.grid[front] != EMPTY or bomb_at(state, front) is not None:
                 continue
             if state.obstacles and obstacle_at(state, front):
                 continue
@@ -604,9 +642,7 @@ class PlannerBot(BaseBot):
             esc_k = self._escape(sim_k, me, sub_tl)
             if esc_k is None:
                 continue
-            # Jeśli na planszy są ruchome przeszkody lub bomba jest na lodzie/w trybie fizyki,
-            # sprawdź też z obecnym ciałem (brak rykoszetu od ściany lub przeszkody)
-            if sim_k.obstacles or (self._rt and _planner_terrain(state, adj) == "i") or step_cfg.physics.kick:
+            if sim_k.obstacles:
                 sub_tl_pres = predict(sim_k, h, kick_cfg, absent=None)
                 if self._escape(sim_k, me, sub_tl_pres) is None:
                     continue
@@ -712,15 +748,20 @@ class PlannerBot(BaseBot):
 
     def _evaluate_kick_setup_value(self, sim: GameState, me: int, kick_dir: Action, step_cfg: GameConfig) -> float:
         """Zwraca > 0, jeśli kopnięcie `kick_dir` po zejściu z własnej bomby daje realny zysk i ma ucieczkę."""
-        w = sim.width
+        w, h_grid = sim.width, sim.height
         here = sim.player_cell(me)
+        hx, hy = here % w, here // w
         dx, dy = DIRECTIONS[kick_dir]
-        b_cell = here + dy * w + dx
+        bx, by = hx + dx, hy + dy
+        fx, fy = bx + dx, by + dy
+        if not (0 <= bx < w and 0 <= by < h_grid and 0 <= fx < w and 0 <= fy < h_grid):
+            return 0.0
+        b_cell = by * w + bx
         b = bomb_at(sim, b_cell)
         if b is None or b.moving:
             return 0.0
-        front = b_cell + dy * w + dx
-        if not (0 <= front < len(sim.grid)) or sim.grid[front] != EMPTY or bomb_at(sim, front) is not None:
+        front = fy * w + fx
+        if sim.grid[front] != EMPTY or bomb_at(sim, front) is not None:
             return 0.0
         if sim.obstacles and obstacle_at(sim, front):
             return 0.0
@@ -729,6 +770,7 @@ class PlannerBot(BaseBot):
         acts[me] = kick_dir
         kick_cfg = rt_effective_cfg(self.cfg, sim_k, _planner_terrain(sim_k, b_cell)) if self._rt else step_cfg
         step(sim_k, acts, kick_cfg, record=False)
+        self._sync_rt_snapshot(sim, sim_k, me)
         if not sim_k.players[me].alive:
             return 0.0
         h = default_horizon(kick_cfg, sim_k)
@@ -757,9 +799,21 @@ class PlannerBot(BaseBot):
         """
         # 1. Ciągłoczasowa ucieczka RT (gdy brak poruszających się bomb)
         if _has_rt_continuous(state) and not any(b.moving for b in state.bombs):
-            rt_path = rt_escape_path(state, me, step_cfg)
+            rt_stats: dict = {}
+            rt_path = rt_escape_path(state, me, step_cfg, stats=rt_stats)
+            self._ops += int(rt_stats.get("nodes", 0))
             if rt_path is not None and len(rt_path) >= 2:
-                return self._follow(state, rt_path, "escape", legal)
+                cautious_ok = True
+                if cautious is not timeline:
+                    if in_danger(cautious, rt_path[-1]):
+                        cautious_ok = False
+                    else:
+                        for t_i, cell_i in enumerate(rt_path[1:], 1):
+                            if t_i < len(cautious) and cell_i in cautious[t_i].flames:
+                                cautious_ok = False
+                                break
+                if cautious_ok:
+                    return self._follow(state, rt_path, "escape", legal)
 
         # 2. Dyskretne osie czasu (od najostrożniejszej do bazowej)
         attempts = [cautious] if cautious is timeline else [cautious, timeline]
@@ -834,7 +888,7 @@ class PlannerBot(BaseBot):
         eff_spd = base_spd * float(self._rt.get("speed_ratio", 1.0))
         if eff_spd >= 3.6:
             return None
-        return lambda c: RT_SAND_STEP_COST if floor[c] == "s" else 1
+        return lambda c: RT_SAND_STEP_COST if (0 <= c < len(floor) and floor[c] == "s") else 1
 
     # --- predykcja i ucieczka ---
 
@@ -877,22 +931,30 @@ class PlannerBot(BaseBot):
             actions[opp_id] = theirs
         terr_key = _planner_terrain(state, state.player_cell(me))
         if mine in MOVES:
-            w = state.width
+            w, h_grid = state.width, state.height
+            here_c = state.player_cell(me)
             dx, dy = DIRECTIONS[mine]
-            adj = state.player_cell(me) + dy * w + dx
-            if 0 <= adj < len(state.grid) and bomb_at(state, adj) is not None:
-                terr_key = _planner_terrain(state, adj)
+            ax, ay = here_c % w + dx, here_c // w + dy
+            if 0 <= ax < w and 0 <= ay < h_grid:
+                adj = ay * w + ax
+                if bomb_at(state, adj) is not None:
+                    terr_key = _planner_terrain(state, adj)
         step_cfg = rt_effective_cfg(self.cfg, sim, terr_key) if self._rt else self.cfg
         step(sim, actions, step_cfg, record=False)
-        if self._rt is not None:
-            self._rt_new_bomb_timers(state, sim)
-            if sim.rt is not None:
-                tick_s = float(sim.rt.get('tick_seconds', 0.3))
-                sim.rt['raw_bomb_fuses'] = {b.id: float(b.timer) * tick_s for b in sim.bombs}
-                sim.rt['raw_flames'] = {c: float(v) * tick_s for c, v in sim.flames.items()}
-                p_me = sim.players[me]
-                sim.rt['me_pos'] = (p_me.x, p_me.y, p_me.vx, p_me.vy)
+        self._sync_rt_snapshot(state, sim, me)
         return sim
+
+    def _sync_rt_snapshot(self, before: GameState, sim: GameState, me: int) -> None:
+        if self._rt is None:
+            return
+        self._rt_new_bomb_timers(before, sim)
+        if sim.rt is not None:
+            tick_s = float(sim.rt.get("tick_seconds", 0.3))
+            sim.rt["raw_bomb_fuses"] = {b.id: float(b.timer) * tick_s for b in sim.bombs}
+            sim.rt["raw_flames"] = {c: float(v) * tick_s for c, v in sim.flames.items()}
+            p_me = sim.players[me]
+            sim.rt["me_pos"] = (p_me.x, p_me.y, p_me.vx, p_me.vy)
+            sim.rt["me_id"] = me
 
     # --- grafy: Voronoi & Crate-Weighted Dijkstra ---
 
@@ -910,23 +972,22 @@ class PlannerBot(BaseBot):
         my_spd = _player_speed_in_state(state, me)
         bomb_cells = {int(b.y + 0.5) * w + int(b.x + 0.5) for b in state.bombs}
         opp_start_cells = {state.player_cell(o.id) for o in opps}
-        # (czas, owner_is_me, cell)
+        # (czas, owner_is_me, speed, cell)
+        h_grid = state.height
         best: dict[Cell, tuple[float, int]] = {}
-        heap: list[tuple[float, int, Cell]] = [(0.0, 1, my_cell)]
+        heap: list[tuple[float, int, float, Cell]] = [(0.0, 1, my_spd, my_cell)]
         best[my_cell] = (0.0, 1)
         for o in opps:
             oc = state.player_cell(o.id)
+            o_spd = _player_speed_in_state(state, o.id)
             if oc not in best:
                 best[oc] = (0.0, 0)
-                heap.append((0.0, 0, oc))
+                heap.append((0.0, 0, o_spd, oc))
         heapq.heapify(heap)
-        spd_by_flag = {1: my_spd}
-        opp_spd = max(_player_speed_in_state(state, o.id) for o in opps)
-        spd_by_flag[0] = opp_spd
 
         my_cnt = opp_cnt = 0
         while heap:
-            t, owner, c = heapq.heappop(heap)
+            t, owner, spd, c = heapq.heappop(heap)
             cur = best.get(c)
             if cur is not None and (t > cur[0] + 1e-6 or (abs(t - cur[0]) <= 1e-6 and owner != cur[1])):
                 continue
@@ -934,10 +995,13 @@ class PlannerBot(BaseBot):
                 my_cnt += 1
             else:
                 opp_cnt += 1
-            spd = spd_by_flag[owner]
-            for d in (-w, w, -1, 1):
-                n = c + d
-                if not (0 <= n < n_cells) or grid[n] != EMPTY:
+            cx, cy = c % w, c // w
+            for dx, dy in DIR4:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < h_grid):
+                    continue
+                n = ny * w + nx
+                if grid[n] != EMPTY:
                     continue
                 if n in bomb_cells and n != my_cell and n not in opp_start_cells:
                     continue
@@ -948,7 +1012,7 @@ class PlannerBot(BaseBot):
                 prev = best.get(n)
                 if prev is None or nt < prev[0] - 1e-6 or (abs(nt - prev[0]) <= 1e-6 and owner > prev[1]):
                     best[n] = (nt, owner)
-                    heapq.heappush(heap, (nt, owner, n))
+                    heapq.heappush(heap, (nt, owner, spd, n))
         return my_cnt, opp_cnt
 
     def _crate_dijkstra_to_opponents(self, state: GameState, me: int, opp_cells: list[Cell]) -> tuple[dict[Cell, float], set[Cell]]:
@@ -976,15 +1040,20 @@ class PlannerBot(BaseBot):
             parent[oc] = None
             heapq.heappush(heap, (0.0, oc))
 
+        h_grid = state.height
         while heap:
             d, c = heapq.heappop(heap)
             if d > dist.get(c, 1e9) + 1e-6:
                 continue
             if c == here:
                 break
-            for delta in (-w, w, -1, 1):
-                n = c + delta
-                if not (0 <= n < n_cells) or grid[n] == WALL:
+            cx, cy = c % w, c // w
+            for dx, dy in DIR4:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < h_grid):
+                    continue
+                n = ny * w + nx
+                if grid[n] == WALL:
                     continue
                 if grid[n] == BOX:
                     step_c = box_cost
@@ -1053,12 +1122,16 @@ class PlannerBot(BaseBot):
         enemies = [p for p in state.players if p.id != me and p.alive]
         enemy_cells = {state.player_cell(e.id) for e in enemies}
 
+        hx, hy = here % w, here // w
+        h_grid = state.height
         for a in MOVES:
             dx, dy = DIRECTIONS[a]
-            back = here - dy * w - dx
-            front = here + dy * w + dx
-            if not (0 <= back < len(state.grid)) or not (0 <= front < len(state.grid)):
+            bx, by = hx - dx, hy - dy
+            fx, fy = hx + dx, hy + dy
+            if not (0 <= bx < w and 0 <= by < h_grid and 0 <= fx < w and 0 <= fy < h_grid):
                 continue
+            back = by * w + bx
+            front = fy * w + fx
             if not self._walkable(state, back, me):
                 continue
             if state.obstacles and any(
@@ -1075,10 +1148,14 @@ class PlannerBot(BaseBot):
             max_slide = 10 if (self._rt and _planner_terrain(state, here) == "i") else (
                 1 if (self._rt and _planner_terrain(state, here) == "s") else 6
             )
-            c = here
+            sx, sy = hx, hy
             for step_d in range(1, max_slide + 1):
-                nxt_c = c + dy * w + dx
-                if not (0 <= nxt_c < len(state.grid)) or state.grid[nxt_c] == WALL:
+                sx += dx
+                sy += dy
+                if not (0 <= sx < w and 0 <= sy < h_grid):
+                    break
+                nxt_c = sy * w + sx
+                if state.grid[nxt_c] == WALL:
                     break
                 if state.obstacles and obstacle_at(state, nxt_c):
                     break
@@ -1094,7 +1171,7 @@ class PlannerBot(BaseBot):
         return False, None
 
     def _best_attack(self, state: GameState, me: int, legal: list[Action],
-                     step_cfg: GameConfig) -> Action | None:
+                     step_cfg: GameConfig, base_tl: list[TickInfo] | None = None) -> Action | None:
         cfg = step_cfg
         w = state.width
         enemies = [p for p in state.players if p.id != me and p.alive]
@@ -1142,8 +1219,9 @@ class PlannerBot(BaseBot):
             if cell in item_distances and _item_utility(state, p_me, kind, cfg, my_terr) > 0.0
         }
         own_bombs_before = sum(1 for b in state.bombs if b.owner == me)
-        base_h = max(self.horizon, default_horizon(cfg, state))
-        base_tl = predict(state, base_h, cfg, absent=me) if state.bombs else None
+        if base_tl is None and state.bombs:
+            base_h = max(self.horizon, default_horizon(cfg, state))
+            base_tl = predict(state, base_h, cfg, absent=me)
         base_opp_walk: dict[int, int] = {}
         if base_tl is not None:
             for opp in enemies:
@@ -1219,9 +1297,11 @@ class PlannerBot(BaseBot):
                 margin_s = RT_ATTACK_MARGIN_S.get(my_terr, 0.12) + rad_extra + (0.08 if own_bombs_before > 0 else 0.0)
                 # Dokładny ciągłoczasowy Dijkstra (propaguje też reakcje łańcuchowe, więc nie trzeba
                 # ślepo zakazywać 2. bomby w linii bomby wroga gdy istnieje potwierdzona ucieczka!)
+                rt_stats: dict = {}
                 rt_esc = rt_escape_path(
-                    state, me, cfg, extra_bombs=extra_b, fire_margin_s=margin_s,
+                    state, me, cfg, extra_bombs=extra_b, fire_margin_s=margin_s, stats=rt_stats,
                 )
+                self._ops += int(rt_stats.get("nodes", 0))
                 if rt_esc is None:
                     continue
                 # Jeśli rywal może kopać/rzucać, dodatkowo sprawdź ucieczkę przeciwko `cautious` (margin=0)
@@ -1235,26 +1315,10 @@ class PlannerBot(BaseBot):
                 if mine is None:
                     continue
 
-            # Dla kopnięcia (zarówno na lodzie w RT, jak i w klasyku E2):
-            # 1) sprawdź wariant `absent=None` (ochrona przed rykoszetem od ściany/skrzyni),
-            # 2) użyj analitycznego `bomb_slide_distance` zamiast sztywnej stałej na lodzie (bez dublowania predict!).
-            if a in MOVES and p_me.has_kick(cfg):
-                tl_pres_checked = False
-                if cfg.physics.kick or sim.obstacles or (rt and my_terr == "i"):
-                    tl_pres_checked = True
-                    tl_pres = predict(sim, h, cfg, absent=None)
-                    if self._escape(sim, me, tl_pres) is None:
-                        continue
-                if rt and not tl_pres_checked:
-                    dx, dy = DIRECTIONS[a]
-                    adj = here + dy * w + dx
-                    b_k = bomb_at(state, adj) if (0 <= adj < len(state.grid)) else None
-                    if b_k is not None and _planner_terrain(state, adj) == "i":
-                        slide_d, hit_wall = bomb_slide_distance(state, adj, dx, dy, cfg)
-                        if hit_wall and slide_d <= b_k.radius + 1:
-                            tl_pres = predict(sim, h, cfg, absent=None)
-                            if self._escape(sim, me, tl_pres) is None:
-                                continue
+            if a in MOVES and p_me.has_kick(cfg) and sim.obstacles:
+                tl_pres = predict(sim, h, cfg, absent=None)
+                if self._escape(sim, me, tl_pres) is None:
+                    continue
 
             # Obrona przed natychmiastową kontrbombą bliskich przeciwników
             counter_safe = True
@@ -1367,7 +1431,7 @@ class PlannerBot(BaseBot):
                 if rt and self._rt and p_me.has_throw(cfg):
                     t_levels = self._rt.get("player_throw_levels") or []
                     t_cds = self._rt.get("player_throw_cds") or []
-                    t_lv = int(t_levels[me]) if me < len(t_levels) else int(bool(p_me.can_throw))
+                    t_lv = int(t_levels[me]) if me < len(t_levels) else int(p_me.can_throw or 0)
                     t_cd = float(t_cds[me]) if me < len(t_cds) else 0.0
                     if t_lv > 0 and t_cd <= 0.15:
                         reach_len = int(self._rt.get("throw_range_lv2", 3)) if t_lv >= 2 else int(self._rt.get("throw_range", 2))
@@ -1492,11 +1556,10 @@ class PlannerBot(BaseBot):
         reach = game._throw_reach(p)
         if reach <= 0:
             return False
-        tx, ty = cx + dx * reach, cy + dy * reach
-        if not (1 <= tx < w - 1 and 1 <= ty < h - 1):
-            return False
         target = game._find_landing(cx, cy, dx, dy, reach, bomb)
         if target is None or target == (cx, cy):
+            return False
+        if not (1 <= target[0] < w - 1 and 1 <= target[1] < h - 1):
             return False
 
         d_state = discrete_state(game, me=pid)
@@ -1510,8 +1573,30 @@ class PlannerBot(BaseBot):
         tb_moved = next((b for b in tb_sim.bombs if b.id == bomb.id), None)
         if tb_moved is None:
             return False
+        rt_meta = tb_sim.rt or {}
+        tick_s = max(1e-6, float(rt_meta.get("tick_seconds", 0.3)))
+        flight_s = float(rt_meta.get("throw_seconds", 0.35))
+        flight_ticks = max(1, int(round(flight_s / tick_s)))
+        tb_sim.bombs = [b for b in tb_sim.bombs if b.id != bomb.id]
+        for _ in range(flight_ticks):
+            step(tb_sim, [Action.STAY] * len(tb_sim.players), game.game_cfg, record=False)
+            if not tb_sim.players[pid].alive:
+                return False
         tb_moved.x, tb_moved.y = float(target[0]), float(target[1])
         tb_moved.vx = tb_moved.vy = 0.0
+        tb_moved.moved = True
+        tb_moved.timer = max(1, tb_moved.timer - flight_ticks)
+        tb_sim.bombs.append(tb_moved)
+        if tb_sim.rt is not None:
+            old_fuses = (d_state.rt or {}).get("raw_bomb_fuses") or {}
+            tb_sim.rt["raw_bomb_fuses"] = {
+                b.id: max(0.05, float(old_fuses[b.id]) - flight_s) if b.id in old_fuses else float(b.timer) * tick_s
+                for b in tb_sim.bombs
+            }
+            tb_sim.rt["raw_flames"] = {c: float(v) * tick_s for c, v in tb_sim.flames.items()}
+            p_me = tb_sim.players[pid]
+            tb_sim.rt["me_pos"] = (p_me.x, p_me.y, p_me.vx, p_me.vy)
+            tb_sim.rt["me_id"] = pid
         tl = predict(tb_sim, horiz, game.game_cfg, absent=pid)
         if use_cont:
             if rt_escape_path(tb_sim, pid, game.game_cfg, fire_margin_s=0.10) is None:
@@ -1548,10 +1633,16 @@ class PlannerBot(BaseBot):
         cur_d = dist.get(cur)
         if cur_d is None or cur_d <= 0:
             return res
+        h_grid = state.height
         for _ in range(max_steps):
             best_n = None
             best_d = cur_d
-            for n in (cur - w, cur + 1, cur + w, cur - 1):
+            cx, cy = cur % w, cur // w
+            for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < h_grid):
+                    continue
+                n = ny * w + nx
                 nd = dist.get(n)
                 if nd is not None and nd < best_d and self._walkable(state, n, me):
                     best_d = nd
@@ -1665,18 +1756,27 @@ class PlannerBot(BaseBot):
                 if b.moving:
                     continue
                 bx, by = int(b.x + 0.5), int(b.y + 0.5)
-                bc = by * w + bx
+                h_grid = state.height
                 for dx, dy in DIR4:
-                    lc = bc - dy * w - dx
-                    fc = bc + dy * w + dx
-                    if not (0 <= lc < len(state.grid)) or not (0 <= fc < len(state.grid)):
+                    lx, ly = bx - dx, by - dy
+                    fx, fy = bx + dx, by + dy
+                    if not (0 <= lx < w and 0 <= ly < h_grid and 0 <= fx < w and 0 <= fy < h_grid):
                         continue
+                    lc = ly * w + lx
+                    fc = fy * w + fx
                     if not self._walkable(state, lc, me) or state.grid[fc] != EMPTY:
                         continue
                     d_lc = dist_me.get(lc)
                     if d_lc is None or d_lc >= b.timer:
                         continue
-                    if any((state.player_cell(e.id) % w - bx) * dx + (state.player_cell(e.id) // w - by) * dy > 0 for e in enemies):
+                    if any(
+                        ((state.player_cell(e.id) % w - bx) * dx + (state.player_cell(e.id) // w - by) * dy > 0)
+                        and (
+                            (dx != 0 and abs(state.player_cell(e.id) // w - by) <= b.radius)
+                            or (dy != 0 and abs(state.player_cell(e.id) % w - bx) <= b.radius)
+                        )
+                        for e in enemies
+                    ):
                         kick_launches.add(lc)
             if kick_launches:
                 dist = self._distances_to(state, me, kick_launches)
@@ -1726,11 +1826,14 @@ class PlannerBot(BaseBot):
         # 5. Crate-Weighted Dijkstra: skrzynie przełamania otwierające najkrótszą drogę do rywali
         if here not in dist and boxes:
             _, bt_boxes = self._crate_dijkstra_to_opponents(state, me, opp_cells)
+            h_grid = state.height
             bt_adj = {
-                b + delta
+                (b // w + dy) * w + (b % w + dx)
                 for b in bt_boxes
-                for delta in (-w, w, -1, 1)
-                if 0 <= b + delta < len(state.grid) and (b + delta) in dist_me
+                for dx, dy in DIR4
+                if 0 <= b % w + dx < w
+                and 0 <= b // w + dy < h_grid
+                and ((b // w + dy) * w + (b % w + dx)) in dist_me
             }
             if bt_adj:
                 dist = self._distances_to(state, me, bt_adj)
@@ -1895,10 +1998,16 @@ class PlannerBot(BaseBot):
             if s == here or self._walkable(state, s, me):
                 dist[s] = 0
                 queue.append(s)
+        h_grid = state.height
         while queue:
             c = queue.popleft()
             d = dist[c]
-            for n in (c - w, c + 1, c + w, c - 1):
+            cx, cy = c % w, c // w
+            for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < w and 0 <= ny < h_grid):
+                    continue
+                n = ny * w + nx
                 if n not in dist and (n == here or self._walkable(state, n, me)):
                     dist[n] = d + 1
                     queue.append(n)
@@ -1906,6 +2015,11 @@ class PlannerBot(BaseBot):
         return dist
 
     def _reachable(self, state: GameState, me: int, target: Cell) -> bool:
-        w = state.width
-        neighbours = {target - w, target + w, target - 1, target + 1}
+        w, h_grid = state.width, state.height
+        tx, ty = target % w, target // w
+        neighbours = {
+            (ty + dy) * w + (tx + dx)
+            for dx, dy in DIR4
+            if 0 <= tx + dx < w and 0 <= ty + dy < h_grid
+        }
         return state.player_cell(me) in self._distances_to(state, me, neighbours)

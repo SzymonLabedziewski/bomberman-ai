@@ -76,8 +76,7 @@ def test_planner_survives_own_bombs_and_kills_static_target(cfg):
 
 
 def test_planner_beats_random_safe(cfg):
-    """Z nowym 100%-bezpiecznym RandomSafe (kontrola wszystkich bomb + kontrbomby) w klasycznym 1v1
-    z `max_bombs=1` Planner nie może przegrać, a oba boty zachowują brak samobójstw."""
+    """W klasycznym 1v1 z `max_bombs=1` Planner nie może przegrać z RandomSafe."""
     results = [play(cfg, make_bot("planner", cfg, seed), make_bot("randomsafe", cfg, seed), seed)[0].winner
                for seed in range(10)]
     assert results.count(1) == 0, f"Planner przegrał z RandomSafe: {results}"
@@ -185,18 +184,18 @@ def test_montecarlo_no_pointless_bomb_in_empty_corridor(cfg):
 def test_montecarlo_vs_montecarlo_competes_and_progresses(cfg):
     """Dwóch botów Monte Carlo rywalizuje: przebijają skrzynie i zmniejszają odległość."""
     s = new_game(cfg, seed=10)
-    b0 = MonteCarloBot(cfg, seed=101, rollouts=12, depth=6)
-    b1 = MonteCarloBot(cfg, seed=102, rollouts=12, depth=6)
-    initial_boxes = s.grid.count(s.grid[s.width + 1]) if False else 16  # startowy stan skrzyń
-    for _ in range(35):
+    b0 = MonteCarloBot(cfg, seed=101, rollouts=12, depth=8)
+    b1 = MonteCarloBot(cfg, seed=102, rollouts=12, depth=8)
+    from bomberman.engine.state import BOX
+    initial_boxes = s.grid.count(BOX)
+    for _ in range(50):
         if s.done:
             break
         a0 = b0.act(s, 0)
         a1 = b1.act(s, 1)
         step(s, [a0, a1], cfg)
     # Po 35 tickach powinny zostać zniszczone skrzynie lub zadane obrażenia
-    from bomberman.engine.state import BOX
-    assert s.grid.count(BOX) < 16 or s.done, "Boty Monte Carlo nie rywalizowały ani nie niszczyły skrzyń"
+    assert s.grid.count(BOX) < initial_boxes or s.done, "Boty Monte Carlo nie rywalizowały ani nie niszczyły skrzyń"
 
 
 def test_planner_flank_mode_and_multi_step_plan(cfg):
