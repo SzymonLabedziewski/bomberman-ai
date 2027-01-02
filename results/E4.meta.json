@@ -120,7 +120,7 @@
   },
   "scale": 1.0,
   "tasks": 144,
-  "workers": 4,
-  "seconds": 296.0,
-  "python": "3.12.3"
+  "workers": 18,
+  "seconds": 3.8,
+  "python": "3.14.4"
 }

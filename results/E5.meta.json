@@ -1,7 +1,7 @@
 {
   "config": {
     "name": "E5",
-    "title": "Skuteczność ucieczki w 500 losowych sytuacjach zagrożenia (4 warianty środowiska, 5 botów)",
+    "title": "Skuteczność ucieczki w losowych sytuacjach zagrożenia (4 warianty, 4 boty)",
     "kind": "escape",
     "scenarios": 500,
     "seed": 50000,
@@ -42,16 +42,15 @@
       {
         "name": "montecarlo",
         "params": {
-          "rollouts": 30,
+          "rollouts": 64,
           "depth": 8
         }
-      },
-      "qlearner"
+      }
     ]
   },
   "scale": 1.0,
   "tasks": 2000,
-  "workers": 4,
-  "seconds": 98.0,
-  "python": "3.12.3"
+  "workers": 18,
+  "seconds": 1.8,
+  "python": "3.14.4"
 }
