@@ -20,10 +20,6 @@ def live_replay_path(directory: str | Path, tag: str, suffix: str = "") -> Path:
     return Path(directory) / f"live_{stamp}_{tag}{suffix}_{uuid4().hex}.json"
 
 
-def _r(v: float) -> float:
-    return round(v, 3)
-
-
 _PLAYER_OPT_FIELDS = (
     "custom_max_bombs",
     "custom_bomb_timer",
@@ -35,11 +31,12 @@ _PLAYER_OPT_FIELDS = (
 
 
 def _player_to_dict(p: Player, names: list[str] | None) -> dict[str, Any]:
+    name = names[p.id] if (names is not None and 0 <= p.id < len(names)) else f"Gracz {p.id + 1}"
     out: dict[str, Any] = {
-        "id": p.id, "x": _r(p.x), "y": _r(p.y), "vx": _r(p.vx), "vy": _r(p.vy),
+        "id": p.id, "x": float(p.x), "y": float(p.y), "vx": float(p.vx), "vy": float(p.vy),
         "alive": p.alive, "stunned": p.stunned,
         "kind": p.kind,
-        "name": names[p.id] if names else f"Gracz {p.id + 1}",
+        "name": name,
         "knocked_tick": p.knocked_tick,
     }
     for attr in _PLAYER_OPT_FIELDS:
@@ -53,7 +50,8 @@ def state_to_dict(state: GameState, events: list[Event] | None = None,
                   debug: dict[str, Any] | None = None, names: list[str] | None = None) -> dict[str, Any]:
     w, h = state.width, state.height
     grid = state.grid
-    return {
+    sorted_flames = sorted(state.flames)
+    out: dict[str, Any] = {
         "type": "state",
         "tick": state.tick,
         "width": w,
@@ -61,31 +59,43 @@ def state_to_dict(state: GameState, events: list[Event] | None = None,
         "grid": ["".join(_CHARS[grid[y * w + x]] for x in range(w)) for y in range(h)],
         "players": [_player_to_dict(p, names) for p in state.players],
         "bombs": [
-            {"id": b.id, "x": _r(b.x), "y": _r(b.y), "vx": _r(b.vx), "vy": _r(b.vy),
+            {"id": b.id, "x": float(b.x), "y": float(b.y), "vx": float(b.vx), "vy": float(b.vy),
              "timer": b.timer, "owner": b.owner, "radius": b.radius, "moved": b.moved}
             for b in state.bombs
         ],
         "obstacles": [
-            {"id": o.id, "x": _r(o.x), "y": _r(o.y), "vx": _r(o.vx), "vy": _r(o.vy),
+            {"id": o.id, "x": float(o.x), "y": float(o.y), "vx": float(o.vx), "vy": float(o.vy),
              "cells": [[c % w, c // w] for c in physics.obstacle_cells(o, w)]}
             for o in state.obstacles
         ],
-        "flames": [[c % w, c // w] for c in sorted(state.flames)],
-        "flame_timers": {f"{c % w},{c // w}": int(state.flames[c]) for c in sorted(state.flames)},
+        "flames": [[c % w, c // w] for c in sorted_flames],
+        "flame_timers": {f"{c % w},{c // w}": int(state.flames[c]) for c in sorted_flames},
         "events": events or [],
         "done": state.done,
         "winner": state.winner,
         "debug": debug or {},
     }
+    if state.flame_info:
+        out["flame_info"] = {
+            f"{c % w},{c // w}": int(state.flame_info[c])
+            for c in sorted_flames
+            if c in state.flame_info
+        }
+    min_next_id = max((b.id for b in state.bombs), default=-1) + 1
+    if state.next_bomb_id > min_next_id:
+        out["next_bomb_id"] = int(state.next_bomb_id)
+    if state.floor is not None:
+        out["floor"] = ["".join(state.floor[y * w:(y + 1) * w]) for y in range(h)]
+    return out
 
 
 def state_from_dict(d: dict[str, Any]) -> GameState:
-    """Odtwarza stan z wiadomości `state` (bez historii przyczyn ognia)."""
+    """Odtwarza stan z wiadomości `state` z zachowaniem precyzji fizyki, `flame_info` i `next_bomb_id`."""
     w, h = d["width"], d["height"]
     grid = [_CODES[ch] for row in d["grid"] for ch in row]
     players = [
         Player(
-            p["id"], p["x"], p["y"], p["vx"], p["vy"], p["alive"],
+            p["id"], float(p["x"]), float(p["y"]), float(p["vx"]), float(p["vy"]), p["alive"],
             knocked_tick=int(p.get("knocked_tick", -1000)),
             custom_max_bombs=p.get("custom_max_bombs"),
             custom_bomb_timer=p.get("custom_bomb_timer"),
@@ -99,20 +109,31 @@ def state_from_dict(d: dict[str, Any]) -> GameState:
     ]
     bombs = [
         Bomb(
-            b["id"], b["owner"], b["x"], b["y"], b["timer"], b["radius"],
-            b["vx"], b["vy"], moved=bool(b.get("moved", False)),
+            b["id"], b["owner"], float(b["x"]), float(b["y"]), b["timer"], b["radius"],
+            float(b["vx"]), float(b["vy"]), moved=bool(b.get("moved", False)),
         )
         for b in d["bombs"]
     ]
     for b in bombs:
         if 0 <= b.owner < len(players):
             players[b.owner].bombs_used += 1
-    obstacles = [Obstacle(o["id"], o["x"], o["y"], o["vx"], o["vy"]) for o in d["obstacles"]]
+    obstacles = [
+        Obstacle(o["id"], float(o["x"]), float(o["y"]), float(o["vx"]), float(o["vy"]))
+        for o in d["obstacles"]
+    ]
     raw_timers = d.get("flame_timers") or {}
     flames = {y * w + x: int(raw_timers.get(f"{x},{y}", 1)) for x, y in d["flames"]}
-    next_id = max((b.id for b in bombs), default=-1) + 1
-    return GameState(w, h, grid, players, bombs, obstacles, flames, {}, d["tick"], next_id,
-                     d["done"], d["winner"])
+    raw_info = d.get("flame_info") or {}
+    flame_info: dict[int, int] = {}
+    for key, bits in raw_info.items():
+        x_str, y_str = key.split(",")
+        flame_info[int(y_str) * w + int(x_str)] = int(bits)
+    min_next_id = max((b.id for b in bombs), default=-1) + 1
+    next_id = max(min_next_id, int(d.get("next_bomb_id", min_next_id)))
+    raw_floor = d.get("floor")
+    floor = [ch for row in raw_floor for ch in row] if raw_floor is not None else None
+    return GameState(w, h, grid, players, bombs, obstacles, flames, flame_info, d["tick"], next_id,
+                     d["done"], d["winner"], floor=floor)
 
 
 def save_replay(path: str | Path, frames: list[dict[str, Any]], meta: dict[str, Any]) -> None:

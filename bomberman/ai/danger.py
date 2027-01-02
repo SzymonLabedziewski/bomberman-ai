@@ -522,23 +522,23 @@ def predict(state: GameState, horizon: int, cfg: GameConfig, absent: int | None 
     is_rt = bool(getattr(sim, "rt", None))
     w = sim.width
     lingering: list[tuple[int, set[Cell]]] = []
+    need_blasts = knockback or unshield
     for t in range(1, horizon + 1):
         if not sim.bombs and not sim.flames:
             break
-        grid_before = sim.grid[:] if unshield else sim.grid
+        grid_before = sim.grid[:] if need_blasts else sim.grid
         step_cfg = _rt_step_cfg_for_bombs(cfg, sim) if is_rt else cfg
-        events = step(sim, _stay_actions(sim), step_cfg, record=knockback or unshield)
-        explosions = [e for e in events if e["type"] == "explosion"]
+        blasts: list[tuple[int, int, int, list[tuple[int, int]]]] = []
+        step(sim, _stay_actions(sim), step_cfg, record=False, blasts_out=blasts if need_blasts else None)
         knocks: dict[Cell, tuple[int, int, float]] = {}
-        if knockback and explosions:
-            blasts = [(e["x"], e["y"], e["radius"], [tuple(d) for d in e["open"]]) for e in explosions]
-            for cell, dx, dy, impulse in physics.knock_targets(sim, cfg, blasts):
+        if knockback and blasts:
+            for cell, dx, dy, impulse in physics.knock_targets(sim, cfg, blasts, grid=grid_before):
                 if cell not in knocks or impulse > knocks[cell][2]:
                     knocks[cell] = (dx, dy, impulse)
         extra: set[Cell] = set()
         if unshield:
-            for e in explosions:
-                cross = _unshielded_cross(grid_before, w, e["x"], e["y"], e["radius"])
+            for bx, by, rad, _open_dirs in blasts:
+                cross = _unshielded_cross(grid_before, w, bx, by, rad)
                 lingering.append((t + cfg.flame_duration - 1, cross))
             lingering = [(until, cells) for until, cells in lingering if until >= t]
             for _, cells in lingering:

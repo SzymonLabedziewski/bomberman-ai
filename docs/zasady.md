@@ -7,20 +7,20 @@ Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w n
 
 ## 1. Plansza
 
-- Wymiary W×H są nieparzyste (9×9). Współrzędne: `x` to kolumna, `y` to wiersz, `(0, 0)` to lewy górny róg.
+- Wymiary W×H są nieparzyste z zakresu od 7×7 do 15×15 (domyślnie 9×9). Domyślnie wymuszane jest `bomb_radius < bomb_timer` (`enforce_safe_bomb_limit = true`). Współrzędne: `x` to kolumna, `y` to wiersz, `(0, 0)` to lewy górny róg.
   W kodzie pole to indeks `y * W + x`.
 - Na brzegach są ściany, a na polach o parzystym `x` i parzystym `y` stoją stałe filary.
 - Skrzynie są losowane z seeda z prawdopodobieństwem `box_density` (0,4), **symetrycznie względem środka planszy**
   (obrót o 180°). Żaden narożnik nie jest więc uprzywilejowany.
 - Spawny w rogach (kolejność A–D): `(1, 1)`, `(W-2, H-2)`, `(W-2, 1)`, `(1, H-2)`.
   Dla N graczy (2–4) bierze się pierwsze N pozycji. Pola startowe i ich ortogonalni sąsiedzi są zawsze wolne.
-- Gdy włączone są ruchome przeszkody, wiersze ich torów są oczyszczone ze skrzyń
-  (dla 9×9 są to wiersze 3 i 5).
+- Gdy włączone są ruchome przeszkody, wiersze ich torów są oczyszczone ze skrzyń (także na mapach własnych z ręcznie ustawionymi `+`): dla wysokości 7 jest to 1 tor (wiersz 3), a dla `H >= 9` dwa symetryczne nieparzyste tory (dla 9×9 wiersze 3 i 5).
 
 ## 2. Ticki i akcje
 
 - Gra toczy się w tickach. W każdym ticku wszyscy gracze **jednocześnie** wybierają jedną akcję:
-  `STAY`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `BOMB`.
+  `STAY`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `BOMB` (enum `Action` zawiera też akcje realtime `THROW` i `BOMB_*`, które silnik klasyczny ignoruje).
+- Konflikty równoczesnego położenia bomby na tym samym polu oraz równoczesnego kopnięcia tej samej bomby rozstrzyga deterministyczna rotacja priorytetu `state.tick % N`.
 - Ruch przesuwa gracza o jedno pole, jeśli pole docelowe nie zawiera ściany, skrzyni, ruchomej przeszkody
   ani bomby, której gracz nie może kopnąć. Żywi gracze nie blokują sobie nawzajem ruchu.
 - Gracze mogą wejść na to samo pole, pozostać na nim, minąć się i zamienić miejscami w jednym ticku.
@@ -57,16 +57,16 @@ Wszystkie parametry są w `configs/default.json` (wartości domyślne podane w n
 2. Akcje: najpierw kładzenie bomb, potem ruchy i kopnięcia. Ruchy nie są anulowane przez obecność ani intencję ruchu innego gracza.
 3. Fizyka: ruchome przeszkody, bomby w ruchu (w kolejności `id`), ślizgający się gracze.
 4. Zapalniki maleją o 1 (z wyjątkiem bomb położonych w tym ticku), wybuchy z reakcjami łańcuchowymi.
-5. Odrzut od wybuchów: ciała dostają prędkość, ruch zaczyna się w następnym ticku.
-6. Śmierć graczy stojących w ogniu, zniszczenie trafionych skrzyń.
-7. `tick += 1` i sprawdzenie końca gry.
+5. Śmierć graczy stojących w ogniu (martwym graczom zerowana jest prędkość `vx = vy = 0`).
+6. Odrzut od wybuchów dla żywych graczy i bomb (skrzynie trafione w tym ticku jeszcze osłaniają przed falą; ruch zaczyna się w następnym ticku), następnie usunięcie zniszczonych skrzyń.
+7. `tick += 1` i sprawdzenie końca gry. Po ustawieniu `done = True` wynik (`winner`) pozostaje zamrożony; pętla meczu kończy rozgrywkę, podczas gdy `step()` nadal może przewijać fizykę świata (m.in. w predykcji zagrożeń `predict(..., absent=me)`).
 
 `step()` jest deterministyczny: ten sam stan i te same akcje zawsze dają ten sam wynik.
 
 ## 6. Model fizyczny (rozszerzenie)
 
 Każdy element ma osobną flagę w `physics`: `kick`, `knockback`, `moving_obstacles`.
-Gdy wszystkie są wyłączone, gra jest dokładnie wariantem podstawowym.
+Gdy wszystkie flagi globalne oraz indywidualne nadpisania na obiektach `Player` (`can_kick`, `knockback_vulnerability`) są wyłączone, gra jest dokładnie wariantem podstawowym.
 
 ### 6.1. Ciała i jednostki
 
@@ -105,11 +105,12 @@ rozwiązywane jest zderzenie, a pozostały czas ticku jest symulowany dalej (naj
 
 - Ściana lub skrzynia: `v' = −e_w · v` (`restitution_wall` = 0,5 dla bomb; gracze się nie odbijają, `e = 0`).
 - Gracz i bomba nie rozstrzygają zderzenia między sobą. Ruchome przeszkody nadal traktują gracza jako obiekt kolizyjny.
-- Dwa ciała dynamiczne o masach `m1`, `m2` i prędkościach `v1`, `v2` (`restitution_body` = 1):
+- Dwie bomby poruszające się w tej samej osi o masach `m1`, `m2` i prędkościach `v1`, `v2` (`restitution_body` = 1):
   - `v1' = (m1·v1 + m2·v2 − m2·e·(v1 − v2)) / (m1 + m2)`
   - `v2' = (m1·v1 + m2·v2 + m1·e·(v1 − v2)) / (m1 + m2)`
   - pęd jest zachowany zawsze, a energia kinetyczna przy `e = 1`
-    (dla równych mas ciała wymieniają się prędkościami, jak w kołysce Newtona).
+    (dla równych mas bomby wymieniają się prędkościami, jak w kołysce Newtona).
+  - przy zderzeniu prostopadłym (T-bone) z bombą będącą w ruchu w drugiej osi bomba uderzająca odbija się w swojej osi (`v1' = −e·v1`), zachowując ruch jednoosiowy obu ciał i energię przy `e = 1`.
 - Ruchoma przeszkoda o prędkości `u` (składowa wzdłuż osi ruchu ciała): `v' = (1 + e)·u − e·v`,
   gdzie `e = restitution_wall` dla bomb i `e = 0` dla graczy. Przeszkoda popycha bombę i jedzie dalej.
   Jeśli bomba nie ma dokąd się przesunąć, przeszkoda zawraca.
@@ -132,8 +133,7 @@ rozwiązywane jest zderzenie, a pozostały czas ticku jest symulowany dalej (naj
 
 ### 6.6. Ruchome przeszkody
 
-- Dwie przeszkody jeżdżą po oczyszczonych wierszach (dla 9×9 start w `(4, 3)` w prawo i w `(4, 5)` w lewo)
-  ze stałą prędkością `obstacle_speed` (0,5).
+- Przeszkody (1 dla `H = 7`, 2 dla `H >= 9`; dla 9×9 start w `(4, 3)` w prawo i w `(4, 5)` w lewo) jeżdżą po oczyszczonych wierszach ze stałą prędkością `obstacle_speed` (0,5). Jeśli popchnięta bomba nadal nie opuszcza toru w danym ticku, przeszkoda wstrzymuje ruch lub zawraca, aby zachować rozłączność pól.
 - Zawracają po kontakcie ze ścianą, skrzynią, graczem lub drugą przeszkodą.
 - Blokują ruch graczy i ogień, zasłaniają przed falą uderzeniową i popychają bomby.
 

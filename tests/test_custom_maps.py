@@ -5,7 +5,8 @@ import pytest
 from bomberman.config import GameConfig, PhysicsConfig, load_config
 from bomberman.engine.board import from_layout, new_game, preview_grid, start_positions, validate_custom_grid
 from bomberman.engine.rules import legal_actions, step
-from bomberman.engine.state import BOX, Action
+from bomberman.engine import physics
+from bomberman.engine.state import BOX, EMPTY, Action, Player
 
 
 class TestBombRadiusValidation:
@@ -350,3 +351,50 @@ class TestPlayerCustomAbilities:
         assert Action.RIGHT in legal_actions(state, 0, cfg)
         events = step(state, [Action.RIGHT, Action.STAY], cfg)
         assert any(e["type"] == "kick" for e in events)
+
+
+# --- testy regresyjne z audytu gałęzi 2 ---
+
+def test_default_json_matches_dataclass_defaults():
+    assert load_config() == GameConfig()
+
+
+def test_from_layout_custom_grid_safety_and_non_contiguous_marks(phys_cfg):
+    rows_7 = ["#######", "#A....#", "#.#.#.#", "#.....#", "#.#.#.#", "#.....#", "#######"]
+    s = from_layout(rows_7, cfg=phys_cfg, seed=1, populate_boxes=True)
+    for p in s.players:
+        if p.alive:
+            px, py = p.cell
+            assert 0 <= px < s.width and 0 <= py < s.height
+            assert s.grid[s.idx(px, py)] == EMPTY
+
+    rows_center_a = [
+        "#########", "#.......#", "#.#.#.#.#", "#...A...#", "#.#.#.#.#",
+        "#.......#", "#.#.#.#.#", "#......B#", "#########",
+    ]
+    s2 = from_layout(rows_center_a, cfg=phys_cfg, seed=1)
+    obs_cells = {c for o in s2.obstacles for c in physics.obstacle_cells(o, s2.width)}
+    assert s2.player_cell(0) not in obs_cells
+
+    # Nieciągłe znaczniki A i C bez B nie porzucają gracza C
+    rows_ac = [
+        "#######", "#A....#", "#.#.#.#", "#.....#", "#.#.#.#", "#....C#", "#######",
+    ]
+    s_ac = from_layout(rows_ac)
+    assert len(s_ac.players) == 3
+    assert s_ac.players[2].alive and s_ac.players[2].cell == (5, 5)
+
+
+def test_from_layout_with_manual_boxes_clears_obstacle_track_when_enabled(phys_cfg):
+    rows = [
+        "#########", "#A......#", "#.#.#.#.#", "#.+...+.#", "#.#.#.#.#",
+        "#.......#", "#.#.#.#.#", "#......B#", "#########",
+    ]
+    s = from_layout(rows, cfg=phys_cfg)
+    assert all(s.grid[3 * s.width + x] != BOX for x in range(1, s.width - 1))
+
+
+def test_player_explicit_false_and_zero_overrides_take_precedence(phys_cfg):
+    p = Player(0, 1.0, 1.0, can_kick=False, custom_max_bombs=0)
+    assert p.has_kick(phys_cfg) is False
+    assert p.effective_max_bombs(phys_cfg) == 0

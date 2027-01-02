@@ -17,10 +17,9 @@ def clamp_player_count(n: int) -> int:
     return max(MIN_PLAYERS, min(MAX_PLAYERS, int(n)))
 
 
-def start_positions(cfg: GameConfig, n_players: int = 2) -> list[tuple[int, int]]:
-    """Rogi startowe (kolejność A–D): NW, SE, NE, SW. Bierze się pierwsze `n_players`."""
+def _start_positions_for_size(w: int, h: int, n_players: int = 2) -> list[tuple[int, int]]:
+    """Rogi startowe (kolejność A–D): NW, SE, NE, SW dla zadanych wymiarów `w`×`h`."""
     n = clamp_player_count(n_players)
-    w, h = cfg.width, cfg.height
     corners = [
         (1, 1),
         (w - 2, h - 2),
@@ -28,6 +27,11 @@ def start_positions(cfg: GameConfig, n_players: int = 2) -> list[tuple[int, int]
         (1, h - 2),
     ]
     return corners[:n]
+
+
+def start_positions(cfg: GameConfig, n_players: int = 2) -> list[tuple[int, int]]:
+    """Rogi startowe (kolejność A–D): NW, SE, NE, SW. Bierze się pierwsze `n_players`."""
+    return _start_positions_for_size(cfg.width, cfg.height, n_players)
 
 
 def start_zone(positions: list[tuple[int, int]]) -> set[tuple[int, int]]:
@@ -40,14 +44,19 @@ def start_zone(positions: list[tuple[int, int]]) -> set[tuple[int, int]]:
     return keep
 
 
-def obstacle_rows(cfg: GameConfig) -> tuple[int, ...]:
-    """Wiersze torów ruchomych przeszkód: nieparzyste (bez filarów i bez wierszy startowych)."""
-    if cfg.height <= 7:
-        return (cfg.height // 2,)
-    y1 = cfg.height // 2 - 1
+def _obstacle_rows_for_height(h: int) -> tuple[int, ...]:
+    """Wiersze torów ruchomych przeszkód dla wysokości `h`: nieparzyste (bez filarów i wierszy startowych)."""
+    if h <= 7:
+        return (h // 2,)
+    y1 = h // 2 - 1
     if y1 % 2 == 0:
         y1 -= 1
-    return (y1, cfg.height - 1 - y1)
+    return (y1, h - 1 - y1)
+
+
+def obstacle_rows(cfg: GameConfig) -> tuple[int, ...]:
+    """Wiersze torów ruchomych przeszkód: nieparzyste (bez filarów i bez wierszy startowych)."""
+    return _obstacle_rows_for_height(cfg.height)
 
 
 def generate_grid(cfg: GameConfig, rng: random.Random, n_players: int = 2) -> list[int]:
@@ -86,6 +95,8 @@ def from_layout(rows: list[str], cfg: GameConfig | None = None, seed: int | None
     Gdy `populate_boxes=True` i na mapie nie ma jeszcze skrzyń (`+`), wolne pola (poza strefą
     startową graczy i torami przeszkód) zostają wypełnione skrzyniami zgodnie z `cfg.box_density` i `seed`.
     """
+    if not rows or not rows[0]:
+        raise ValueError("Plansza nie może być pusta.")
     h, w = len(rows), len(rows[0])
     grid = [EMPTY] * (w * h)
     found: dict[str, tuple[int, int]] = {}
@@ -107,16 +118,19 @@ def from_layout(rows: list[str], cfg: GameConfig | None = None, seed: int | None
                 raise ValueError(f"Nieznany znak {ch!r}")
 
     if n_players is None:
-        n_players = max(len(found), MIN_PLAYERS) if found else MIN_PLAYERS
+        max_mark = max((PLAYER_MARKS.index(ch) + 1 for ch in found), default=MIN_PLAYERS)
+        n_players = max(len(found), max_mark, MIN_PLAYERS)
     n_players = clamp_player_count(n_players)
     marks = PLAYER_MARKS[:n_players]
+    fallback_positions = _start_positions_for_size(w, h, n_players)
+    obs_rows = _obstacle_rows_for_height(h)
 
     if populate_boxes and not has_boxes and cfg is not None:
         rng = random.Random(seed if seed is not None else 1)
-        positions = [found[ch] for ch in marks if ch in found] or start_positions(cfg, n_players)
+        positions = [found[ch] for ch in marks if ch in found] or fallback_positions
         keep_free = start_zone(positions)
         if cfg.physics.moving_obstacles:
-            for obs_row in obstacle_rows(cfg):
+            for obs_row in obs_rows:
                 keep_free.update((x, obs_row) for x in range(w))
         walls_sym = all(
             grid[y * w + x] == grid[(h - 1 - y) * w + (w - 1 - x)]
@@ -147,14 +161,33 @@ def from_layout(rows: list[str], cfg: GameConfig | None = None, seed: int | None
                         if j != i and ok_j and rng.random() < cfg.box_density:
                             grid[j] = BOX
 
-    players = []
+    players: list[Player] = []
+    occupied_spawns: set[tuple[int, int]] = set(found.values())
     for pid, ch in enumerate(marks):
         if ch in found:
             x, y = found[ch]
             alive = True
         elif cfg is not None:
-            x, y = start_positions(cfg, n_players)[pid]
-            alive = True
+            fx, fy = fallback_positions[pid]
+            if 0 <= fx < w and 0 <= fy < h and grid[fy * w + fx] == EMPTY:
+                x, y, alive = fx, fy, True
+            else:
+                spot = next(
+                    ((cx, cy) for cy in range(1, h - 1) for cx in range(1, w - 1)
+                     if grid[cy * w + cx] == EMPTY and (cx, cy) not in occupied_spawns),
+                    None,
+                )
+                if spot is None:
+                    spot = next(
+                        ((cx, cy) for cy in range(h) for cx in range(w) if grid[cy * w + cx] == EMPTY),
+                        None,
+                    )
+                if spot is not None:
+                    x, y, alive = spot[0], spot[1], True
+                else:
+                    x, y, alive = 0, 0, False
+            if alive:
+                occupied_spawns.add((x, y))
         else:
             x, y, alive = 0, 0, False
         players.append(Player(pid, float(x), float(y), alive=alive))
@@ -162,12 +195,24 @@ def from_layout(rows: list[str], cfg: GameConfig | None = None, seed: int | None
     obstacles: list[Obstacle] = []
     if cfg is not None and cfg.physics.moving_obstacles:
         u = cfg.physics.obstacle_speed
-        for idx, row_y in enumerate(obstacle_rows(cfg)):
-            ox = w // 2 if idx % 2 == 0 else w - 1 - (w // 2)
+        alive_cells = {(int(p.x + 0.5), int(p.y + 0.5)) for p in players if p.alive}
+        for idx, row_y in enumerate(obs_rows):
+            if not (0 < row_y < h - 1):
+                continue
+            ox0 = w // 2 if idx % 2 == 0 else w - 1 - (w // 2)
             vx = u if idx % 2 == 0 else -u
-            if 0 < row_y < h - 1 and grid[row_y * w + ox] != WALL:
-                grid[row_y * w + ox] = EMPTY
-                obstacles.append(Obstacle(len(obstacles), float(ox), float(row_y), vx, 0.0))
+            candidates = sorted(range(1, w - 1), key=lambda cx: (abs(cx - ox0), cx))
+            spawn_x = next(
+                (cx for cx in candidates
+                 if grid[row_y * w + cx] != WALL and (cx, row_y) not in alive_cells),
+                None,
+            )
+            if spawn_x is None:
+                continue
+            for cx in range(1, w - 1):
+                if grid[row_y * w + cx] == BOX:
+                    grid[row_y * w + cx] = EMPTY
+            obstacles.append(Obstacle(len(obstacles), float(spawn_x), float(row_y), vx, 0.0))
 
     return GameState(w, h, grid, players, [], obstacles, {}, {})
 

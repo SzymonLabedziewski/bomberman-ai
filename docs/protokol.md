@@ -66,7 +66,7 @@ wiadomością WebSocket; wysłanie `enforce_safe_bomb_limit` przez klienta zwrac
 ```
 
 - Pełny `state` ma klucze `type`, `tick`, `width`, `height`, `grid`, `players`, `bombs`, `obstacles`,
-  `flames`, `flame_timers`, `events`, `done`, `winner`, `debug`.
+  `flames`, `flame_timers`, `events`, `done`, `winner`, `debug` (oraz opcjonalnie `flame_info`, `next_bomb_id` i `floor`, gdy są potrzebne do bezstratnego odtworzenia stanu).
 - `grid` jest listą H wierszy po W znaków: `#` ściana, `+` skrzynia, `.` wolne pole.
 - Gracz zawiera `id`, pozycję i prędkość (`x`, `y`, `vx`, `vy`), `alive`, `stunned`, `kind`, `name`,
   `knocked_tick`; pola indywidualnych ulepszeń mogą być pominięte, gdy nie są ustawione.

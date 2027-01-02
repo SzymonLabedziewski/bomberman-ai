@@ -278,3 +278,119 @@ def test_serialize_round_trip_preserves_metadata(cfg):
     assert restored.players[0].can_kick is True
     assert restored.players[0].can_throw is True
     assert restored.flames[s.idx(5, 5)] == 3
+
+
+# --- testy regresyjne z audytu gałęzi 2 ---
+
+def test_chain_reaction_already_exploded_bomb_does_not_shield_larger_radius(cfg):
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s.bombs += [Bomb(0, 1, 3.0, 1.0, 1, 1), Bomb(1, 1, 4.0, 1.0, 5, 3)]
+    step(s, (S, S), cfg)
+    assert not s.players[0].alive
+
+
+def test_step_preserves_winner_when_done_and_chain_propagates_physics_bit(phys_cfg):
+    s = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s.players[1].alive = False
+    step(s, (S, S), phys_cfg)
+    assert s.done and s.winner == 0
+    s.players[0].alive = False
+    step(s, (S, S), phys_cfg)
+    assert s.done and s.winner == 0
+
+    s2 = from_layout(put(OPEN_9, A=(5, 3), B=(7, 7)))
+    s2.bombs += [Bomb(0, 1, 1.0, 3.0, 1, 2, moved=True), Bomb(1, 1, 3.0, 3.0, 9, 2, moved=False)]
+    ev = step(s2, (S, S), phys_cfg)
+    assert next(e for e in ev if e["type"] == "death")["physics"] is True
+
+
+def test_fast_bomb_sweeping_active_flame_detonates():
+    cfg2 = GameConfig(flame_duration=2).with_physics(True)
+    s = from_layout(put(OPEN_9, A=(7, 7), B=(1, 7)))
+    s.flames[s.idx(3, 1)] = 2
+    s.bombs.append(Bomb(0, 0, 1.0, 1.0, 9, 2, vx=4.0, moved=True))
+    ev = step(s, (S, S), cfg2)
+    assert any(e["type"] == "explosion" and e["x"] == 3 and e["y"] == 1 for e in ev)
+
+
+def test_flame_info_expires_old_owner_bits_for_duration_two():
+    cfg2 = GameConfig(flame_duration=2)
+    s = from_layout(put(OPEN_9, A=(4, 1), B=(7, 7)))
+    s.bombs += [Bomb(0, 0, 1.0, 1.0, 1, 2), Bomb(1, 1, 3.0, 3.0, 2, 2)]
+    step(s, (S, S), cfg2)  # tick 1: bomba A zapala (3,1) z timer=2
+    step(s, (S, S), cfg2)  # tick 2: bomba A ma timer=1, bomba B odświeża (3,1) z timer=2
+    ev = step(s, (L, S), cfg2)  # tick 3: ogień A wygasł, aktywny wyłącznie ogień B
+    death = next(e for e in ev if e["type"] == "death" and e["player"] == 0)
+    assert death["by_self"] is False and death["by_enemy"] is True
+
+
+def test_serialize_round_trip_preserves_physics_determinism_attribution_and_short_names(phys_cfg):
+    s = from_layout(OPEN_9)
+    s.bombs.append(Bomb(0, 0, 6.0, 1.0, 99, 2, vx=1.82, moved=True))
+    step(s, (S, S), phys_cfg)
+    restored = state_from_dict(json.loads(json.dumps(state_to_dict(s))))
+    for _ in range(10):
+        step(s, (S, S), phys_cfg)
+        step(restored, (S, S), phys_cfg)
+        assert s.bombs[0].cell == restored.bombs[0].cell
+
+    s3 = new_game(phys_cfg, 1, n_players=3)
+    d3 = state_to_dict(s3, names=["A", "B"])
+    assert len(d3["players"]) == 3
+    assert {"type", "tick", "width", "height", "grid", "players", "bombs",
+            "obstacles", "flames", "flame_timers", "events", "done", "winner", "debug"} <= set(d3)
+
+    cfg2 = GameConfig(flame_duration=2)
+    sf = from_layout(put(OPEN_9, A=(4, 1), B=(7, 7)))
+    sf.bombs.append(Bomb(0, 1, 1.0, 1.0, 1, 2))
+    sf.next_bomb_id = 7
+    step(sf, (S, S), cfg2)
+    restored_f = state_from_dict(json.loads(json.dumps(state_to_dict(sf))))
+    assert restored_f.next_bomb_id == 7
+    ev = step(restored_f, (L, S), cfg2)
+    assert next(e for e in ev if e["type"] == "death")["by_enemy"] is True
+
+
+def test_ascii_render_alive_player_not_hidden_by_dead_player():
+    s = from_layout(put(OPEN_9, A=(3, 3)))
+    s.players[1].x, s.players[1].y = 3.0, 3.0
+    s.players[1].alive = False
+    assert "A" in render(s).splitlines()[3]
+
+
+def test_clone_isolates_mutable_rt_and_items_without_aliasing(cfg):
+    s = new_game(cfg, 1)
+    s.floor = ["g"] * (s.width * s.height)
+    s.items = [{"id": 1, "kind": "bomb_up", "x": 2, "y": 1}]
+    s.rt = {"new_bomb_fuse": 4, "raw_bomb_fuses": {0: 1.2}, "player_speeds": [4.0, 4.0]}
+    c = s.clone()
+    c.items[0]["x"] = 9
+    c.items.pop()
+    c.rt["raw_bomb_fuses"][0] = 0.1
+    c.rt["player_speeds"][0] = 6.0
+    assert len(s.items) == 1 and s.items[0]["x"] == 2
+    assert s.rt["raw_bomb_fuses"][0] == 1.2
+    assert s.rt["player_speeds"][0] == 4.0
+
+
+def test_step_record_false_and_explode_fast_path_equivalence(phys_cfg):
+    s_rec = new_game(phys_cfg, 7, n_players=4)
+    s_fast = s_rec.clone()
+    rng = random.Random(7)
+    for _ in range(50):
+        if s_rec.done:
+            break
+        la_rec = [legal_actions(s_rec, pid, phys_cfg) for pid in range(4)]
+        la_fast = [legal_actions(s_fast, pid, phys_cfg) for pid in range(4)]
+        assert la_rec == la_fast
+        acts = [rng.choice(la) for la in la_rec]
+        step(s_rec, acts, phys_cfg, record=True)
+        step(s_fast, acts, phys_cfg, record=False)
+    assert state_to_dict(s_rec) == state_to_dict(s_fast)
+
+    cfg2 = GameConfig(flame_duration=2)
+    s2 = from_layout(put(OPEN_9, A=(1, 1), B=(7, 7)))
+    s2.flames[s2.idx(3, 3)] = 2
+    s2.bombs.append(Bomb(0, 1, 3.0, 3.0, timer=5, radius=2))
+    events = step(s2, (S, S), cfg2)
+    assert any(e["type"] == "explosion" for e in events)
