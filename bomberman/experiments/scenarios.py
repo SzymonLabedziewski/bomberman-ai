@@ -10,7 +10,9 @@ from __future__ import annotations
 import random
 
 from bomberman.ai.base import Bot
-from bomberman.ai.danger import default_horizon, escape_path, in_danger, predict
+from bomberman.ai.danger import (
+    default_horizon, escape_path, in_danger, opponent_escape_analysis, predict,
+)
 from bomberman.config import GameConfig
 from bomberman.engine.board import new_game
 from bomberman.engine.rules import bomb_at, obstacle_at, step
@@ -88,7 +90,12 @@ def _add_bomb(state: GameState, cell: int, timer: int, cfg: GameConfig) -> Bomb:
 
 
 def is_escapable(state: GameState, cfg: GameConfig) -> bool:
-    return escape_path(state, 0, predict(state, default_horizon(cfg), cfg), cfg) is not None
+    tl = predict(state, default_horizon(cfg, state), cfg)
+    if escape_path(state, 0, tl, cfg) is not None:
+        return True
+    if state.players[0].has_kick(cfg) and state.bombs:
+        return not opponent_escape_analysis(state, 0, tl, cfg).hard_trapped
+    return False
 
 
 def run_escape(

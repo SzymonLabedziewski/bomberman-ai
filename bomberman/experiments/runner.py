@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 from dataclasses import replace
 import itertools
 import json
@@ -39,7 +40,7 @@ def _validate_positive_finite(name: str, value: Any) -> None:
 
 def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
     tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     os.replace(tmp_path, path)
 
 
@@ -93,14 +94,18 @@ def _match_task(task: dict[str, Any]) -> list[dict[str, Any]]:
     cfg = _game_config(task["physics"], task.get("max_ticks"))
     seed = task["seed"]
     specs = task["seats"]
-    bots = [_bot(s, cfg, seed * 2 + seat + 1) for seat, s in enumerate(specs)]
-    state, stats = play_measured(cfg, bots, seed)
+    n_players = len(specs)
+    bots = [_bot(s, cfg, seed * max(2, n_players) + seat + 1) for seat, s in enumerate(specs)]
+    state, stats = play_measured(cfg, bots, seed, keep_traces=False)
     rows = []
-    for seat in (0, 1):
+    for seat in range(n_players):
+        opp = specs[1 - seat]["label"] if n_players == 2 else " + ".join(
+            specs[j]["label"] for j in range(n_players) if j != seat
+        )
         row = {
             "experiment": task["experiment"], "variant": task["variant"], "matchup": task["matchup"],
             "game_id": task["game_id"], "seed": seed, "seat": seat,
-            "bot": specs[seat]["label"], "opponent": specs[1 - seat]["label"],
+            "bot": specs[seat]["label"], "opponent": opp,
             "result": result_for(state, seat), "ticks": state.tick,
         }
         row.update(stats[seat].row())
@@ -187,7 +192,7 @@ def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
             "seat": seat,
             "bot": specs[seat]["label"],
             "opponents": opps,
-            "result": result_for(game.state, seat),
+            "result": result_for(game.state, seat, placement=stats[seat].placement),
             "match_duration_s": duration_s,
             "ticks": ticks,
         }
@@ -196,6 +201,11 @@ def _realtime_task(task: dict[str, Any]) -> list[dict[str, Any]]:
             row["family"] = FAMILIES.get(specs[seat]["name"], "")
         rows.append(row)
     return rows
+
+
+def _init_worker() -> None:
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[var] = "1"
 
 
 def _mp_context():
@@ -315,22 +325,18 @@ def _build_realtime_grid_tasks(
     tasks: list[dict[str, Any]] = []
     lineup_occ: dict[str, int] = {}
 
+    lim_tag = f"lim{match_seconds:g}s"
     for bsize in board_sizes:
         base_w = size_weights_cfg.get(str(bsize), 1)
-        if scale >= 1.0:
-            n_rep = max(1, round(base_w * scale))
-        else:
-            # Przy scale < 1.0 zachowujemy rozkład normalny po rozmiarach plansz z probabilistycznym zaokrągleniem
-            exact = base_w * scale
-            whole = int(exact)
-            frac = exact - whole
-            n_rep = whole + (1 if rng.random() < frac else 0)
-        if n_rep <= 0:
-            continue
+        exact_rep = base_w * scale
+        n_rep = max(1, round(exact_rep)) if exact_rep >= 1.0 else 1
+        frac_keep = exact_rep if exact_rep < 1.0 else 1.0
+        size_tasks: list[dict[str, Any]] = []
 
         for lup in lineups:
             n_p = len(lup)
             lineup_label = " vs ".join(s["label"] for s in lup)
+            lup_tasks: list[dict[str, Any]] = []
             for floor in floors:
                 for pu_rate in powerup_rates_raw:
                     pu_enabled = pu_rate > 0.0
@@ -341,7 +347,6 @@ def _build_realtime_grid_tasks(
                                 continue
                             for density in box_densities:
                                 for g_idx in range(n_rep):
-                                    # Cykliczna rotacja narożników startowych A..D (także przy n_rep=1)
                                     occ = lineup_occ.get(lineup_label, 0)
                                     lineup_occ[lineup_label] = occ + 1
                                     shift = occ % n_p
@@ -350,9 +355,8 @@ def _build_realtime_grid_tasks(
                                     d_tag = f"d{int(round(density * 100))}"
                                     task_id = (
                                         f"{n_p}p|{lineup_label}|{bsize}x{bsize}|{floor}|"
-                                        f"{pu_tag}|t{b_timer}r{b_radius}|{d_tag}|g{g_idx}"
+                                        f"{pu_tag}|t{b_timer}r{b_radius}|{d_tag}|{lim_tag}|g{g_idx}"
                                     )
-                                    # Deterministyczne ziarno zależne od klucza kombinacji
                                     combo_hash = (
                                         bsize * 1_000_003
                                         + int(round(density * 100)) * 97_103
@@ -363,7 +367,7 @@ def _build_realtime_grid_tasks(
                                         + g_idx * 37
                                     )
                                     seed = base_seed + (combo_hash % 9_000_000) + g_idx
-                                    tasks.append({
+                                    lup_tasks.append({
                                         "kind": "realtime",
                                         "experiment": name,
                                         "task_id": task_id,
@@ -381,6 +385,15 @@ def _build_realtime_grid_tasks(
                                         "match_seconds": match_seconds,
                                         "seats": seats,
                                     })
+            if frac_keep < 1.0 and lup_tasks:
+                target_n = max(1, round(len(lup_tasks) * frac_keep))
+                if target_n < len(lup_tasks):
+                    idxs = list(range(len(lup_tasks)))
+                    rng.shuffle(idxs)
+                    chosen = sorted(idxs[:target_n])
+                    lup_tasks = [lup_tasks[k] for k in chosen]
+            size_tasks.extend(lup_tasks)
+        tasks.extend(size_tasks)
     return tasks
 
 
@@ -450,11 +463,13 @@ def build_tasks(
         if max_ticks is None:
             max_ticks = default_max_ticks
         label = f"{m['p1']['label']} vs {m['p2']['label']}"
+        paired_seeds = bool(config.get("paired_seeds", False))
         for i in range(n_games(label)):
             seats = [m["p1"], m["p2"]] if i % 2 == 0 else [m["p2"], m["p1"]]
+            seed_val = seed_pool[i // 2] if paired_seeds else seed_pool[i]
             task_dict: dict[str, Any] = {
                 "kind": "match", "experiment": name, "variant": m["variant"], "matchup": label,
-                "game_id": i, "seed": seed_pool[i], "seats": seats, "physics": physics,
+                "game_id": i, "seed": seed_val, "seats": seats, "physics": physics,
             }
             if max_ticks is not None:
                 task_dict["max_ticks"] = int(max_ticks)
@@ -575,12 +590,10 @@ def _resolve_output_stem(
             except Exception:
                 pass
         else:
-            return stem, True
+            continue
 
     # Jeśli żaden istniejący plik nie pasuje sygnaturą (lub resume=False przy kolizji), utwórz unikalną nazwę
     stem = candidate_stems[0]
-    if not resume:
-        return stem, False
     idx = 2
     while (out_dir / f"{stem}_run{idx}.csv").exists():
         idx += 1
@@ -628,6 +641,9 @@ def run_experiment(
             "match_seconds": eff_match_s,
             "seed": int(config.get("seed", 50000)),
             "total_planned_tasks": len(tasks),
+            "config_sha256": hashlib.sha256(
+                json.dumps(config, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16],
         }
         stem, is_append = _resolve_output_stem(config["name"], out_dir, sig, resume=resume, fresh=fresh)
         out = out_dir / f"{stem}.csv"
@@ -681,9 +697,21 @@ def run_experiment(
         order = sorted(range(len(pending_tasks)), key=lambda i: -_cost(pending_tasks[i]))
         ordered_tasks = [pending_tasks[i] for i in order]
         step = max(1, min(500, len(ordered_tasks) // 20))
-        flush_every = 100
+        flush_every = 250
+        flush_interval_s = 15.0
+        last_flush_t = time.perf_counter()
         file_mode = "a" if (is_append and out.exists() and out.stat().st_size > 0) else "w"
         done_count = 0
+
+        def _iter_rt_results():
+            if workers == 1:
+                _init_worker()
+                for t in ordered_tasks:
+                    yield _run_task(t)
+            else:
+                cs = 1 if len(ordered_tasks) <= workers * 8 else 2
+                with _mp_context().Pool(workers, initializer=_init_worker) as pool:
+                    yield from pool.imap_unordered(_run_task, ordered_tasks, chunksize=cs)
 
         _save_meta(0, "running")
         with open(out, file_mode, newline="", encoding="utf-8") as f:
@@ -692,24 +720,23 @@ def run_experiment(
                 writer.writeheader()
                 f.flush()
             try:
-                with _mp_context().Pool(workers) as pool:
-                    for done_count, result in enumerate(
-                        pool.imap_unordered(_run_task, ordered_tasks, chunksize=4), 1
-                    ):
-                        writer.writerows(result)
-                        if done_count % flush_every == 0:
-                            f.flush()
-                            _save_meta(done_count, "running")
-                        if done_count % step == 0 or done_count == len(ordered_tasks):
-                            el = time.perf_counter() - t0
-                            rate = done_count / max(0.001, el)
-                            rem = (len(ordered_tasks) - done_count) / max(0.001, rate)
-                            print(
-                                f"  {already_done + done_count}/{total_tasks} "
-                                f"({100.0 * (already_done + done_count) / total_tasks:.1f}%) | "
-                                f"upłynęło: {el:.0f} s | prędkość: {rate:.1f} gier/s | ETA: {rem / 60:.1f} min",
-                                flush=True,
-                            )
+                for done_count, result in enumerate(_iter_rt_results(), 1):
+                    writer.writerows(result)
+                    now_t = time.perf_counter()
+                    if done_count % flush_every == 0 or (now_t - last_flush_t) >= flush_interval_s:
+                        f.flush()
+                        _save_meta(done_count, "running")
+                        last_flush_t = now_t
+                    if done_count % step == 0 or done_count == len(ordered_tasks):
+                        el = time.perf_counter() - t0
+                        rate = done_count / max(0.001, el)
+                        rem = (len(ordered_tasks) - done_count) / max(0.001, rate)
+                        print(
+                            f"  {already_done + done_count}/{total_tasks} "
+                            f"({100.0 * (already_done + done_count) / total_tasks:.1f}%) | "
+                            f"upłynęło: {el:.0f} s | prędkość: {rate:.1f} gier/s | ETA: {rem / 60:.1f} min",
+                            flush=True,
+                        )
             except KeyboardInterrupt:
                 f.flush()
                 _save_meta(done_count, "interrupted")
@@ -733,11 +760,19 @@ def run_experiment(
     step = max(1, len(tasks) // 10)
     # Najdroższe zadania (Monte Carlo z dużym K i D) idą jako pierwsze, żeby procesy kończyły równo.
     order = sorted(range(len(tasks)), key=lambda i: -_cost(tasks[i]))
-    with _mp_context().Pool(workers) as pool:
-        for done, result in enumerate(pool.imap_unordered(_run_task, [tasks[i] for i in order]), 1):
-            rows.extend(result)
+    ordered_classic = [tasks[i] for i in order]
+    if workers == 1:
+        _init_worker()
+        for done, task_item in enumerate(ordered_classic, 1):
+            rows.extend(_run_task(task_item))
             if done % step == 0 or done == len(tasks):
                 print(f"  {done}/{len(tasks)}  ({time.perf_counter() - t0:.0f} s)", flush=True)
+    else:
+        with _mp_context().Pool(workers, initializer=_init_worker) as pool:
+            for done, result in enumerate(pool.imap_unordered(_run_task, ordered_classic), 1):
+                rows.extend(result)
+                if done % step == 0 or done == len(tasks):
+                    print(f"  {done}/{len(tasks)}  ({time.perf_counter() - t0:.0f} s)", flush=True)
 
     out = out_dir / f"{config['name']}.csv"
     if kind == "escape":
@@ -765,13 +800,17 @@ def _cost(task: dict[str, Any]) -> float:
         if s["name"] == "montecarlo":
             p = s["params"]
             cost += p.get("rollouts", 64) * p.get("depth", 8)
+        elif s["name"] == "pure_ai":
+            cost += 25.0
         elif s["name"] == "planner":
             cost += 15.0
     if task.get("physics"):
         cost *= 1.8
     if task.get("kind") == "realtime":
         bsize = int(task.get("board_size", 9))
-        cost *= (bsize / 9.0) ** 1.3
+        n_p = max(2, int(task.get("n_players", len(specs) or 2)))
+        m_sec = max(1.0, float(task.get("match_seconds", 180.0)))
+        cost *= ((bsize / 9.0) ** 1.3) * (n_p / 2.0) * (m_sec / 180.0)
     return cost
 
 

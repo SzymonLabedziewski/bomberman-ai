@@ -19,16 +19,15 @@ def test_rss_and_make_compute():
     assert rss_kb() >= 0
 
 
-def test_bots_emit_compute():
+def test_bots_emit_compute(tmp_path):
+    from bomberman.ai.registry import BOT_NAMES, make_bot
+    from tests.test_bots import FAST_PARAMS, make_test_pure_ai_params
+
     cfg = load_config()
     state = new_game(cfg, 5)
-    bots = [
-        RandomBot(cfg, 1),
-        RandomSafeBot(cfg, 2),
-        PlannerBot(cfg, 3),
-        MonteCarloBot(cfg, 4, rollouts=5, depth=3),
-    ]
-    for bot in bots:
+    for idx, name in enumerate(BOT_NAMES, 1):
+        params = make_test_pure_ai_params(tmp_path) if name == "pure_ai" else FAST_PARAMS.get(name, {})
+        bot = make_bot(name, cfg, idx, **params)
         bot.act(state, 0)
         assert "compute" in bot.debug
         assert "ops" in bot.debug["compute"]

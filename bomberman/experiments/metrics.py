@@ -19,7 +19,9 @@ from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from bomberman.ai.base import Bot
-from bomberman.ai.danger import default_horizon, escape_path, has_escape, in_danger, predict
+from bomberman.ai.danger import (
+    default_horizon, escape_path, in_danger, opponent_escape_analysis, predict,
+)
 from bomberman.ai.telemetry import compute_totals, enrich_wall_ms
 from bomberman.config import GameConfig
 from bomberman.engine.board import new_game
@@ -97,17 +99,34 @@ class PlayerStats:
         return out
 
 
+def _has_any_escape(state: GameState, pid: int, cfg: GameConfig,
+                    timeline: list | None = None) -> bool:
+    """Czy gracz może uciec pieszo albo kopnięciem sąsiedniej bomby."""
+    if not state.players[pid].alive:
+        return False
+    if timeline is None:
+        if not state.bombs and not state.flames:
+            return True
+        timeline = predict(state, default_horizon(cfg, state), cfg)
+    if escape_path(state, pid, timeline, cfg) is not None:
+        return True
+    if state.players[pid].has_kick(cfg) and state.bombs:
+        return not opponent_escape_analysis(state, pid, timeline, cfg).hard_trapped
+    return False
+
+
 def _is_suicide(state: GameState, pid: int, action: Action, cfg: GameConfig) -> bool:
     sim = state.clone()
     actions = [Action.STAY] * len(state.players)
     actions[pid] = action
     step(sim, actions, cfg, record=False)
-    return not has_escape(sim, pid, cfg)
+    return not _has_any_escape(sim, pid, cfg)
 
 
 def play_measured(cfg: GameConfig, bots: Sequence[Bot], seed: int,
-                  state: GameState | None = None) -> tuple[GameState, list[PlayerStats]]:
-    """Rozgrywa jedną grę do końca i zwraca stan końcowy oraz metryki obu graczy."""
+                  state: GameState | None = None,
+                  *, keep_traces: bool = True) -> tuple[GameState, list[PlayerStats]]:
+    """Rozgrywa jedną grę do końca i zwraca stan końcowy oraz metryki wszystkich graczy (2–4p)."""
     state = state if state is not None else new_game(cfg, seed, n_players=len(bots))
     for player, bot in zip(state.players, bots):
         player.kind = str(getattr(bot, "name", "human"))
@@ -116,6 +135,9 @@ def play_measured(cfg: GameConfig, bots: Sequence[Bot], seed: int,
     while not state.done:
         actions = []
         for pid, bot in enumerate(bots):
+            if not state.players[pid].alive:
+                actions.append(Action.STAY)
+                continue
             t0 = time.perf_counter()
             c0 = time.process_time()
             actions.append(bot.act(state, pid))
@@ -124,14 +146,14 @@ def play_measured(cfg: GameConfig, bots: Sequence[Bot], seed: int,
             enrich_wall_ms(bot, wall_ms, cpu_ms=cpu_ms)
             info = bot.debug or {}
             compute = info.get("compute") or {}
-            if state.players[pid].alive:
-                stats[pid].decision_ms.append(wall_ms)
-                stats[pid].cpu_ms.append(cpu_ms)
-                stats[pid].ops.append(int(compute.get("ops", 0)))
-                stats[pid].rss_kb.append(float(compute.get("rss_kb", 0.0)))
+            stats[pid].decision_ms.append(wall_ms)
+            stats[pid].cpu_ms.append(cpu_ms)
+            stats[pid].ops.append(int(compute.get("ops", 0)))
+            stats[pid].rss_kb.append(float(compute.get("rss_kb", 0.0)))
+            if keep_traces:
                 stats[pid].compute_traces.append(dict(compute))
-                if not stats[pid].family:
-                    stats[pid].family = str(info.get("family", ""))
+            if not stats[pid].family:
+                stats[pid].family = str(info.get("family", ""))
 
         timeline = predict(state, horizon, cfg) if (state.bombs or state.flames) else None
         for pid in range(len(state.players)):
@@ -139,7 +161,7 @@ def play_measured(cfg: GameConfig, bots: Sequence[Bot], seed: int,
                 continue
             st = stats[pid]
             danger = timeline is not None and in_danger(timeline, state.player_cell(pid))
-            escapable = not danger or escape_path(state, pid, timeline, cfg) is not None
+            escapable = not danger or _has_any_escape(state, pid, cfg, timeline)
             if danger and not st.in_episode:
                 st.open_episode(state.tick, escapable)
             elif not danger and st.in_episode:
@@ -232,10 +254,9 @@ def play_realtime_measured(
     """Rozgrywa jedną grę w silniku czasu rzeczywistego (`RtGame`) w trybie synchronicznym (`sync=True`)
     i zwraca obiekt `RtGame` oraz listę `RtPlayerStats` dla każdego z 2–4 graczy.
     """
-    from bomberman.engine.state import BOX, WALL
     from bomberman.realtime.ai_driver import RtPureAiDriver
     from bomberman.realtime.bots import BotDriver
-    from bomberman.realtime.engine import DIR4, RtGame
+    from bomberman.realtime.engine import RtGame
 
     n_players = len(bots)
     game = RtGame(rt_cfg, seed, n_players=n_players)
@@ -250,45 +271,13 @@ def play_realtime_measured(
     stats = [RtPlayerStats() for _ in range(n_players)]
     death_step: dict[int, int] = {}
 
-    w = game.state.width
-    # Mapa: indeks komórki -> właściciel ostatniego płomienia na tym polu
-    flame_owner: dict[int, int] = {}
-
     max_steps = int(math.ceil(rt_cfg.match_seconds * rt_cfg.hz)) + 10
     steps = 0
     while not game.done and steps < max_steps:
         for drv in drivers:
             drv.update(game)
-        # Przed krokiem zapamiętujemy stan siatki, by przypisać zniszczone skrzynie do wybuchów
         events = game.step()
         steps += 1
-
-        # Najpierw obsłuż eksplozje, aby uaktualnić właścicieli płomieni w tym kroku
-        step_explosions = [e for e in events if e["type"] == "explosion"]
-        for e in step_explosions:
-            owner = int(e["player"])
-            cx, cy = int(e["x"]), int(e["y"])
-            radius = int(e["radius"])
-            center = cy * w + cx
-            flame_owner[center] = owner
-            for dx, dy in DIR4:
-                cell = center
-                for _ in range(radius):
-                    cell += dy * w + dx
-                    if not (0 <= cell < len(game.state.grid)):
-                        break
-                    if game.state.grid[cell] == WALL:
-                        break
-                    flame_owner[cell] = owner
-                    # Jeśli na tym polu w tym kroku pękła skrzynia lub leży inna przeszkoda, promień mógł się tu zatrzymać
-                    if any(be["type"] == "box" and be["y"] * w + be["x"] == cell for be in events):
-                        break
-
-        # Czyścimy wygasłe płomienie
-        if len(flame_owner) > len(game.state.flames):
-            for c in list(flame_owner):
-                if c not in game.state.flames:
-                    del flame_owner[c]
 
         for e in events:
             kind = e["type"]
@@ -299,16 +288,9 @@ def play_realtime_measured(
             elif kind == "throw":
                 stats[int(e["player"])].throws += 1
             elif kind == "box":
-                owners = e.get("owners")
-                if owners:
-                    for oid in owners:
-                        if 0 <= int(oid) < n_players:
-                            stats[int(oid)].boxes_destroyed += 1
-                else:
-                    c = int(e["y"]) * w + int(e["x"])
-                    owner = flame_owner.get(c, -1)
-                    if 0 <= owner < n_players:
-                        stats[owner].boxes_destroyed += 1
+                for oid in (e.get("owners") or ()):
+                    if 0 <= int(oid) < n_players:
+                        stats[int(oid)].boxes_destroyed += 1
             elif kind == "pickup":
                 pid = int(e["player"])
                 pkind = str(e["kind"])
@@ -330,17 +312,11 @@ def play_realtime_measured(
                 st.died = True
                 st.survival_time_s = game.state.time
                 death_step[pid] = game.state.steps
-                if "by_self" in e:
-                    killers = [int(k) for k in (e.get("killers") or [])]
-                    enemy_killers = [k for k in killers if k != pid]
-                    st.killed_by = enemy_killers[0] if enemy_killers else (pid if e["by_self"] else -1)
-                    st.self_kill = bool(e["by_self"])
-                else:
-                    c = int(e["y"]) * w + int(e["x"])
-                    killer = flame_owner.get(c, -1)
-                    st.killed_by = killer
-                    if killer == pid:
-                        st.self_kill = True
+                killers = [int(k) for k in (e.get("killers") or ())]
+                enemy_killers = [k for k in killers if k != pid]
+                by_self = bool(e.get("by_self", pid in killers))
+                st.killed_by = enemy_killers[0] if enemy_killers else (pid if by_self else -1)
+                st.self_kill = by_self
 
     final_time = game.state.time
     # Uzupełnienie czasu przeżycia dla żywych graczy oraz wyliczenie miejsc (placement 1..n_players)
@@ -382,7 +358,13 @@ def play_realtime_measured(
     return game, stats
 
 
-def result_for(state: GameState, pid: int) -> str:
+def result_for(state: GameState, pid: int, *, placement: int | None = None) -> str:
     if state.winner == -1 or state.winner is None:
+        if placement is not None:
+            return "draw" if int(placement) == 1 else "loss"
+        players = getattr(state, "players", None)
+        if players and 0 <= pid < len(players):
+            if any(p.alive for p in players) and not players[pid].alive:
+                return "loss"
         return "draw"
     return "win" if state.winner == pid else "loss"

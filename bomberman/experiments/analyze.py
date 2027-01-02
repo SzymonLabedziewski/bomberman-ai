@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from bomberman.experiments.runner import RESULTS_DIR  # noqa: E402
@@ -37,14 +39,69 @@ TOURNAMENT_SPECS = (
 
 
 def wilson(k: float, n: float, z: float = 1.96) -> tuple[float, float, float]:
-    """Odsetek k/n z 95% przedziałem ufności Wilsona."""
-    if n == 0:
+    """Odsetek k/n z 95% przedziałem ufności Wilsona (z walidacją dziedziny)."""
+    kf, nf, zf = float(k), float(n), float(z)
+    if not (math.isfinite(kf) and math.isfinite(nf) and math.isfinite(zf)):
+        raise ValueError(f"wilson wymaga skończonych wartości (k={k!r}, n={n!r}, z={z!r}).")
+    if nf < 0.0 or zf < 0.0:
+        raise ValueError(f"wilson wymaga n >= 0 i z >= 0 (n={n!r}, z={z!r}).")
+    if nf == 0.0:
+        if kf != 0.0:
+            raise ValueError(f"wilson: dla n=0 oczekiwano k=0, otrzymano k={k!r}.")
         return 0.0, 0.0, 0.0
-    p = k / n
-    d = 1 + z * z / n
-    center = p + z * z / (2 * n)
-    margin = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    if kf < 0.0 or kf > nf:
+        raise ValueError(f"wilson wymaga 0 <= k <= n (k={k!r}, n={n!r}).")
+    p = kf / nf
+    z2 = zf * zf
+    d = 1.0 + z2 / nf
+    center = p + z2 / (2.0 * nf)
+    margin = zf * math.sqrt(max(0.0, p * (1.0 - p) / nf + z2 / (4.0 * nf * nf)))
     return p, max(0.0, (center - margin) / d), min(1.0, (center + margin) / d)
+
+
+def _wilson_vec(k: np.ndarray, n: np.ndarray, z: float = 1.96) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    kf = np.asarray(k, dtype=np.float64)
+    nf = np.asarray(n, dtype=np.float64)
+    pos = nf > 0.0
+    p = np.zeros_like(kf, dtype=np.float64)
+    lo = np.zeros_like(kf, dtype=np.float64)
+    hi = np.zeros_like(kf, dtype=np.float64)
+    if np.any(pos):
+        kp, np_ = kf[pos], nf[pos]
+        pp = np.clip(kp / np_, 0.0, 1.0)
+        z2 = float(z) * float(z)
+        d = 1.0 + z2 / np_
+        center = pp + z2 / (2.0 * np_)
+        margin = float(z) * np.sqrt(np.maximum(0.0, pp * (1.0 - pp) / np_ + z2 / (4.0 * np_ * np_)))
+        p[pos] = pp
+        lo[pos] = np.maximum(0.0, (center - margin) / d)
+        hi[pos] = np.minimum(1.0, (center + margin) / d)
+    return p, lo, hi
+
+
+def _cluster_ratio_wilson(successes: np.ndarray, totals: np.ndarray, z: float = 1.96) -> tuple[float, float, float]:
+    """CI Wilsona ze skorygowaną efektywną próbą (estymator ilorazowy Cochrana dla klastrów gier)."""
+    s = np.asarray(successes, dtype=np.float64)
+    m = np.asarray(totals, dtype=np.float64)
+    mask = m > 0.0
+    if not np.any(mask):
+        return 0.0, 0.0, 0.0
+    s, m = s[mask], m[mask]
+    total_m = float(m.sum())
+    total_s = float(s.sum())
+    p = total_s / total_m
+    g_cnt = int(len(m))
+    if g_cnt <= 1:
+        return wilson(total_s, total_m, z=z)
+    resid = s - p * m
+    var_hat = (g_cnt / (g_cnt - 1.0)) * float(np.sum(resid * resid)) / (total_m * total_m)
+    if var_hat > 0.0 and 0.0 < p < 1.0:
+        n_eff = min(total_m, max(1.0, p * (1.0 - p) / var_hat))
+    else:
+        n_eff = min(total_m, float(g_cnt))
+    k_eff = min(n_eff, max(0.0, p * n_eff))
+    _, lo, hi = wilson(k_eff, n_eff, z=z)
+    return p, lo, hi
 
 
 def _ordered(labels) -> list[str]:
@@ -61,23 +118,47 @@ def aggregate_matches(df: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
         wins, draws, losses = (g["result"] == "win").sum(), (g["result"] == "draw").sum(), (g["result"] == "loss").sum()
         win, win_lo, win_hi = wilson(wins, n)
         loss, loss_lo, loss_hi = wilson(losses, n)
-        esc, esc_lo, esc_hi = wilson(g["escapable_success"].sum(), g["escapable_episodes"].sum())
+        esc, esc_lo, esc_hi = _cluster_ratio_wilson(
+            g["escapable_success"].to_numpy(), g["escapable_episodes"].to_numpy()
+        )
         hopeless = g["escape_episodes"].sum() - g["escapable_episodes"].sum()
         hopeless_ok = g["escape_success"].sum() - g["escapable_success"].sum()
         deaths = g["died"].sum()
-        dec_mean = g["decision_ms_mean"].mean()
-        dec_sum = g["decision_ms_sum"].mean() if "decision_ms_sum" in g else (dec_mean * g["ticks"].mean())
-        cpu_mean = g["cpu_ms_mean"].mean() if "cpu_ms_mean" in g else dec_mean
-        cpu_sum = g["cpu_ms_sum"].mean() if "cpu_ms_sum" in g else dec_sum
-        ops_mean = g["ops_mean"].mean() if "ops_mean" in g else 0.0
-        ops_sum = g["ops_sum"].mean() if "ops_sum" in g else (ops_mean * g["ticks"].mean())
-        rss_mean = g["rss_kb_mean"].mean() if "rss_kb_mean" in g else 0.0
-        rss_max = g["rss_kb_max"].max() if "rss_kb_max" in g else rss_mean
+        ticks_sum = float(g["ticks"].sum())
+        if "decision_ms_sum" in g and ticks_sum > 0:
+            dec_mean = float(g["decision_ms_sum"].sum()) / ticks_sum
+            dec_sum = float(g["decision_ms_sum"].mean())
+        else:
+            dec_mean = float(g["decision_ms_mean"].mean())
+            dec_sum = dec_mean * float(g["ticks"].mean())
+        if "cpu_ms_sum" in g and ticks_sum > 0:
+            cpu_mean = float(g["cpu_ms_sum"].sum()) / ticks_sum
+            cpu_sum = float(g["cpu_ms_sum"].mean())
+        else:
+            cpu_mean = float(g["cpu_ms_mean"].mean()) if "cpu_ms_mean" in g else dec_mean
+            cpu_sum = float(g["cpu_ms_sum"].mean()) if "cpu_ms_sum" in g else dec_sum
+        if "ops_sum" in g and ticks_sum > 0:
+            ops_mean = float(g["ops_sum"].sum()) / ticks_sum
+            ops_sum = float(g["ops_sum"].mean())
+        else:
+            ops_mean = float(g["ops_mean"].mean()) if "ops_mean" in g else 0.0
+            ops_sum = float(g["ops_sum"].mean()) if "ops_sum" in g else (ops_mean * float(g["ticks"].mean()))
+        rss_mean = float(g["rss_kb_mean"].mean()) if "rss_kb_mean" in g else 0.0
+        rss_max = float(g["rss_kb_max"].max()) if "rss_kb_max" in g else rss_mean
         energy_mwh_game = (cpu_sum / 1000.0) / 3600.0 * ASSUMED_CPU_WATTS * 1000.0
+        if "matchup" in g.columns and "matchup" not in keys:
+            macro_wr = float(
+                g.assign(_w=(g["result"] == "win").astype(float))
+                .groupby("matchup", sort=False)["_w"]
+                .mean()
+                .mean()
+            )
+        else:
+            macro_wr = win
         rows.append({
             **dict(zip(keys, key)),
             "games": n, "wins": int(wins), "draws": int(draws), "losses": int(losses),
-            "win_rate": win, "win_lo": win_lo, "win_hi": win_hi,
+            "win_rate": win, "macro_win_rate": macro_wr, "win_lo": win_lo, "win_hi": win_hi,
             "draw_rate": draws / n, "loss_rate": loss, "loss_lo": loss_lo, "loss_hi": loss_hi,
             "suicides_per_100": 100 * g["suicides"].sum() / max(1, g["ticks"].sum()),
             "suicides_per_game": g["suicides"].mean(),
@@ -166,7 +247,10 @@ def _plot_matchups(agg: pd.DataFrame, title: str, path: Path) -> dict[str, Any]:
     pairs = []
     for matchup, g in agg.groupby("matchup", sort=False):
         first = matchup.split(" vs ")[0]
-        r = g[g["bot"] == first].iloc[0]
+        sub = g[g["bot"] == first]
+        if sub.empty:
+            continue
+        r = sub.iloc[0]
         pairs.append((matchup, r["win_rate"], r["draw_rate"], r["loss_rate"]))
     fig, ax = plt.subplots(figsize=(8.6, 0.55 * len(pairs) + 1.6))
     for i, (label, w, d, l) in enumerate(pairs):
@@ -202,10 +286,11 @@ def _plot_e4(agg: pd.DataFrame, path: Path) -> list[dict[str, Any]]:
         axes[1].plot(g["K"], g["suicides_per_100"], marker="o", label=f"D={d}")
         axes[2].plot(g["K"], g["decision_ms"], marker="o", label=f"D={d}")
     titles = ["Porażki Monte Carlo [%]", "Ruchy samobójcze na 100 ticków", "Czas decyzji [ms]"]
+    k_ticks = sorted(int(k) for k in agg["K"].unique())
     for ax, t in zip(axes, titles):
         ax.set_xscale("log")
-        ax.set_xticks([10, 30, 100])
-        ax.set_xticklabels(["10", "30", "100"])
+        ax.set_xticks(k_ticks)
+        ax.set_xticklabels([str(k) for k in k_ticks])
         ax.set_xlabel("liczba symulacji K")
         ax.set_title(t)
         ax.grid(alpha=0.3)
@@ -344,7 +429,7 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
                         pairs[pairs.apply(lambda r: r["matchup"].startswith(r["bot"] + " vs"), axis=1)],
                         ["matchup", "games", "wins", "draws", "losses", "win_rate", "draw_rate", "loss_rate"])
         md += _md_table(f"{name} ({title}): skuteczność i bezpieczeństwo botów (wszystkie gry)", bots,
-                        ["bot", "games", "wins", "draws", "losses", "win_rate", "win_lo", "win_hi",
+                        ["bot", "games", "wins", "draws", "losses", "win_rate", "macro_win_rate", "win_lo", "win_hi",
                          "suicides_per_100", "self_kill_rate", "escape_rate", "escape_ticks",
                          "bombs_per_game", "kicks_per_game", "physics_death_share"])
         md += _md_table(f"{name} ({title}): zużycie zasobów obliczeniowych i pamięci", bots,
@@ -493,7 +578,8 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
             _plot_grouped(chart, plots / f"{cid}.png")
             charts.append(chart)
         tables["E5"] = _records(agg)
-        md += _md_table("E5: ucieczka z 500 losowych sytuacji zagrożenia", agg,
+        n_scen = int(agg["scenarios"].max()) if len(agg) else 0
+        md += _md_table(f"E5: ucieczka z {n_scen} losowych sytuacji zagrożenia", agg,
                         ["variant", "bot", "scenarios", "success_rate", "escapable", "escapable_rate",
                          "hopeless", "hopeless_survived", "ticks_to_safety"])
 
@@ -516,34 +602,48 @@ def analyze(results_dir: Path = RESULTS_DIR) -> dict[str, Any]:
 
 
 def _sanitize_float(v: Any) -> Any:
-    """Zamienia nielegalne wartości JSON (NaN, +/-Infinity) na None (RFC 8259 dla Godota)."""
-    if isinstance(v, float) and (v != v or v == float("inf") or v == float("-inf")):
-        return None
+    """Zamienia nielegalne wartości JSON (NaN, +/-Infinity) i skalary NumPy na typy RFC 8259."""
+    if isinstance(v, (float, np.floating)):
+        fv = float(v)
+        return None if not math.isfinite(fv) else fv
+    if isinstance(v, np.bool_):
+        return bool(v)
+    if isinstance(v, np.integer):
+        return int(v)
     return v
 
 
 def _records(df: pd.DataFrame) -> list[dict[str, Any]]:
     out = []
     for rec in df.to_dict("records"):
-        out.append({k: (round(v, 4) if isinstance(v, float) else (int(v) if hasattr(v, "item") else v))
-                    for k, v in rec.items()})
-    # JSON RFC 8259 (Godota) odrzuca NaN/Infinity — zamień je na None przed zapisem.
-    return [{k: _sanitize_float(v) for k, v in rec.items()} for rec in out]
+        clean: dict[str, Any] = {}
+        for k, v in rec.items():
+            if isinstance(v, (float, np.floating)):
+                fv = float(v)
+                clean[k] = None if not math.isfinite(fv) else round(fv, 4)
+            elif isinstance(v, np.bool_):
+                clean[k] = bool(v)
+            elif isinstance(v, np.integer):
+                clean[k] = int(v)
+            elif hasattr(v, "item"):
+                clean[k] = _sanitize_float(v.item())
+            else:
+                clean[k] = v
+        out.append(clean)
+    return out
 
 
 def _sanitize(obj: Any) -> Any:
-    """Rekurencyjnie zamienia float NaN oraz +/-Infinity na None w dowolnej strukturze JSON."""
+    """Rekurencyjnie sanityzuje struktury (dict/list/tuple/NumPy) pod ścisły JSON RFC 8259."""
     if isinstance(obj, dict):
         return {k: _sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return [_sanitize(v) for v in obj]
-    if isinstance(obj, float) and (obj != obj or obj == float("inf") or obj == float("-inf")):
-        return None
-    return obj
+    return _sanitize_float(obj)
 
 
 PERCENT_COLUMNS = {
-    "win_rate", "win_lo", "win_hi", "draw_rate", "loss_rate", "self_kill_rate", "escape_rate",
+    "win_rate", "macro_win_rate", "win_lo", "win_hi", "draw_rate", "loss_rate", "self_kill_rate", "escape_rate",
     "physics_death_share", "success_rate", "escapable_rate",
     "wr_no_obs", "wr_obs", "esc_no_obs", "esc_obs",
     "wr_pu_off", "wr_pu_on", "selfkill_pu_off", "selfkill_pu_on", "difficulty",
@@ -551,7 +651,7 @@ PERCENT_COLUMNS = {
 HEADERS = {
     "matchup": "para", "bot": "bot", "variant": "wariant", "games": "gry",
     "wins": "W", "draws": "R", "losses": "P",
-    "win_rate": "wygrane", "win_lo": "CI od", "win_hi": "CI do", "draw_rate": "remisy", "loss_rate": "porażki",
+    "win_rate": "wygrane", "macro_win_rate": "wygrane (makro)", "win_lo": "CI od", "win_hi": "CI do", "draw_rate": "remisy", "loss_rate": "porażki",
     "suicides_per_100": "samobójcze/100 t.", "self_kill_rate": "śmierć od własnej bomby",
     "escape_rate": "udane ucieczki", "escape_ticks": "ticki do bezp. pola",
     "decision_ms": "decyzja śr. [ms]", "decision_ms_max": "max decyzja [ms]",
@@ -610,60 +710,116 @@ POWERUP_TYPE_COLS = (
 
 
 def aggregate_realtime(df: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
-    """Agreguje statystyki rozgrywek w czasie rzeczywistym dla dowolnego przekroju `keys`."""
-    rows = []
-    for key, g in df.groupby(keys, sort=False):
-        key = key if isinstance(key, tuple) else (key,)
-        n = len(g)
-        wins = (g["result"] == "win").sum()
-        draws = (g["result"] == "draw").sum()
-        losses = (g["result"] == "loss").sum()
-        win, win_lo, win_hi = wilson(wins, n)
-        loss, loss_lo, loss_hi = wilson(losses, n)
-        dec_mean = g["decision_ms_mean"].mean()
-        cpu_sum = g["cpu_ms_sum"].mean() if "cpu_ms_sum" in g else g["decision_ms_sum"].mean()
-        cpu_mean = g["cpu_ms_mean"].mean() if "cpu_ms_mean" in g else dec_mean
-        ops_mean = g["ops_mean"].mean() if "ops_mean" in g else 0.0
-        ops_sum = g["ops_sum"].mean() if "ops_sum" in g else 0.0
-        rss_mean = g["rss_kb_mean"].mean() if "rss_kb_mean" in g else 0.0
-        rss_max = g["rss_kb_max"].max() if "rss_kb_max" in g else rss_mean
-        energy_mwh = (cpu_sum / 1000.0) / 3600.0 * ASSUMED_CPU_WATTS * 1000.0
-        row = {
-            **dict(zip(keys, key)),
-            "games": int(n),
-            "wins": int(wins),
-            "draws": int(draws),
-            "losses": int(losses),
-            "win_rate": win,
-            "win_lo": win_lo,
-            "win_hi": win_hi,
-            "draw_rate": draws / n if n else 0.0,
-            "loss_rate": loss,
-            "loss_lo": loss_lo,
-            "loss_hi": loss_hi,
-            "placement_mean": g["placement"].mean() if "placement" in g else 0.0,
-            "survival_s": g["survival_time_s"].mean() if "survival_time_s" in g else 0.0,
-            "duration_s": g["match_duration_s"].mean() if "match_duration_s" in g else 0.0,
-            "self_kill_rate": g["self_kill"].mean() if "self_kill" in g else 0.0,
-            "bombs_per_game": g["bombs_placed"].mean() if "bombs_placed" in g else 0.0,
-            "boxes_per_game": g["boxes_destroyed"].mean() if "boxes_destroyed" in g else 0.0,
-            "kicks_per_game": g["kicks"].mean() if "kicks" in g else 0.0,
-            "throws_per_game": g["throws"].mean() if "throws" in g else 0.0,
-            "powerups_per_game": g["powerups_picked"].mean() if "powerups_picked" in g else 0.0,
-            "decision_ms": dec_mean,
-            "decision_ms_max": g["decision_ms_max"].max() if "decision_ms_max" in g else 0.0,
-            "cpu_ms_mean": cpu_mean,
-            "cpu_ms_sum": cpu_sum,
-            "ops_mean": ops_mean,
-            "ops_sum": ops_sum,
-            "rss_kb_mean": rss_mean,
-            "rss_kb_max": rss_max,
-            "energy_mwh_game": energy_mwh,
-        }
-        for src, dst, _label in POWERUP_TYPE_COLS:
-            row[dst] = g[src].mean() if src in g else 0.0
-        rows.append(row)
-    return pd.DataFrame(rows)
+    """Zwektoryzowana agregacja statystyk rozgrywek realtime dla dowolnego przekroju `keys`."""
+    if df.empty:
+        return pd.DataFrame()
+    work = df[keys].copy()
+    work["_win"] = (df["result"] == "win").astype(np.int64)
+    work["_draw"] = (df["result"] == "draw").astype(np.int64)
+    work["_loss"] = (df["result"] == "loss").astype(np.int64)
+
+    has_dec = "decisions" in df.columns
+    work["_decisions"] = df["decisions"].astype(np.float64) if has_dec else 0.0
+    work["_dec_mean"] = df["decision_ms_mean"].astype(np.float64)
+    work["_dec_sum"] = df["decision_ms_sum"].astype(np.float64) if "decision_ms_sum" in df.columns else 0.0
+    work["_dec_max"] = df["decision_ms_max"].astype(np.float64) if "decision_ms_max" in df.columns else 0.0
+    work["_cpu_sum"] = (
+        df["cpu_ms_sum"].astype(np.float64)
+        if "cpu_ms_sum" in df.columns
+        else (df["decision_ms_sum"].astype(np.float64) if "decision_ms_sum" in df.columns else 0.0)
+    )
+    work["_cpu_mean"] = df["cpu_ms_mean"].astype(np.float64) if "cpu_ms_mean" in df.columns else work["_dec_mean"]
+    work["_ops_mean"] = df["ops_mean"].astype(np.float64) if "ops_mean" in df.columns else 0.0
+    work["_ops_sum"] = df["ops_sum"].astype(np.float64) if "ops_sum" in df.columns else 0.0
+    work["_rss_mean"] = df["rss_kb_mean"].astype(np.float64) if "rss_kb_mean" in df.columns else 0.0
+    work["_rss_max"] = df["rss_kb_max"].astype(np.float64) if "rss_kb_max" in df.columns else work["_rss_mean"]
+
+    opt_mean_cols = (
+        ("placement", "placement_mean"),
+        ("survival_time_s", "survival_s"),
+        ("match_duration_s", "duration_s"),
+        ("self_kill", "self_kill_rate"),
+        ("bombs_placed", "bombs_per_game"),
+        ("boxes_destroyed", "boxes_per_game"),
+        ("kicks", "kicks_per_game"),
+        ("throws", "throws_per_game"),
+        ("powerups_picked", "powerups_per_game"),
+    )
+    agg_spec: dict[str, tuple[str, str]] = {
+        "games": ("_win", "size"),
+        "wins": ("_win", "sum"),
+        "draws": ("_draw", "sum"),
+        "losses": ("_loss", "sum"),
+        "_decisions_sum": ("_decisions", "sum"),
+        "_dec_mean_unw": ("_dec_mean", "mean"),
+        "_dec_sum_tot": ("_dec_sum", "sum"),
+        "decision_ms_max": ("_dec_max", "max"),
+        "_cpu_mean_unw": ("_cpu_mean", "mean"),
+        "_cpu_sum_tot": ("_cpu_sum", "sum"),
+        "cpu_ms_sum": ("_cpu_sum", "mean"),
+        "_ops_mean_unw": ("_ops_mean", "mean"),
+        "_ops_sum_tot": ("_ops_sum", "sum"),
+        "ops_sum": ("_ops_sum", "mean"),
+        "rss_kb_mean": ("_rss_mean", "mean"),
+        "rss_kb_max": ("_rss_max", "max"),
+    }
+    for src, dst in opt_mean_cols:
+        work[f"_opt_{dst}"] = df[src].astype(np.float64) if src in df.columns else 0.0
+        agg_spec[dst] = (f"_opt_{dst}", "mean")
+    for src, dst, _label in POWERUP_TYPE_COLS:
+        work[f"_pu_{dst}"] = df[src].astype(np.float64) if src in df.columns else 0.0
+        agg_spec[dst] = (f"_pu_{dst}", "mean")
+
+    out = work.groupby(keys, sort=False, observed=True).agg(**agg_spec).reset_index()
+    n_arr = out["games"].to_numpy(dtype=np.float64)
+    w_arr = out["wins"].to_numpy(dtype=np.float64)
+    d_arr = out["draws"].to_numpy(dtype=np.float64)
+    l_arr = out["losses"].to_numpy(dtype=np.float64)
+    win_r, win_lo, win_hi = _wilson_vec(w_arr, n_arr)
+    loss_r, loss_lo, loss_hi = _wilson_vec(l_arr, n_arr)
+
+    out["games"] = out["games"].astype(int)
+    out["wins"] = out["wins"].astype(int)
+    out["draws"] = out["draws"].astype(int)
+    out["losses"] = out["losses"].astype(int)
+    out["win_rate"] = win_r
+    out["win_lo"] = win_lo
+    out["win_hi"] = win_hi
+    out["draw_rate"] = np.where(n_arr > 0.0, d_arr / np.maximum(1.0, n_arr), 0.0)
+    out["loss_rate"] = loss_r
+    out["loss_lo"] = loss_lo
+    out["loss_hi"] = loss_hi
+
+    dec_tot = out["_decisions_sum"].to_numpy(dtype=np.float64)
+    use_w = has_dec & (dec_tot > 0.0)
+    out["decision_ms"] = np.where(
+        use_w & ("decision_ms_sum" in df.columns),
+        out["_dec_sum_tot"].to_numpy() / np.maximum(1.0, dec_tot),
+        out["_dec_mean_unw"].to_numpy(),
+    )
+    out["cpu_ms_mean"] = np.where(
+        use_w & ("cpu_ms_sum" in df.columns),
+        out["_cpu_sum_tot"].to_numpy() / np.maximum(1.0, dec_tot),
+        out["_cpu_mean_unw"].to_numpy(),
+    )
+    out["ops_mean"] = np.where(
+        use_w & ("ops_sum" in df.columns),
+        out["_ops_sum_tot"].to_numpy() / np.maximum(1.0, dec_tot),
+        out["_ops_mean_unw"].to_numpy(),
+    )
+    out["energy_mwh_game"] = (out["cpu_ms_sum"] / 1000.0) / 3600.0 * ASSUMED_CPU_WATTS * 1000.0
+
+    ordered_cols = [
+        *keys,
+        "games", "wins", "draws", "losses",
+        "win_rate", "win_lo", "win_hi", "draw_rate", "loss_rate", "loss_lo", "loss_hi",
+        "placement_mean", "survival_s", "duration_s", "self_kill_rate",
+        "bombs_per_game", "boxes_per_game", "kicks_per_game", "throws_per_game", "powerups_per_game",
+        "decision_ms", "decision_ms_max", "cpu_ms_mean", "cpu_ms_sum",
+        "ops_mean", "ops_sum", "rss_kb_mean", "rss_kb_max", "energy_mwh_game",
+        *(dst for _src, dst, _label in POWERUP_TYPE_COLS),
+    ]
+    return out[ordered_cols]
 
 
 def _rt_bot_series(agg: pd.DataFrame, bots: list[str], index_vals, index_col: str,
@@ -908,44 +1064,40 @@ def _explode_by_opponent(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _head_to_head_matrix(df: pd.DataFrame, bots: list[str],
-                         n_players: int | None = 2) -> pd.DataFrame:
-    """Macierz WR: wiersz = bot, kolumna = obecny w meczu rywal.
-
-    Dla `n_players=2` to klasyczna macierz 1v1; dla `n_players=None` lub 3/4 pokazuje odsetek wygranych
-    wiersza w meczach, w których uczestniczył dany rywal z kolumny.
-    """
+                         n_players: int | None = 2,
+                         exploded: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Macierz WR: wiersz = bot, kolumna = obecny w meczu rywal (zwektoryzowana)."""
     mat = pd.DataFrame(index=bots, columns=bots, dtype=float)
-    sub = df[df["n_players"] == n_players] if (n_players is not None and "n_players" in df.columns) else df
-    exp = _explode_by_opponent(sub)
+    exp = exploded if exploded is not None else _explode_by_opponent(df)
     if exp.empty:
         return mat
-    for bot in bots:
-        for opp in bots:
-            if bot == opp:
-                g = exp[(exp["bot"] == bot) & (exp["opponent"] == opp)]
-                mat.loc[bot, opp] = (g["result"] == "win").mean() if len(g) > 0 else float("nan")
-                continue
-            g = exp[(exp["bot"] == bot) & (exp["opponent"] == opp)]
-            if len(g) == 0:
-                mat.loc[bot, opp] = float("nan")
-            else:
-                mat.loc[bot, opp] = (g["result"] == "win").mean()
-    return mat
+    if n_players is not None and "n_players" in exp.columns:
+        exp = exp[exp["n_players"] == n_players]
+    if exp.empty:
+        return mat
+    piv = (
+        exp.assign(_win=(exp["result"] == "win").astype(float))
+        .groupby(["bot", "opponent"], observed=True)["_win"]
+        .mean()
+        .unstack()
+    )
+    return piv.reindex(index=bots, columns=bots).astype(float)
 
 
 def _placement_matrix(df: pd.DataFrame, bots: list[str],
-                      n_players: int | None = None) -> pd.DataFrame:
+                      n_players: int | None = None,
+                      exploded: pd.DataFrame | None = None) -> pd.DataFrame:
     """Macierz średniego miejsca (1 = najlepsze): wiersz = bot, kolumna = obecny w meczu rywal."""
     mat = pd.DataFrame(index=bots, columns=bots, dtype=float)
-    sub = df[df["n_players"] == n_players] if (n_players is not None and "n_players" in df.columns) else df
-    exp = _explode_by_opponent(sub)
+    exp = exploded if exploded is not None else _explode_by_opponent(df)
     if exp.empty or "placement" not in exp.columns:
         return mat
-    for bot in bots:
-        for opp in bots:
-            g = exp[(exp["bot"] == bot) & (exp["opponent"] == opp)]
-            mat.loc[bot, opp] = float(g["placement"].mean()) if len(g) > 0 else float("nan")
-    return mat
+    if n_players is not None and "n_players" in exp.columns:
+        exp = exp[exp["n_players"] == n_players]
+    if exp.empty:
+        return mat
+    piv = exp.groupby(["bot", "opponent"], observed=True)["placement"].mean().unstack()
+    return piv.reindex(index=bots, columns=bots).astype(float)
 
 
 def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -> dict[str, Any]:
@@ -967,8 +1119,8 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
             if len(df_part) > 0:
                 df_part["_source_file"] = p.stem
                 frames.append(df_part)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Ostrzeżenie: pominięto nieczytelny plik {p.name}: {exc}", file=sys.stderr)
 
     if not frames:
         print(f"Pliki E_rt*.csv w {results_dir} są puste.")
@@ -976,7 +1128,8 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
 
     df = pd.concat(frames, ignore_index=True)
     if "task_id" in df.columns and "seat" in df.columns:
-        df = df.drop_duplicates(subset=["task_id", "seat"], keep="last").reset_index(drop=True)
+        dedup_cols = [c for c in ("experiment", "task_id", "match_limit_s", "seat") if c in df.columns]
+        df = df.drop_duplicates(subset=dedup_cols, keep="last").reset_index(drop=True)
 
     out_prefix = csv_files[0].stem if len(csv_files) == 1 else "E_rt_combined"
     out_dir = results_dir / "realtime" / out_prefix
@@ -985,7 +1138,11 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
 
     charts: list[dict[str, Any]] = []
     tables: dict[str, list[dict[str, Any]]] = {}
-    unique_games = df["task_id"].nunique() if "task_id" in df.columns else len(df) // 2
+    if "task_id" in df.columns:
+        game_cols = [c for c in ("experiment", "task_id", "match_limit_s") if c in df.columns]
+        unique_games = int(len(df[game_cols].drop_duplicates()))
+    else:
+        unique_games = len(df) // 2
     md: list[str] = [
         f"# Raport diagnostyczny i statystyczny Realtime (`{out_prefix}`)",
         "",
@@ -1035,6 +1192,7 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
         ["n_players", "lineup", "bot", "games", "wins", "draws", "losses",
          "win_rate", "draw_rate", "placement_mean", "survival_s", "decision_ms"],
     )
+    exp_all = _explode_by_opponent(df)
     if (df["n_players"] == 2).any():
         h2h = by_lineup[by_lineup["n_players"] == 2].copy()
         h2h["matchup"] = h2h["lineup"]
@@ -1042,7 +1200,7 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
             h2h, "Head-to-head 2p: wygrana pierwszego / remis / wygrana drugiego",
             plots / f"{out_prefix}_head_to_head.png",
         ))
-        wr_mat = _head_to_head_matrix(df, bots_order, n_players=2)
+        wr_mat = _head_to_head_matrix(df, bots_order, n_players=2, exploded=exp_all)
         tables["head_to_head_matrix"] = _records(
             wr_mat.reset_index().rename(columns={"index": "bot"})
         )
@@ -1087,7 +1245,6 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
             percent=False,
         )
 
-    exp_all = _explode_by_opponent(df)
     if not exp_all.empty:
         by_vs_opp = aggregate_realtime(exp_all, ["n_players", "bot", "opponent"]).sort_values(
             ["n_players", "bot", "opponent"]
@@ -1101,7 +1258,7 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
         )
         # Jeśli są gry 3p lub 4p, dorzuć łączną macierz WR i średniego miejsca względem obecności rywala
         if (df["n_players"] > 2).any():
-            wr_any = _head_to_head_matrix(df, bots_order, n_players=None)
+            wr_any = _head_to_head_matrix(df, bots_order, n_players=None, exploded=exp_all)
             tables["opponent_presence_winrate_matrix"] = _records(
                 wr_any.reset_index().rename(columns={"index": "bot"})
             )
@@ -1110,7 +1267,7 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
                 "Odsetek wygranych, gdy w meczu jest dany rywal (wszystkie tryby)",
                 plots / f"{out_prefix}_opp_presence_wr_heatmap.png",
             )
-            pl_any = _placement_matrix(df, bots_order, n_players=None)
+            pl_any = _placement_matrix(df, bots_order, n_players=None, exploded=exp_all)
             tables["opponent_presence_placement_matrix"] = _records(
                 pl_any.reset_index().rename(columns={"index": "bot"})
             )
@@ -1433,14 +1590,15 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
              "ms_pu_off", "ms_pu_on", "cpu_game_pu_off", "cpu_game_pu_on",
              "ops_pu_off", "ops_pu_on", "energy_pu_off", "energy_pu_on"],
         )
+        pu_idx = pu_cmp.set_index("bot").reindex(bots_order).fillna(0.0)
         _save_grouped(
             f"{out_prefix}_powerups_on_off_winrate",
             "Odsetek zwycięstw: bez ulepszeń vs z ulepszeniami",
             "% wygranych",
             bots_order,
             [
-                _series("bez ulepszeń (0%)", pu_cmp.set_index("bot").reindex(bots_order)["wr_pu_off"]),
-                _series("z ulepszeniami (>0%)", pu_cmp.set_index("bot").reindex(bots_order)["wr_pu_on"]),
+                _series("bez ulepszeń (0%)", pu_idx["wr_pu_off"]),
+                _series("z ulepszeniami (>0%)", pu_idx["wr_pu_on"]),
             ],
         )
         _save_grouped(
@@ -1449,8 +1607,8 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
             "ms CPU / grę",
             bots_order,
             [
-                _series("bez ulepszeń", pu_cmp.set_index("bot").reindex(bots_order)["cpu_game_pu_off"]),
-                _series("z ulepszeniami", pu_cmp.set_index("bot").reindex(bots_order)["cpu_game_pu_on"]),
+                _series("bez ulepszeń", pu_idx["cpu_game_pu_off"]),
+                _series("z ulepszeniami", pu_idx["cpu_game_pu_on"]),
             ],
             percent=False,
         )
@@ -1460,10 +1618,10 @@ def analyze_realtime(results_dir: Path = RESULTS_DIR, stem: str | None = None) -
             "akcje / grę",
             bots_order,
             [
-                _series("kopnięcia (bez)", pu_cmp.set_index("bot").reindex(bots_order)["kicks_pu_off"]),
-                _series("kopnięcia (z)", pu_cmp.set_index("bot").reindex(bots_order)["kicks_pu_on"]),
-                _series("rzuty (bez)", pu_cmp.set_index("bot").reindex(bots_order)["throws_pu_off"]),
-                _series("rzuty (z)", pu_cmp.set_index("bot").reindex(bots_order)["throws_pu_on"]),
+                _series("kopnięcia (bez)", pu_idx["kicks_pu_off"]),
+                _series("kopnięcia (z)", pu_idx["kicks_pu_on"]),
+                _series("rzuty (bez)", pu_idx["throws_pu_off"]),
+                _series("rzuty (z)", pu_idx["throws_pu_on"]),
             ],
             percent=False,
         )
@@ -1658,12 +1816,15 @@ def _md_table(title: str, df: pd.DataFrame, columns: list[str]) -> list[str]:
         cells = []
         for c in avail:
             v = rec[c]
-            if c in PERCENT_COLUMNS:
-                cells.append(f"{100 * v:.1f}%")
-            elif c == "wr_diff_pp":
-                cells.append(f"{v:+.1f} p.p.")
-            elif isinstance(v, float):
-                cells.append(f"{v:.4f}" if abs(v) < 0.1 and v != 0 else f"{v:.2f}")
+            if v is None or (isinstance(v, (float, np.floating)) and not math.isfinite(float(v))):
+                cells.append("—")
+            elif c in PERCENT_COLUMNS:
+                cells.append(f"{100 * float(v):.1f}%")
+            elif c in ("wr_diff_pp", "wr_pu_diff_pp"):
+                cells.append(f"{float(v):+.1f} p.p.")
+            elif isinstance(v, (float, np.floating)):
+                fv = float(v)
+                cells.append(f"{fv:.4f}" if abs(fv) < 0.1 and fv != 0 else f"{fv:.2f}")
             else:
                 cells.append(str(v))
         lines.append("| " + " | ".join(cells) + " |")
